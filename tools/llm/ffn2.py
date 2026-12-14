@@ -124,6 +124,70 @@ def fit_silu(segments=14):
     return table, hi
 
 
+def fit_silu_data(g, w, start, sweeps=20):
+    """The table fitted to calibration data: breakpoints and lines that minimize the weighted squared
+    SiLU error over samples g with weights w (u^2, so the error of SiLU(g) * u counts). The outer
+    segments keep the asymptotes 0 and x; a segment with few samples keeps its uniform-error line."""
+    o = np.argsort(g)
+    g, w = g[o].astype(np.float64), w[o].astype(np.float64)
+    sv = silu(g)
+    cum = [np.concatenate([[0.0], np.cumsum(v)]) for v in (w, w * g, w * g * g, w * sv, w * g * sv, w * sv * sv)]
+
+    def moments(lo, hi):
+        i, j = np.searchsorted(g, [lo, hi], side="left")
+        return [c[j] - c[i] for c in cum], j - i
+
+    def line(lo, hi):
+        (s0, sg, sgg, ss, sgs, sss), n = moments(lo, hi)
+        if n < 32 or s0 <= 0:
+            m, c, _ = minimax_line(lo, hi)
+        else:
+            det = sgg * s0 - sg * sg
+            m, c = ((sgs * s0 - sg * ss) / det, (sgg * ss - sg * sgs) / det) if det > 1e-30 else minimax_line(lo, hi)[:2]
+        sse = sss - 2 * (m * sgs + c * ss) + m * m * sgg + 2 * m * c * sg + c * c * s0
+        return m, c, max(sse, 0.0)
+
+    def outer(lo, hi, slope):  # fixed line y = slope * x
+        (s0, sg, sgg, ss, sgs, sss), _ = moments(lo, hi)
+        return max(sss - 2 * slope * sgs + slope * slope * sgg, 0.0)
+
+    b = [float(v) for v in start[:15]]
+    lo_all, hi_all = float(g[0]) - 1.0, float(g[-1]) + 1.0
+
+    def cost(i, v):  # error of the segments next to breakpoint i when it sits at v
+        bb = b[:]
+        bb[i] = v
+        left = outer(-np.inf, bb[0], 0.0) if i == 0 else line(bb[i - 1], bb[i])[2]
+        right = outer(bb[14], np.inf, 1.0) if i == 14 else line(bb[i], bb[i + 1])[2]
+        return left + right
+
+    for _ in range(sweeps):
+        for i in range(15):
+            lo = b[i - 1] if i > 0 else min(lo_all, b[0] - 1.0)
+            hi = b[i + 1] if i < 14 else max(hi_all, b[14] + 1.0)
+            x0, x1 = lo + 1e-6 * (hi - lo), hi - 1e-6 * (hi - lo)
+            r = (5 ** 0.5 - 1) / 2
+            c1, c2 = x1 - r * (x1 - x0), x0 + r * (x1 - x0)
+            f1, f2 = cost(i, c1), cost(i, c2)
+            for _ in range(40):
+                if f1 < f2:
+                    x1, c2, f2 = c2, c1, f1
+                    c1 = x1 - r * (x1 - x0)
+                    f1 = cost(i, c1)
+                else:
+                    x0, c1, f1 = c1, c2, f2
+                    c2 = x0 + r * (x1 - x0)
+                    f2 = cost(i, c2)
+            v = (x0 + x1) / 2
+            if cost(i, v) < cost(i, b[i]):
+                b[i] = v
+    lines = [line(b[i], b[i + 1])[:2] for i in range(14)]
+    slope = [0.0] + [m for m, _ in lines] + [1.0]
+    icpt = [0.0] + [c for _, c in lines] + [0.0]
+    total = outer(-np.inf, b[0], 0.0) + sum(line(b[i], b[i + 1])[2] for i in range(14)) + outer(b[14], np.inf, 1.0)
+    return t15(np.concatenate([b, slope, icpt]).astype(np.float32)), total / float(w.sum())
+
+
 def pwl(x, table):
     br, sl, ic = table[:15], table[15:31], table[31:47]
     seg = np.searchsorted(br, x, side="right")
@@ -172,8 +236,13 @@ def emulate(x, P, exact_silu=False, stages=False):
     With stages=True, also the intermediates that `dxcc ffn2 --until STAGE` outputs."""
     k, d = np.float32(P["k"]), x.shape[1]
     f = P["q13"].shape[0] // 2
-    xin = convert(split_host(x, P["inv_x"], k), P["inv_x"])
-    q_hi, q_lo = xin[:, :d], xin[:, d:]
+    if P.get("device_split"):  # the graph scales x, then splits it as it splits the down input
+        xs = r15(x.astype(np.float32) * np.float32(P["inv_x"]))
+        q_hi = np.clip(np.rint(xs), -128, 127)
+        q_lo = np.clip(np.rint(r15(k * r15(xs - q_hi))), -128, 127)
+    else:
+        xin = convert(split_host(x, P["inv_x"], k), P["inv_x"])
+        q_hi, q_lo = xin[:, :d], xin[:, d:]
     gu_hi, gu_lo = linear(q_hi, P["q13"], P["s13"]), linear(q_lo, P["q13"], P["s13"])
     gu = r15(gu_hi + r15(gu_lo * np.float32(1 / k)))
     g, u = gu[:, :f], gu[:, f:]
@@ -189,7 +258,8 @@ def emulate(x, P, exact_silu=False, stages=False):
     cat = lambda a, b: np.concatenate([a, b], 1)
     # the down projection reads its planes interleaved every 64 channels
     planes = np.stack([ph.reshape(len(ph), -1, 64), pl.reshape(len(pl), -1, 64)], 2).reshape(len(ph), -1)
-    return {"gate-up": cat(gu_hi, gu_lo), "combined": gu, "silu": sg, "product": p, "planes": planes,
+    xplanes = np.stack([q_hi.reshape(len(q_hi), -1, 64), q_lo.reshape(len(q_lo), -1, 64)], 2).reshape(len(q_hi), -1)
+    return {"x-planes": xplanes, "gate-up": cat(gu_hi, gu_lo), "combined": gu, "silu": sg, "product": p, "planes": planes,
             "down": cat(y_hi, y_lo), "out": y}
 
 
@@ -217,6 +287,12 @@ def prep(a):
     q2, sw2 = rtn_rows(w2)
     s2 = sw2.astype(np.float64) / inv_p
     table, err = fit_silu()
+    if a.silu == "data":  # weighted by the calibration gate values and the up values they multiply
+        # plus a uniform share over [-16, 16] so that values the calibration rows miss stay bounded
+        g, w = gu[:, :f].ravel(), (gu[:, f:] ** 2).ravel()
+        gx = np.linspace(-16, 16, 200001)
+        wx = np.full(gx.shape, a.silu_uniform * w.sum() / len(gx))
+        table, wmse = fit_silu_data(np.concatenate([g, gx]), np.concatenate([w, wx]), table)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     np.save(out / "q13.npy", q13)
@@ -225,7 +301,7 @@ def prep(a):
     np.save(out / "s2.npy", s2.astype(np.float32))
     np.save(out / "silu.npy", table)
     cfg = {"k": a.k, "inv_x": inv_x, "inv_p": inv_p, "hr": a.hr, "range_x": R_x, "range_p": R_p,
-           "silu_max_error": err, "d": int(w13.shape[1]), "f": int(f)}
+           "silu_max_error": err, "d": int(w13.shape[1]), "f": int(f), "device_split": a.device_split}
     (out / "ffn2.json").write_text(json.dumps(cfg, indent=1))
     print(json.dumps(cfg))
 
@@ -243,7 +319,7 @@ def cmd_emulate(a):
 def cmd_inputs(a):
     P = load_dir(a.dir)
     x = np.load(a.x).astype(np.float32)
-    xs = split_host(x, P["inv_x"], P["k"])
+    xs = x if P.get("device_split") else split_host(x, P["inv_x"], P["k"])
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     for i, row in enumerate(xs):
@@ -289,6 +365,10 @@ def main():
     p.add_argument("--stage", help="score an intermediate graph (dxcc ffn2 --until STAGE)")
     p.add_argument("--hr", type=float, default=2.0, help="headroom over the calibration maximum")
     p.add_argument("--k", type=float, default=256.0, help="plane ratio")
+    p.add_argument("--silu", choices=["uniform", "data"], default="data",
+                   help="SiLU table: uniform error over the line, or fitted to the calibration gate values")
+    p.add_argument("--device-split", action="store_true", help="the graph splits x itself (input [1, D])")
+    p.add_argument("--silu-uniform", type=float, default=0.1, help="share of a uniform [-16, 16] term in the data fit")
     a = p.parse_args()
     {"prep": prep, "emulate": cmd_emulate, "inputs": cmd_inputs, "score": cmd_score}[a.cmd](a)
 

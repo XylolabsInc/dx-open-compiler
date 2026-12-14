@@ -149,9 +149,12 @@ enum Cmd {
         /// Identity strings in the output: own or dxcom
         #[arg(long, default_value = "own")]
         profile: String,
-        /// Stop after a stage and output it (gate-up, combined, silu, product, planes, down)
+        /// Stop after a stage and output it (x-planes, gate-up, combined, silu, product, planes, down)
         #[arg(long)]
         until: Option<String>,
+        /// Split the input into its two planes on the device (graph input [1, D] instead of [1, 2D])
+        #[arg(long)]
+        device_split: bool,
     },
     /// Check command streams before they run on a device: checksums, SRAM bank words, processing
     /// element blocks and DMA ranges against the memory regions (exit status 1 on any problem)
@@ -441,10 +444,11 @@ fn main() -> Result<()> {
             }
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
-        Cmd::Ffn2 { dir, output, profile, until } => {
+        Cmd::Ffn2 { dir, output, profile, until, device_split } => {
             use dxcc_target::m1a_graph::{FfnStage, Pwl, TwoPlaneFfn, two_plane_ffn_until};
             let stop = match until.as_deref() {
                 None => FfnStage::Out,
+                Some("x-planes") => FfnStage::XPlanes,
                 Some("gate-up") => FfnStage::GateUp,
                 Some("combined") => FfnStage::Combined,
                 Some("silu") => FfnStage::Silu,
@@ -475,13 +479,14 @@ fn main() -> Result<()> {
                 q2: &q2i,
                 s2: &s2.data,
                 silu: &pwl,
+                device_split: device_split || cfg["device_split"].as_bool() == Some(true),
             };
             let g = two_plane_ffn_until(&m, stop)?;
             let prof = Profile::by_name(&profile).with_context(|| format!("unknown profile {profile}"))?;
             let meta = dxcc_emit::LayerMeta {
                 input_name: "x".into(),
                 output_name: "y".into(),
-                input_shape: vec![1, 2 * d],
+                input_shape: vec![1, g.input.size / 4],
                 output_shape: vec![1, g.output.size / 4],
                 op_type: "Gemm".into(),
                 node_name: "ffn2".into(),

@@ -193,7 +193,18 @@ mod tests {
         let (d, f) = (128, 256);
         let (q13, q2) = (vec![1i8; 2 * f * d], vec![1i8; d * f]);
         let silu = Pwl::linear(1.0);
-        let m = TwoPlaneFfn { d, f, k: 256.0, inv_x: 10.0, q13: &q13, s13: &vec![0.01; 2 * f], q2: &q2, s2: &vec![0.01; d], silu: &silu };
+        let m = TwoPlaneFfn {
+            d,
+            f,
+            k: 256.0,
+            inv_x: 10.0,
+            q13: &q13,
+            s13: &vec![0.01; 2 * f],
+            q2: &q2,
+            s2: &vec![0.01; d],
+            silu: &silu,
+            device_split: false,
+        };
         let g = two_plane_ffn(&m).unwrap();
         let size = |n: &str| g.memory.iter().find(|m| m.name == n).unwrap().size as u64;
         (dxcc_command::decode(&g.rmap).unwrap(), Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") })
@@ -207,6 +218,30 @@ mod tests {
         let cmds = crate::m1a::commands(&p, 1.0, 0.0);
         let r = Regions { weight: p.weight_bytes() as u64, input: p.input_bytes() as u64, output: p.output_arena_bytes() as u64 };
         assert_eq!(check(&cmds, &r), Vec::<String>::new());
+    }
+
+    #[test]
+    fn device_split_graph_passes() {
+        let (d, f) = (128, 256);
+        let (q13, q2) = (vec![1i8; 2 * f * d], vec![1i8; d * f]);
+        let silu = Pwl::linear(1.0);
+        let m = TwoPlaneFfn {
+            d,
+            f,
+            k: 256.0,
+            inv_x: 10.0,
+            q13: &q13,
+            s13: &vec![0.01; 2 * f],
+            q2: &q2,
+            s2: &vec![0.01; d],
+            silu: &silu,
+            device_split: true,
+        };
+        let g = two_plane_ffn(&m).unwrap();
+        let size = |n: &str| g.memory.iter().find(|m| m.name == n).unwrap().size as u64;
+        let r = Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
+        assert_eq!(g.input.size, 4 * d);
+        assert_eq!(check(&dxcc_command::decode(&g.rmap).unwrap(), &r), Vec::<String>::new());
     }
 
     #[test]
