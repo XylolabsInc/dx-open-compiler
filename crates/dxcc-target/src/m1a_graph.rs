@@ -352,6 +352,22 @@ impl GraphBuilder {
         self.store_after(out, layer, false);
     }
 
+    /// The graph input: a rank-2 [1, K] FP32 vector kept in FP32 as out = s * x, read by an
+    /// elementwise command straight from the INPUT region (no INT8 conversion).
+    pub fn input_scaled(&mut self, k: usize, s: f32, out: Tensor) -> Result<(), TargetError> {
+        if self.input.is_some() || !self.cmds.is_empty() {
+            return Err(TargetError::Invalid("the graph input must come first, once".into()));
+        }
+        Self::check_f32(&[&out], k)?;
+        let x = Tensor { at: 0, ch: k, int8: false };
+        self.elementwise(0x80, &x, None, s, None, &out);
+        // the first operand load reads the INPUT region (descriptor class 0x4001, as the input conversion)
+        let c = &mut self.cmds[0];
+        c.set_halves(134, m1a::DMA, x.units());
+        self.input = Some((k, 4 * k));
+        Ok(())
+    }
+
     /// out = s * a (FP32).
     pub fn scale(&mut self, a: Tensor, s: f32, out: Tensor) -> Result<(), TargetError> {
         Self::check_f32(&[&a, &out], a.ch)?;
@@ -578,12 +594,16 @@ pub struct TwoPlaneFfn<'a> {
     pub q2: &'a [i8],
     pub s2: &'a [f32],
     pub silu: &'a Pwl,
+    /// Split x into its two planes on the device (graph input [1, d]); otherwise the host passes
+    /// [x_hi, k r] ([1, 2d]).
+    pub device_split: bool,
 }
 
 /// Where [`two_plane_ffn_until`] stops: the graph then outputs that intermediate as FP32 (for
 /// checks on the device). `Planes` outputs the two INT8 planes of the down-projection input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FfnStage {
+    XPlanes,
     GateUp,
     Combined,
     Silu,
@@ -604,6 +624,7 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
         return Err(TargetError::Invalid(format!("two-plane FFN tensors do not match d={d}, f={f}")));
     }
     let out_ch = match stop {
+        XPlanes => 2 * d,
         GateUp => 4 * f,
         Combined | Planes => 2 * f,
         Silu | Product => f,
@@ -614,7 +635,26 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
     // the stage's result goes to the graph output, earlier ones to fresh tensors
     let dst = |g: &mut GraphBuilder, s: FfnStage, ch: usize| if s == stop { Ok(g.output()) } else { g.alloc_f32(ch) };
     let xin = g.alloc_i8(2 * d)?;
-    g.input_pixels(d, 2, m.inv_x, 0.0, xin)?;
+    if m.device_split {
+        // xs = inv_x x; q_hi = round(xs); q_lo = round(k (xs - q_hi)), interleaved every 64 channels
+        let xs = g.alloc_f32(d)?;
+        g.input_scaled(d, m.inv_x, xs)?;
+        g.quant_act(xs, &Pwl::linear(1.0), xin, Some((0, 2)))?;
+        let xh = g.alloc_i8(d)?;
+        g.quant_act(xs, &Pwl::linear(1.0), xh, None)?;
+        let dx = g.alloc_f32(d)?;
+        g.dequant(xh, -1.0, 0.0, dx)?;
+        let rx = g.alloc_f32(d)?;
+        g.binary(Binary::Add, xs, dx, rx)?;
+        g.quant_act(rx, &Pwl::linear(m.k), xin, Some((1, 2)))?;
+        if stop == XPlanes {
+            let out = g.output();
+            g.dequant(xin, 1.0, 0.0, out)?;
+            return g.finish();
+        }
+    } else {
+        g.input_pixels(d, 2, m.inv_x, 0.0, xin)?;
+    }
     let gu2 = dst(&mut g, GateUp, 4 * f)?;
     g.linear(xin, 2, m.q13, m.s13, &vec![0.0; 2 * f], gu2)?;
     if stop == GateUp {
@@ -933,7 +973,18 @@ mod tests {
         let (d, f) = (128, 256);
         let (q13, q2) = (vec![1i8; 2 * f * d], vec![1i8; d * f]);
         let silu = Pwl::linear(1.0);
-        let m = TwoPlaneFfn { d, f, k: 256.0, inv_x: 10.0, q13: &q13, s13: &vec![0.01; 2 * f], q2: &q2, s2: &vec![0.01; d], silu: &silu };
+        let m = TwoPlaneFfn {
+            d,
+            f,
+            k: 256.0,
+            inv_x: 10.0,
+            q13: &q13,
+            s13: &vec![0.01; 2 * f],
+            q2: &q2,
+            s2: &vec![0.01; d],
+            silu: &silu,
+            device_split: false,
+        };
         let g = two_plane_ffn(&m).unwrap();
         for (i, c) in dxcc_command::decode(&g.rmap).unwrap().iter().enumerate() {
             assert_ne!(c.get(120), 0, "command {i}: word 120");
@@ -1044,7 +1095,18 @@ mod tests {
         let q13 = vec![1i8; 2 * f * d];
         let q2 = vec![1i8; d * f];
         let silu = Pwl::linear(1.0);
-        let m = TwoPlaneFfn { d, f, k: 256.0, inv_x: 10.0, q13: &q13, s13: &vec![0.01; 2 * f], q2: &q2, s2: &vec![0.01; d], silu: &silu };
+        let m = TwoPlaneFfn {
+            d,
+            f,
+            k: 256.0,
+            inv_x: 10.0,
+            q13: &q13,
+            s13: &vec![0.01; 2 * f],
+            q2: &q2,
+            s2: &vec![0.01; d],
+            silu: &silu,
+            device_split: false,
+        };
         let g = two_plane_ffn(&m).unwrap();
         assert_eq!(g.rmap.len(), g.commands * 960);
         assert_eq!(g.input.size, 4 * 2 * d);
