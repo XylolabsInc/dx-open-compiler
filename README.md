@@ -1,16 +1,25 @@
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup-dark.svg">
+    <img src="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+  </picture>
+</p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup.svg">
-  <img alt="Xylolabs" src="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup.svg" width="256" height="40">
-</picture>
+<h1 align="center">dx-open-compiler</h1>
 
-<h1>dx-open-compiler</h1>
+<p align="center"><b>An open compiler for DEEPX NPUs, written in Rust</b></p>
 
-[License](LICENSE) · [Rust 1.98](Cargo.toml) · [Format](FORMAT.md) · [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) · [Hugging Face](https://huggingface.co/Xylolabs)
-
-</div>
+<p align="center">
+  <img alt="Linear layers: supported" src="https://img.shields.io/badge/linear%20layers-supported-41B9B9">
+  <img alt="Convolutions: partial" src="https://img.shields.io/badge/convolutions-partial-D9A441">
+  <img alt="Fused FFN: experimental" src="https://img.shields.io/badge/fused%20FFN-experimental-lightgrey">
+  <br>
+  <img alt="DEEPX DX-M1" src="https://img.shields.io/badge/DEEPX-DX--M1-0B4F9C">
+  <img alt="Rust 1.98+" src="https://img.shields.io/badge/Rust-1.98%2B-B7410E?logo=rust&amp;logoColor=white">
+  <img alt="ONNX" src="https://img.shields.io/badge/ONNX-input-005CED?logo=onnx&amp;logoColor=white">
+  <img alt="DXNN v9" src="https://img.shields.io/badge/DXNN-v9-555555">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-555555">
+</p>
 
 dx-open-compiler compiles ONNX models into DXNN v9 files for the DEEPX DX-M1 NPU. It has its own INT8 quantizer, uses no DEEPX software, and its files run with [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
