@@ -251,7 +251,16 @@ def emulate(x, P, exact_silu=False, stages=False):
     ph = np.clip(np.rint(p), -128, 127)
     r = r15(p - ph)
     pl = np.clip(np.rint(r15(k * r)), -128, 127)
-    y_hi, y_lo = linear(ph, P["q2"], P["s2"]), linear(pl, P["q2"], P["s2"])
+    parts = int(P.get("down_split", 1) or 1)
+    if parts > 1:  # one linear layer per K slice, the slices summed in FP32 (FP24 rounding) in order
+        kp = f // parts
+        y_hi = y_lo = None
+        for j in range(parts):
+            q2j = P["q2"][:, j * kp:(j + 1) * kp]
+            h, lo = linear(ph[:, j * kp:(j + 1) * kp], q2j, P["s2"]), linear(pl[:, j * kp:(j + 1) * kp], q2j, P["s2"])
+            y_hi, y_lo = (h, lo) if y_hi is None else (r15(y_hi + h), r15(y_lo + lo))
+    else:
+        y_hi, y_lo = linear(ph, P["q2"], P["s2"]), linear(pl, P["q2"], P["s2"])
     y = r15(y_hi + r15(y_lo * np.float32(1 / k)))
     if not stages:
         return y
@@ -301,7 +310,8 @@ def prep(a):
     np.save(out / "s2.npy", s2.astype(np.float32))
     np.save(out / "silu.npy", table)
     cfg = {"k": a.k, "inv_x": inv_x, "inv_p": inv_p, "hr": a.hr, "range_x": R_x, "range_p": R_p,
-           "silu_max_error": err, "d": int(w13.shape[1]), "f": int(f), "device_split": a.device_split}
+           "silu_max_error": err, "d": int(w13.shape[1]), "f": int(f), "device_split": a.device_split,
+           "down_split": a.down_split}
     (out / "ffn2.json").write_text(json.dumps(cfg, indent=1))
     print(json.dumps(cfg))
 
@@ -368,6 +378,7 @@ def main():
     p.add_argument("--silu", choices=["uniform", "data"], default="data",
                    help="SiLU table: uniform error over the line, or fitted to the calibration gate values")
     p.add_argument("--device-split", action="store_true", help="the graph splits x itself (input [1, D])")
+    p.add_argument("--down-split", type=int, default=1, help="K slices of the down projection (dxcc linear_split)")
     p.add_argument("--silu-uniform", type=float, default=0.1, help="share of a uniform [-16, 16] term in the data fit")
     a = p.parse_args()
     {"prep": prep, "emulate": cmd_emulate, "inputs": cmd_inputs, "score": cmd_score}[a.cmd](a)

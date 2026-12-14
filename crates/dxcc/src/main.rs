@@ -142,7 +142,8 @@ enum Cmd {
     /// INT8 inputs to both linear layers, from quantized tensors (tools/fusion/ffn2.py prep)
     Ffn2 {
         /// q13.npy (int8 [2F, D]: gate rows, then up rows), s13.npy, q2.npy (int8 [D, F]), s2.npy,
-        /// silu.npy (15 breakpoints, 16 slopes, 16 intercepts) and ffn2.json ({"k", "inv_x"})
+        /// silu.npy (15 breakpoints, 16 slopes, 16 intercepts) and ffn2.json ({"k", "inv_x"}, optional
+        /// "down_split": the number of K slices of the down projection)
         dir: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
@@ -521,6 +522,7 @@ fn main() -> Result<()> {
                 s2: &s2.data,
                 silu: &pwl,
                 device_split: device_split || cfg["device_split"].as_bool() == Some(true),
+                down_split: cfg["down_split"].as_u64().unwrap_or(1) as usize,
             };
             let g = two_plane_ffn_until(&m, stop)?;
             write_graph(&g, "ffn2", &profile, &output)?;
