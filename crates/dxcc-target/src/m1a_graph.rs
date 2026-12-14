@@ -53,12 +53,14 @@ impl Pwl {
     }
 }
 
-/// A tensor in the OUTPUT region: `ch` FP32 or INT8 values starting at unit `at`.
+/// A tensor in the OUTPUT region (or, with `input`, the FP32 graph input in the INPUT region):
+/// `ch` FP32 or INT8 values starting at unit `at`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tensor {
     pub at: u32,
     pub ch: usize,
     pub int8: bool,
+    pub input: bool,
 }
 
 impl Tensor {
@@ -68,7 +70,7 @@ impl Tensor {
     /// Channels [from, from + ch) of this tensor.
     pub fn slice(&self, from: usize, ch: usize) -> Tensor {
         assert!(from + ch <= self.ch && from.is_multiple_of(LANES), "slice out of range or unaligned");
-        Tensor { at: self.at + units(if self.int8 { from } else { 4 * from }), ch, int8: self.int8 }
+        Tensor { at: self.at + units(if self.int8 { from } else { 4 * from }), ch, ..*self }
     }
     /// Row r of a tensor holding `rows` rows back to back.
     pub fn row(&self, r: usize, rows: usize) -> Tensor {
@@ -93,6 +95,15 @@ impl Binary {
     }
 }
 
+/// The second operand of an elementwise command.
+#[derive(Clone, Copy)]
+enum Second<'a> {
+    None,
+    Tensor(&'a Tensor),
+    /// FP32 constants at this unit of the weight section
+    Weight(u32),
+}
+
 /// Builds the command stream, weight section and memory map of one graph.
 pub struct GraphBuilder {
     cmds: Vec<Command>,
@@ -106,7 +117,7 @@ pub struct GraphBuilder {
 impl GraphBuilder {
     /// A graph whose output is `out_ch` FP32 values at the start of the OUTPUT region.
     pub fn new(out_ch: usize) -> GraphBuilder {
-        let output = Tensor { at: 0, ch: out_ch, int8: false };
+        let output = Tensor { at: 0, ch: out_ch, int8: false, input: false };
         GraphBuilder { cmds: Vec::new(), weight: Vec::new(), layer: 0, top: output.units(), input: None, output }
     }
     pub fn output(&self) -> Tensor {
@@ -116,9 +127,31 @@ impl GraphBuilder {
         if ch == 0 || !ch.is_multiple_of(LANES) {
             return unsupported(format!("tensors of {ch} channels (multiples of 64 only)"));
         }
-        let t = Tensor { at: self.top, ch, int8 };
+        let t = Tensor { at: self.top, ch, int8, input: false };
         self.top += t.units();
         Ok(t)
+    }
+
+    /// The graph input: a rank-2 [1, K] FP32 vector that elementwise commands read straight from
+    /// the INPUT region (no INT8 conversion). Slices of it are separate operands.
+    pub fn input_f32(&mut self, k: usize) -> Result<Tensor, TargetError> {
+        if self.input.is_some() || !self.cmds.is_empty() {
+            return Err(TargetError::Invalid("the graph input must come first, once".into()));
+        }
+        if k == 0 || !k.is_multiple_of(LANES) {
+            return unsupported(format!("graph inputs of {k} channels (multiples of 64 only)"));
+        }
+        self.input = Some((k, 4 * k));
+        Ok(Tensor { at: 0, ch: k, int8: false, input: true })
+    }
+
+    /// FP32 values appended to the weight section on a 64-byte boundary; their position in units.
+    fn constant(&mut self, v: &[f32]) -> u32 {
+        self.weight.resize(self.weight.len().next_multiple_of(m1a::UNIT), 0);
+        let at = units(self.weight.len());
+        self.weight.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        self.weight.resize(self.weight.len().next_multiple_of(m1a::UNIT), 0);
+        at
     }
     pub fn alloc_f32(&mut self, ch: usize) -> Result<Tensor, TargetError> {
         self.alloc(ch, false)
@@ -216,7 +249,7 @@ impl GraphBuilder {
     /// y = S (W x) + b over `pixels` input vectors stored back to back in `x` (INT8), written to
     /// `out` as `pixels` FP32 rows of N. q is N x K row-major.
     pub fn linear(&mut self, x: Tensor, pixels: usize, q: &[i8], s: &[f32], b: &[f32], out: Tensor) -> Result<(), TargetError> {
-        if !x.int8 || out.int8 || !x.ch.is_multiple_of(pixels) || !out.ch.is_multiple_of(pixels) {
+        if !x.int8 || out.int8 || x.input || out.input || !x.ch.is_multiple_of(pixels) || !out.ch.is_multiple_of(pixels) {
             return Err(TargetError::Invalid(format!("linear from {x:?} to {out:?} over {pixels} pixels")));
         }
         let (k, n) = (x.ch / pixels, out.ch / pixels);
@@ -233,6 +266,14 @@ impl GraphBuilder {
         self.weight.extend(m1a::pack_weights(&p, q, s, b)?);
         for c in m1a::tile_commands(&p, self.cmds.len()) {
             self.cmds.push(c);
+        }
+        Ok(())
+    }
+
+    /// Results, second operands and quantizer operands live in the OUTPUT region.
+    fn check_written(ts: &[&Tensor]) -> Result<(), TargetError> {
+        if ts.iter().any(|t| t.input) {
+            return Err(TargetError::Invalid(format!("{ts:?}: only a first elementwise operand may read the INPUT region")));
         }
         Ok(())
     }
@@ -274,21 +315,34 @@ impl GraphBuilder {
         c.set(210, 1);
     }
 
-    /// Operand loads: the first operand into bank 0 (unary) or bank 2 (binary), the second into bank 0.
-    fn loads(c: &mut Command, a: &Tensor, b: Option<&Tensor>) {
+    /// Operand loads: the first operand into bank 0 (unary) or bank 2 (binary), the second into
+    /// bank 0; a constant operand instead comes from the weight section into bank 2 and the first
+    /// operand stays in bank 0. A first operand in the INPUT region loads with descriptor class
+    /// 0x4001 (as the input conversion's FP32 load), one in the OUTPUT region with 0xC001.
+    fn loads(c: &mut Command, a: &Tensor, b: Second) {
         let u = a.units();
-        if let Some(b) = b {
-            c.set_halves(126, DMA_SECOND, u);
-            c.set(127, u);
-            c.set(128, b.at);
-            c.set(129, sram(0));
-        }
-        c.set_halves(134, DMA_INT8_IN, u);
+        let first = match b {
+            Second::None => NO_EVENT,
+            Second::Tensor(b) => {
+                c.set_halves(126, DMA_SECOND, u);
+                c.set(127, u);
+                c.set(128, b.at);
+                c.set(129, sram(0));
+                2
+            }
+            Second::Weight(at) => {
+                c.set(130, m1a::DMA);
+                c.set_halves(131, u, u);
+                c.set(132, at);
+                c.set(133, sram(2));
+                2
+            }
+        };
+        c.set_halves(134, if a.input { m1a::DMA } else { DMA_INT8_IN }, u);
         c.set(135, u);
         c.set(136, a.at);
         c.set(137, u);
-        c.set(138, sram(if b.is_some() { 2 } else { 0 }));
-        let first = if b.is_some() { 2 } else { NO_EVENT };
+        c.set(138, sram(if matches!(b, Second::Tensor(_)) { 2 } else { 0 }));
         c.set_bytes(120, [0, NO_EVENT, 1, first]);
     }
 
@@ -319,7 +373,7 @@ impl GraphBuilder {
     }
 
     /// FP32 elementwise command (w13 op flags, scales w17 / w21) plus its store.
-    fn elementwise(&mut self, flags: u32, a: &Tensor, b: Option<&Tensor>, s: f32, pwl: Option<&Pwl>, out: &Tensor) {
+    fn elementwise(&mut self, flags: u32, a: &Tensor, b: Second, s: f32, pwl: Option<&Pwl>, out: &Tensor) {
         let u = a.units();
         let mut c = Command::default();
         c.set(0, CLS_ELEMENTWISE);
@@ -332,13 +386,16 @@ impl GraphBuilder {
         c.set(83, 1);
         c.set_halves(85, u, u);
         c.set_halves(86, u, 1);
-        if b.is_some() {
+        if !matches!(b, Second::None) {
             c.set_f32(21, 1.0);
             c.set(87, 1);
             c.set_halves(88, u, u);
             c.set(89, 0x1_0000);
         }
         Self::common(&mut c);
+        if matches!(b, Second::Weight(_)) {
+            c.set(125, 0x41); // as a linear tile that fetches weights
+        }
         c.set_halves(94, LANES as u32, 0);
         c.set(113, 0x2000_0000 | u);
         c.set(114, u);
@@ -355,38 +412,47 @@ impl GraphBuilder {
     /// The graph input: a rank-2 [1, K] FP32 vector kept in FP32 as out = s * x, read by an
     /// elementwise command straight from the INPUT region (no INT8 conversion).
     pub fn input_scaled(&mut self, k: usize, s: f32, out: Tensor) -> Result<(), TargetError> {
-        if self.input.is_some() || !self.cmds.is_empty() {
-            return Err(TargetError::Invalid("the graph input must come first, once".into()));
-        }
         Self::check_f32(&[&out], k)?;
-        let x = Tensor { at: 0, ch: k, int8: false };
-        self.elementwise(0x80, &x, None, s, None, &out);
-        // the first operand load reads the INPUT region (descriptor class 0x4001, as the input conversion)
-        let c = &mut self.cmds[0];
-        c.set_halves(134, m1a::DMA, x.units());
-        self.input = Some((k, 4 * k));
-        Ok(())
+        let x = self.input_f32(k)?;
+        self.scale(x, s, out)
     }
 
     /// out = s * a (FP32).
     pub fn scale(&mut self, a: Tensor, s: f32, out: Tensor) -> Result<(), TargetError> {
         Self::check_f32(&[&a, &out], a.ch)?;
-        self.elementwise(0x80, &a, None, s, None, &out);
+        Self::check_written(&[&out])?;
+        self.elementwise(0x80, &a, Second::None, s, None, &out);
         Ok(())
     }
 
-    /// out = a op b (FP32).
+    /// out = a op b (FP32). `b` must lie in the OUTPUT region.
     pub fn binary(&mut self, op: Binary, a: Tensor, b: Tensor, out: Tensor) -> Result<(), TargetError> {
         Self::check_f32(&[&a, &b, &out], a.ch)?;
-        self.elementwise(op.bits() | 0x80, &a, Some(&b), 1.0, None, &out);
+        Self::check_written(&[&b, &out])?;
+        self.elementwise(op.bits() | 0x80, &a, Second::Tensor(&b), 1.0, None, &out);
+        Ok(())
+    }
+
+    /// out = a * c (FP32) with `c` a constant of one value per channel, stored in the weight
+    /// section and fetched by the command itself (as DEEPX's compiler feeds the per-channel
+    /// multipliers of a depthwise 1 x 1 convolution).
+    pub fn mul_const(&mut self, a: Tensor, c: &[f32], out: Tensor) -> Result<(), TargetError> {
+        Self::check_f32(&[&a, &out], a.ch)?;
+        Self::check_written(&[&out])?;
+        if c.len() != a.ch || c.iter().any(|v| !v.is_finite()) {
+            return Err(TargetError::Invalid(format!("constant of {} values for {} channels", c.len(), a.ch)));
+        }
+        let at = self.constant(c);
+        self.elementwise(Binary::Mul.bits() | 0x80, &a, Second::Weight(at), 1.0, None, &out);
         Ok(())
     }
 
     /// out = pwl(a) (FP32).
     pub fn act(&mut self, a: Tensor, pwl: &Pwl, out: Tensor) -> Result<(), TargetError> {
         Self::check_f32(&[&a, &out], a.ch)?;
+        Self::check_written(&[&out])?;
         pwl.check()?;
-        self.elementwise(0x1080, &a, None, 1.0, Some(pwl), &out);
+        self.elementwise(0x1080, &a, Second::None, 1.0, Some(pwl), &out);
         Ok(())
     }
 
@@ -436,7 +502,7 @@ impl GraphBuilder {
         c.set(116, q);
         c.set(118, 0x1E00); // OPAQUE
         c.set(119, 0x4000_0001); // OPAQUE
-        Self::loads(&mut c, a, b);
+        Self::loads(&mut c, a, b.map_or(Second::None, Second::Tensor));
         Self::second_block(&mut c, q);
         let layer = self.next_layer();
         self.push(c, layer);
@@ -447,6 +513,8 @@ impl GraphBuilder {
     fn check_q(a: &[&Tensor], out: &Tensor, plane: Option<(usize, usize)>) -> Result<(), TargetError> {
         let ch = a[0].ch;
         Self::check_f32(a, ch)?;
+        Self::check_written(a)?;
+        Self::check_written(&[out])?;
         let want = plane.map_or(ch, |(i, n)| if i < n { n * ch } else { 0 });
         if !out.int8 || out.ch != want {
             return Err(TargetError::Invalid(format!("quantizer output {out:?} must be INT8 of {want} channels")));
@@ -485,7 +553,7 @@ impl GraphBuilder {
 
     /// out = s * a + off (INT8 to FP32).
     pub fn dequant(&mut self, a: Tensor, s: f32, off: f32, out: Tensor) -> Result<(), TargetError> {
-        if !a.int8 || out.int8 || a.ch != out.ch {
+        if !a.int8 || out.int8 || a.ch != out.ch || a.input || out.input {
             return Err(TargetError::Invalid(format!("dequantize {a:?} into {out:?}")));
         }
         Self::check_f32(&[&out], out.ch)?;
@@ -639,14 +707,7 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
         // xs = inv_x x; q_hi = round(xs); q_lo = round(k (xs - q_hi)), interleaved every 64 channels
         let xs = g.alloc_f32(d)?;
         g.input_scaled(d, m.inv_x, xs)?;
-        g.quant_act(xs, &Pwl::linear(1.0), xin, Some((0, 2)))?;
-        let xh = g.alloc_i8(d)?;
-        g.quant_act(xs, &Pwl::linear(1.0), xh, None)?;
-        let dx = g.alloc_f32(d)?;
-        g.dequant(xh, -1.0, 0.0, dx)?;
-        let rx = g.alloc_f32(d)?;
-        g.binary(Binary::Add, xs, dx, rx)?;
-        g.quant_act(rx, &Pwl::linear(m.k), xin, Some((1, 2)))?;
+        split_planes(&mut g, xs, m.k, xin)?;
         if stop == XPlanes {
             let out = g.output();
             g.dequant(xin, 1.0, 0.0, out)?;
@@ -680,14 +741,7 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
     }
     // the down projection reads its two planes interleaved every 64 channels
     let planes = g.alloc_i8(2 * f)?;
-    g.quant_binary_plane(Binary::Mul, sg, up, 0.0, planes, Some((0, 2)))?;
-    let hi = g.alloc_i8(f)?;
-    g.quant_binary(Binary::Mul, sg, up, 0.0, hi)?;
-    let dq = g.alloc_f32(f)?;
-    g.dequant(hi, -1.0, 0.0, dq)?;
-    let r = g.alloc_f32(f)?;
-    g.binary(Binary::Add, p, dq, r)?;
-    g.quant_act(r, &Pwl::linear(m.k), planes, Some((1, 2)))?;
+    split_product(&mut g, (sg, up), p, m.k, planes)?;
     if stop == Planes {
         let out = g.output();
         g.dequant(planes, 1.0, 0.0, out)?;
@@ -702,6 +756,168 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
     g.scale(y2.row(1, 2), 1.0 / m.k, ylo)?;
     let out = g.output();
     g.binary(Binary::Add, y2.row(0, 2), ylo, out)?;
+    g.finish()
+}
+
+/// Planes 0 and 1 of `planes` (interleaved every 64 channels): q_hi = round(xs) and
+/// q_lo = round(k (xs - q_hi)) of an FP32 tensor in quantization steps.
+fn split_planes(g: &mut GraphBuilder, xs: Tensor, k: f32, planes: Tensor) -> Result<(), TargetError> {
+    let d = xs.ch;
+    g.quant_act(xs, &Pwl::linear(1.0), planes, Some((0, 2)))?;
+    let xh = g.alloc_i8(d)?;
+    g.quant_act(xs, &Pwl::linear(1.0), xh, None)?;
+    let dx = g.alloc_f32(d)?;
+    g.dequant(xh, -1.0, 0.0, dx)?;
+    let rx = g.alloc_f32(d)?;
+    g.binary(Binary::Add, xs, dx, rx)?;
+    g.quant_act(rx, &Pwl::linear(k), planes, Some((1, 2)))
+}
+
+/// As [`split_planes`] for a product p = a * b already computed: the quantizers multiply a and b
+/// themselves, the remainder uses p.
+fn split_product(g: &mut GraphBuilder, (a, b): (Tensor, Tensor), p: Tensor, k: f32, planes: Tensor) -> Result<(), TargetError> {
+    let d = p.ch;
+    g.quant_binary_plane(Binary::Mul, a, b, 0.0, planes, Some((0, 2)))?;
+    let hi = g.alloc_i8(d)?;
+    g.quant_binary(Binary::Mul, a, b, 0.0, hi)?;
+    let dq = g.alloc_f32(d)?;
+    g.dequant(hi, -1.0, 0.0, dq)?;
+    let r = g.alloc_f32(d)?;
+    g.binary(Binary::Add, p, dq, r)?;
+    g.quant_act(r, &Pwl::linear(k), planes, Some((1, 2)))
+}
+
+/// y = hi + lo / k of a two-pixel linear output `y2` ([hi rows | lo rows]) into `out`.
+fn combine_planes(g: &mut GraphBuilder, y2: Tensor, k: f32, out: Tensor) -> Result<(), TargetError> {
+    let lo = g.alloc_f32(y2.ch / 2)?;
+    g.scale(y2.row(1, 2), 1.0 / k, lo)?;
+    g.binary(Binary::Add, y2.row(0, 2), lo, out)
+}
+
+/// The LFM3 ShortConv operator of one layer as one graph:
+///
+/// ```text
+/// input [x | s_0 .. s_{T-2}]   x = normalized state times the in_proj input scales,
+///                              s_t = B*x of position p - (T-1) + t (zero before the start)
+/// xs = inv_x x -> planes --W_in, 2 px--> [B C X]_hi, _lo;  [B C X] = hi + lo / k
+/// bx = B * X;  conv = sum_t c_t s_t + c_{T-1} bx         (per-channel taps c, FP32)
+/// z = C * conv (C rows carry inv_z) -> planes --W_out, 2 px--> y = hi + lo / k
+/// output [y | bx]
+/// ```
+pub struct TwoPlaneShortConv<'a> {
+    /// model width
+    pub d: usize,
+    pub k: f32,
+    pub inv_x: f32,
+    /// [3d x d]: B rows, C rows (scales already multiplied by inv_z), X rows; per-row scales
+    pub q_in: &'a [i8],
+    pub s_in: &'a [f32],
+    /// [d x d] and per-row scales (with 1 / inv_z)
+    pub q_out: &'a [i8],
+    pub s_out: &'a [f32],
+    /// [T x d], tap-major; tap T-1 multiplies the current B*x
+    pub taps: &'a [f32],
+}
+
+/// Where [`two_plane_short_conv_until`] stops; the graph then outputs that intermediate as FP32.
+/// `Planes` outputs the two INT8 planes of the out_proj input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConvStage {
+    InProj,
+    Combined,
+    Conv,
+    Product,
+    Planes,
+    Out,
+}
+
+pub fn two_plane_short_conv(m: &TwoPlaneShortConv) -> Result<NpuGraph, TargetError> {
+    two_plane_short_conv_until(m, ConvStage::Out)
+}
+
+pub fn two_plane_short_conv_until(m: &TwoPlaneShortConv, stop: ConvStage) -> Result<NpuGraph, TargetError> {
+    use ConvStage::*;
+    let d = m.d;
+    let taps = m.taps.len().checked_div(d).unwrap_or(0);
+    if m.q_in.len() != 3 * d * d
+        || m.s_in.len() != 3 * d
+        || m.q_out.len() != d * d
+        || m.s_out.len() != d
+        || taps < 3
+        || taps * d != m.taps.len()
+    {
+        return Err(TargetError::Invalid(format!("ShortConv tensors do not match d={d} with at least 3 taps")));
+    }
+    let out_ch = match stop {
+        InProj => 6 * d,
+        Combined => 3 * d,
+        Conv | Product => d,
+        Planes | Out => 2 * d,
+    };
+    let mut g = GraphBuilder::new(out_ch);
+    let dst = |g: &mut GraphBuilder, s: ConvStage, ch: usize| if s == stop { Ok(g.output()) } else { g.alloc_f32(ch) };
+    let input = g.input_f32(taps * d)?;
+    let (x, state) = (input.slice(0, d), input.slice(d, (taps - 1) * d));
+    let xin = g.alloc_i8(2 * d)?;
+    let xs = g.alloc_f32(d)?;
+    g.scale(x, m.inv_x, xs)?;
+    split_planes(&mut g, xs, m.k, xin)?;
+    let bcx2 = dst(&mut g, InProj, 6 * d)?;
+    g.linear(xin, 2, m.q_in, m.s_in, &vec![0.0; 3 * d], bcx2)?;
+    if stop == InProj {
+        return g.finish();
+    }
+    let bcx = dst(&mut g, Combined, 3 * d)?;
+    combine_planes(&mut g, bcx2, m.k, bcx)?;
+    if stop == Combined {
+        return g.finish();
+    }
+    let (b, c, xx) = (bcx.slice(0, d), bcx.slice(d, d), bcx.slice(2 * d, d));
+    let bx = if stop == Out { g.output().slice(d, d) } else { g.alloc_f32(d)? };
+    g.binary(Binary::Mul, b, xx, bx)?;
+    // the state taps in one command; the rows then sum pairwise, the current tap joining the
+    // partial sums as one more row
+    let rows = taps - 1;
+    let prod = g.alloc_f32(rows * d)?;
+    g.mul_const(state, &m.taps[..rows * d], prod)?;
+    let mut n = rows / 2 + rows % 2 + 1;
+    let mut acc = g.alloc_f32(n * d)?;
+    let half = rows / 2;
+    g.binary(Binary::Add, prod.slice(0, half * d), prod.slice(half * d, half * d), acc.slice(0, half * d))?;
+    if rows % 2 == 1 {
+        g.scale(prod.slice(2 * half * d, d), 1.0, acc.slice(half * d, d))?;
+    }
+    g.mul_const(bx, &m.taps[rows * d..], acc.slice((n - 1) * d, d))?;
+    while n > 1 {
+        let h = n / 2;
+        let next = if n == 2 { dst(&mut g, Conv, d)? } else { g.alloc_f32((h + n % 2) * d)? };
+        g.binary(Binary::Add, acc.slice(0, h * d), acc.slice(h * d, h * d), next.slice(0, h * d))?;
+        if n % 2 == 1 {
+            g.scale(acc.slice(2 * h * d, d), 1.0, next.slice(h * d, d))?;
+        }
+        acc = next;
+        n = h + n % 2;
+    }
+    let conv = acc;
+    if stop == Conv {
+        return g.finish();
+    }
+    let z = dst(&mut g, Product, d)?;
+    g.binary(Binary::Mul, c, conv, z)?;
+    if stop == Product {
+        return g.finish();
+    }
+    let planes = g.alloc_i8(2 * d)?;
+    split_product(&mut g, (c, conv), z, m.k, planes)?;
+    if stop == Planes {
+        let out = g.output();
+        g.dequant(planes, 1.0, 0.0, out)?;
+        return g.finish();
+    }
+    let y2 = g.alloc_f32(2 * d)?;
+    g.linear(planes, 2, m.q_out, m.s_out, &vec![0.0; d], y2)?;
+    let y = g.output().slice(0, d);
+    combine_planes(&mut g, y2, m.k, y)?;
     g.finish()
 }
 
@@ -729,8 +945,8 @@ mod tests {
         // 7680 FP32 channels (480 units): our LFM3-size reference graph, unary scale by 1/256 of
         // the tensor at 0xA20 into 0, then an add of 0x840 and 0 into 0x3C0.
         let mut g = GraphBuilder::new(64);
-        let a = Tensor { at: 0xA20, ch: 7680, int8: false };
-        let o = Tensor { at: 0, ch: 7680, int8: false };
+        let a = Tensor { at: 0xA20, ch: 7680, int8: false, input: false };
+        let o = Tensor { at: 0, ch: 7680, int8: false, input: false };
         g.scale(a, 1.0 / 256.0, o).unwrap();
         let common = [
             (0, 0x2020),
@@ -781,8 +997,8 @@ mod tests {
                 (205, NONE4),
             ],
         );
-        let b = Tensor { at: 0x840, ch: 7680, int8: false };
-        let o2 = Tensor { at: 0x3C0, ch: 7680, int8: false };
+        let b = Tensor { at: 0x840, ch: 7680, int8: false, input: false };
+        let o2 = Tensor { at: 0x3C0, ch: 7680, int8: false, input: false };
         g.binary(Binary::Add, o, b, o2).unwrap();
         let mut w: Vec<(usize, u32)> = common.to_vec();
         w.extend([
@@ -807,9 +1023,9 @@ mod tests {
     fn quantizer_words_match_reference_compiles() {
         // 7680 channels: binary multiply of 0x1E0 (second operand) and 0 into INT8 at 0x3C0.
         let mut g = GraphBuilder::new(64);
-        let a = Tensor { at: 0, ch: 7680, int8: false };
-        let b = Tensor { at: 0x1E0, ch: 7680, int8: false };
-        let o = Tensor { at: 0x3C0, ch: 7680, int8: true };
+        let a = Tensor { at: 0, ch: 7680, int8: false, input: false };
+        let b = Tensor { at: 0x1E0, ch: 7680, int8: false, input: false };
+        let o = Tensor { at: 0x3C0, ch: 7680, int8: true, input: false };
         g.quant_binary(Binary::Mul, a, b, 11.106_689, o).unwrap();
         words(
             &g.cmds[0],
@@ -886,7 +1102,7 @@ mod tests {
     fn two_pixel_input_words_match_reference_compiles() {
         // [1, 2048, 1, 2] input: FP32 conversion and the INT8 store at 0x780.
         let mut g = GraphBuilder::new(30720);
-        let dst = Tensor { at: 0x780, ch: 4096, int8: true };
+        let dst = Tensor { at: 0x780, ch: 4096, int8: true, input: false };
         g.input_pixels(2048, 2, f32::from_bits(0x42FE_FF00), f32::from_bits(0xBF00_7F00), dst).unwrap();
         words(
             &g.cmds[0],
@@ -957,8 +1173,8 @@ mod tests {
         // A store of 2048 INT8 values as plane 1 of 2 (the row-interleaved input store of our
         // [1, 2048, 2, 1] reference, PE1 half).
         let mut g = GraphBuilder::new(64);
-        let a = Tensor { at: 0x10, ch: 2048, int8: false };
-        let planes = Tensor { at: 0, ch: 4096, int8: true };
+        let a = Tensor { at: 0x10, ch: 2048, int8: false, input: false };
+        let planes = Tensor { at: 0, ch: 4096, int8: true, input: false };
         g.quant_act(a, &Pwl::linear(1.0), planes, Some((1, 2))).unwrap();
         let st = &g.cmds[1];
         for (i, v) in [(139, 0x4020_0001), (140, 2), (141, 1), (142, 1), (143, 0x400_0800)] {
@@ -996,8 +1212,8 @@ mod tests {
     fn dequantizer_words_match_reference_compiles() {
         // 2048 channels: INT8 at 0x80 to FP32 at 0x120.
         let mut g = GraphBuilder::new(64);
-        let a = Tensor { at: 0x80, ch: 2048, int8: true };
-        let o = Tensor { at: 0x120, ch: 2048, int8: false };
+        let a = Tensor { at: 0x80, ch: 2048, int8: true, input: false };
+        let o = Tensor { at: 0x120, ch: 2048, int8: false, input: false };
         g.dequant(a, f32::from_bits(0x3C00_8100), f32::from_bits(0x3B81_0100), o).unwrap();
         words(
             &g.cmds[0],
@@ -1111,5 +1327,118 @@ mod tests {
         assert_eq!(g.rmap.len(), g.commands * 960);
         assert_eq!(g.input.size, 4 * 2 * d);
         assert!(two_plane_ffn(&TwoPlaneFfn { d: 100, ..m }).is_err());
+    }
+
+    #[test]
+    fn constant_multiply_words_match_reference_compiles() {
+        // 2048 FP32 channels at 0x9A0 times 2048 constants from the weight section, into 0: the
+        // per-channel multiply of a depthwise 1 x 1 convolution in DEEPX's compile of an LFM3
+        // ShortConv graph (there the constants sit at unit 0xC400 of the weight section).
+        let mut g = GraphBuilder::new(2048);
+        let a = Tensor { at: 0x9A0, ch: 2048, int8: false, input: false };
+        let o = Tensor { at: 0, ch: 2048, int8: false, input: false };
+        let k: Vec<f32> = (0..2048).map(|i| i as f32 / 64.0).collect();
+        g.mul_const(a, &k, o).unwrap();
+        words(
+            &g.cmds[0],
+            &[
+                (0, 0x2020),
+                (1, 0x4040_2000),
+                (13, 0xA080),
+                (17, 0x3F80_0000),
+                (21, 0x3F80_0000),
+                (83, 1),
+                (85, 0x80_0080),
+                (86, 0x80_0001),
+                (87, 1),
+                (88, 0x80_0080),
+                (89, 0x1_0000),
+                (92, 0x8001_0004),
+                (94, 0x40_0000),
+                (102, 0x41_0000),
+                (113, 0x2000_0080),
+                (114, 0x80),
+                (115, 1),
+                (116, 0x80),
+                (118, 4),
+                (120, 0x0201_3F00),
+                (125, 0x41),
+                (130, 0x4001),
+                (131, 0x80_0080),
+                (134, 0xC001_0080),
+                (135, 0x80),
+                (136, 0x9A0),
+                (137, 0x80),
+                (138, 0x400_0000),
+                (133, 0x400_1000),
+                (168, 1),
+                (170, 0x1_0001),
+                (171, 1),
+                (172, 1),
+                (173, 0x1_0000),
+                (177, 0x1_0004),
+                (187, 0x41_0000),
+                (198, 0x4000_0001),
+                (200, 1),
+                (201, 0x80),
+                (205, NONE4),
+                (210, 1),
+            ],
+        );
+        assert_eq!(g.weight.len(), 4 * 2048);
+        assert_eq!(&g.weight[4..8], &(1.0f32 / 64.0).to_le_bytes());
+    }
+
+    #[test]
+    fn input_slices_load_from_the_input_region() {
+        let mut g = GraphBuilder::new(2048);
+        let x = g.input_f32(3 * 2048).unwrap();
+        let o = g.output();
+        g.mul_const(x.slice(2048, 2048), &[1.0; 2048], o).unwrap();
+        assert_eq!(g.cmds[0].get(134), 0x4001_0080);
+        assert_eq!(g.cmds[0].get(136), 0x80);
+        // a result, second operand or quantizer operand in the INPUT region is refused
+        let t = g.alloc_f32(2048).unwrap();
+        assert!(g.binary(Binary::Add, t, x.slice(0, 2048), o).is_err());
+        assert!(g.scale(t, 1.0, x.slice(0, 2048)).is_err());
+        let q = g.alloc_i8(2048).unwrap();
+        assert!(g.quant_act(x.slice(0, 2048), &Pwl::linear(1.0), q, None).is_err());
+    }
+
+    fn short_conv_parts(d: usize) -> (Vec<i8>, Vec<i8>, Vec<f32>) {
+        (vec![1i8; 3 * d * d], vec![1i8; d * d], (0..7 * d).map(|i| (i % 7) as f32 * 0.125).collect())
+    }
+
+    #[test]
+    fn short_conv_builds_and_passes_the_checks() {
+        let d = 256;
+        let (qi, qo, taps) = short_conv_parts(d);
+        let m = TwoPlaneShortConv {
+            d,
+            k: 256.0,
+            inv_x: 10.0,
+            q_in: &qi,
+            s_in: &vec![0.01; 3 * d],
+            q_out: &qo,
+            s_out: &vec![0.01; d],
+            taps: &taps,
+        };
+        for stop in [ConvStage::InProj, ConvStage::Combined, ConvStage::Conv, ConvStage::Product, ConvStage::Planes, ConvStage::Out] {
+            let g = two_plane_short_conv_until(&m, stop).unwrap();
+            assert_eq!(g.input.size, 4 * 7 * d);
+            let size = |n: &str| g.memory.iter().find(|r| r.name == n).unwrap().size as u64;
+            let r = crate::m1a_check::Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
+            let cmds = dxcc_command::decode(&g.rmap).unwrap();
+            assert_eq!(crate::m1a_check::check(&cmds, &r), Vec::<String>::new(), "{stop:?}");
+        }
+        let g = two_plane_short_conv(&m).unwrap();
+        assert_eq!(g.output.size, 4 * 2 * d);
+        // two constant fetches: the six state taps in one command, the current tap in another
+        let cmds = dxcc_command::decode(&g.rmap).unwrap();
+        let fetches: Vec<_> = cmds.iter().filter(|c| c.get(0) == crate::m1a::CLS_ELEMENTWISE && c.get(130) != 0).collect();
+        assert_eq!(fetches.len(), 2);
+        assert_eq!(fetches[0].get(131) >> 16, (6 * d / 16) as u32);
+        assert_eq!(fetches[0].get(136), (d / 16) as u32, "state rows start after x in the INPUT region");
+        assert!(two_plane_short_conv(&TwoPlaneShortConv { taps: &taps[..2 * d], ..m }).is_err());
     }
 }
