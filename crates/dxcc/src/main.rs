@@ -156,6 +156,21 @@ enum Cmd {
         #[arg(long)]
         device_split: bool,
     },
+    /// Build an LFM3 ShortConv operator (in_proj, B*x, causal depthwise conv over the state, C*conv,
+    /// out_proj) as one graph with two-plane INT8 inputs to both linear layers (tools/llm/sconv.py prep)
+    Sconv {
+        /// qin.npy (int8 [3D, D]: B, C, X rows), sin.npy, qout.npy (int8 [D, D]), sout.npy,
+        /// taps.npy ([T, D] FP32, tap-major) and sconv.json ({"k", "inv_x"})
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Identity strings in the output: own or dxcom
+        #[arg(long, default_value = "own")]
+        profile: String,
+        /// Stop after a stage and output it (in-proj, combined, conv, product, planes)
+        #[arg(long)]
+        until: Option<String>,
+    },
     /// Check command streams before they run on a device: checksums, SRAM bank words, processing
     /// element blocks and DMA ranges against the memory regions (exit status 1 on any problem)
     Validate { files: Vec<PathBuf> },
@@ -190,6 +205,32 @@ fn validate(d: &Dxnn) -> Result<Vec<String>> {
         out.extend(dxcc_target::m1a_check::check(&cmds, &r).into_iter().map(|e| format!("{}: {e}", p.join("/"))));
     }
     Ok(out)
+}
+
+/// Wraps a graph built by the graph builder (rank-2 input and output) in a DXNN file, validates
+/// its command stream and writes it.
+fn write_graph(g: &dxcc_target::NpuGraph, name: &str, profile: &str, output: &std::path::Path) -> Result<()> {
+    let prof = Profile::by_name(profile).with_context(|| format!("unknown profile {profile}"))?;
+    let meta = dxcc_emit::LayerMeta {
+        input_name: "x".into(),
+        output_name: "y".into(),
+        input_shape: vec![1, g.input.size / 4],
+        output_shape: vec![1, g.output.size / 4],
+        op_type: "Gemm".into(),
+        node_name: name.into(),
+        node_inputs: vec!["x".into()],
+        attrs: Default::default(),
+        calib_num: 0,
+        calib_method: "minmax".into(),
+    };
+    let tg = target("M1A")?;
+    let mut dx = dxcc_emit::assemble(tg.as_ref(), &meta, g, &prof);
+    let issues = validate(&dx)?;
+    if !issues.is_empty() {
+        bail!("the graph fails validation:\n{}", issues.join("\n"));
+    }
+    dx.write(output)?;
+    Ok(())
 }
 
 fn target(name: &str) -> Result<Box<dyn dxcc_target::Target>> {
@@ -482,27 +523,50 @@ fn main() -> Result<()> {
                 device_split: device_split || cfg["device_split"].as_bool() == Some(true),
             };
             let g = two_plane_ffn_until(&m, stop)?;
-            let prof = Profile::by_name(&profile).with_context(|| format!("unknown profile {profile}"))?;
-            let meta = dxcc_emit::LayerMeta {
-                input_name: "x".into(),
-                output_name: "y".into(),
-                input_shape: vec![1, g.input.size / 4],
-                output_shape: vec![1, g.output.size / 4],
-                op_type: "Gemm".into(),
-                node_name: "ffn2".into(),
-                node_inputs: vec!["x".into()],
-                attrs: Default::default(),
-                calib_num: 0,
-                calib_method: "minmax".into(),
-            };
-            let tg = target("M1A")?;
-            let mut dx = dxcc_emit::assemble(tg.as_ref(), &meta, &g, &prof);
-            let issues = validate(&dx)?;
-            if !issues.is_empty() {
-                bail!("the graph fails validation:\n{}", issues.join("\n"));
-            }
-            dx.write(&output)?;
+            write_graph(&g, "ffn2", &profile, &output)?;
             println!("{}: d={d} f={f} commands={} layers={} weight_bytes={}", output.display(), g.commands, g.layers, g.weight.len());
+        }
+        Cmd::Sconv { dir, output, profile, until } => {
+            use dxcc_target::m1a_graph::{ConvStage, TwoPlaneShortConv, two_plane_short_conv_until};
+            let stop = match until.as_deref() {
+                None => ConvStage::Out,
+                Some("in-proj") => ConvStage::InProj,
+                Some("combined") => ConvStage::Combined,
+                Some("conv") => ConvStage::Conv,
+                Some("product") => ConvStage::Product,
+                Some("planes") => ConvStage::Planes,
+                Some(s) => bail!("unknown stage {s}"),
+            };
+            let rd = |n: &str| npy::read(dir.join(n));
+            let (qin, sin, qout, sout, taps) = (rd("qin.npy")?, rd("sin.npy")?, rd("qout.npy")?, rd("sout.npy")?, rd("taps.npy")?);
+            let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("sconv.json"))?)?;
+            let num = |k: &str| cfg[k].as_f64().with_context(|| format!("sconv.json: {k}"));
+            if qin.shape.len() != 2 || qout.shape.len() != 2 || taps.shape.len() != 2 {
+                bail!("expected qin [3D, D], qout [D, D] and taps [T, D]");
+            }
+            let d = qin.shape[1];
+            let i8s = |a: &npy::Array| a.data.iter().map(|&v| v as i8).collect::<Vec<i8>>();
+            let (qi, qo) = (i8s(&qin), i8s(&qout));
+            let m = TwoPlaneShortConv {
+                d,
+                k: num("k")? as f32,
+                inv_x: num("inv_x")? as f32,
+                q_in: &qi,
+                s_in: &sin.data,
+                q_out: &qo,
+                s_out: &sout.data,
+                taps: &taps.data,
+            };
+            let g = two_plane_short_conv_until(&m, stop)?;
+            write_graph(&g, "sconv", &profile, &output)?;
+            println!(
+                "{}: d={d} taps={} commands={} layers={} weight_bytes={}",
+                output.display(),
+                taps.shape[0],
+                g.commands,
+                g.layers,
+                g.weight.len()
+            );
         }
         Cmd::Validate { files } => {
             let mut bad = 0;
