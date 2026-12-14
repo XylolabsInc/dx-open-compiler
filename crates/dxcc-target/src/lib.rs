@@ -8,6 +8,7 @@ pub mod m1a;
 pub mod m1a_check;
 pub mod m1a_conv;
 pub mod m1a_graph;
+pub mod m1a_rows;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TargetError {
@@ -76,6 +77,9 @@ pub struct TensorLayout {
     pub size: usize,
     pub name_encoded: &'static str,
     pub region: &'static str,
+    /// `FORMATTED` INT8 encoding with this (scale, bias): the device's own INT8 values in blocks of
+    /// 64 channels (DEEPX's form for an input fed by a uint8 cast); `None` is `ALIGNED` FP32.
+    pub formatted: Option<(f64, f64)>,
 }
 
 /// The chip-specific part of one compiled NPU graph.

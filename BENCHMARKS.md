@@ -67,3 +67,14 @@ Qwen3-0.6B with its 28 feed-forward blocks as two-plane graphs (one slice; its 3
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Fused feed-forward graphs | 0.0138 | 92.3% | 0.0125 | 97.4% | 25.4 ms |
 | DX-COM pack | 0.0446 | 88.4% | 0.0314 | 92.9% | 27.9 ms |
+
+## Prefill feed-forward block
+
+`dxcc ffn2 --rows 128` builds the same two-plane block over 128 tokens per call. The host writes both INT8 planes of each token (512 KB per call) and reads back the block output (1 MB); DX-COM's separate gate/up and down graphs over 128 rows move 13.25 MB, most of it the 7680-wide intermediate. On LFM3-1.7B layer 5 with INT8 weights, two frames of 128 activation rows (driver 3.2.2):
+
+| 128 rows, one core | Device time | Transfer per call | Per-row cosine to FP32 (min) |
+| --- | ---: | ---: | ---: |
+| Two-plane block, one graph | 11.35 ms | 1.5 MB | 0.99954 |
+| DX-COM gate/up and down graphs (5 output-channel tiles) | 4.80 ms | 13.25 MB | |
+
+The block does twice the multiplies of the single-plane graphs (both planes through both projections); its linear commands use DX-COM's many-pixel tiling (FORMAT.md section 4c). Of the 11.35 ms, the gate and up projections take 3.73 ms, the elementwise chain 2.21 ms and the residual, the plane conversions and the 7680-wide down projection 5.16 ms.

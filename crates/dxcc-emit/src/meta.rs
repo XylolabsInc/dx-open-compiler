@@ -117,18 +117,22 @@ pub fn graph_info(inputs: &[&str], outputs: &[&str], graph: &str) -> Vec<u8> {
 }
 
 fn tensor(name: &str, shape: &[usize], t: &TensorLayout) -> Value {
+    let (enc, layout, scale, bias) = match t.formatted {
+        Some((s, b)) => ("INT8", "FORMATTED", json!(s), json!(b)),
+        None => ("FLOAT32", "ALIGNED", Value::Null, Value::Null),
+    };
     json!({
         "name": name,
         "dtype": "FLOAT32",
         "shape": shape,
         "name_encoded": t.name_encoded,
-        "dtype_encoded": "FLOAT32",
+        "dtype_encoded": enc,
         "shape_encoded": t.shape_encoded,
-        "layout": "ALIGNED",
+        "layout": layout,
         "align_unit": t.align_unit,
         "transpose": t.transpose,
-        "scale": null,
-        "bias": null,
+        "scale": scale,
+        "bias": bias,
         "memory": {"name": t.region, "offset": 0, "size": t.size, "type": "DRAM"},
     })
 }

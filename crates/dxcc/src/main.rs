@@ -157,6 +157,13 @@ enum Cmd {
         /// Split the input into its two planes on the device (graph input [1, D] instead of [1, 2D])
         #[arg(long)]
         device_split: bool,
+        /// Build the block over this many tokens at once (a prefill block): the host writes both
+        /// INT8 planes of every token as a FORMATTED input [1, D, 2, ROWS], the output is [1, D, 1, ROWS]
+        #[arg(long)]
+        rows: Option<usize>,
+        /// With --rows: describe the input and output as rank-2 FP32 vectors of the same bytes
+        #[arg(long)]
+        raw_io: bool,
     },
     /// Build an LFM3 ShortConv operator (in_proj, B*x, causal depthwise conv over the state, C*conv,
     /// out_proj) as one graph with two-plane INT8 inputs to both linear layers (tools/llm/sconv.py prep)
@@ -212,12 +219,23 @@ fn validate(d: &Dxnn) -> Result<Vec<String>> {
 /// Wraps a graph built by the graph builder (rank-2 input and output) in a DXNN file, validates
 /// its command stream and writes it.
 fn write_graph(g: &dxcc_target::NpuGraph, name: &str, profile: &str, output: &std::path::Path) -> Result<()> {
+    write_graph_shaped(g, name, profile, output, (vec![1, g.input.size / 4], vec![1, g.output.size / 4]))
+}
+
+/// As [`write_graph`] with the logical input and output shapes.
+fn write_graph_shaped(
+    g: &dxcc_target::NpuGraph,
+    name: &str,
+    profile: &str,
+    output: &std::path::Path,
+    (input_shape, output_shape): (Vec<usize>, Vec<usize>),
+) -> Result<()> {
     let prof = Profile::by_name(profile).with_context(|| format!("unknown profile {profile}"))?;
     let meta = dxcc_emit::LayerMeta {
         input_name: "x".into(),
         output_name: "y".into(),
-        input_shape: vec![1, g.input.size / 4],
-        output_shape: vec![1, g.output.size / 4],
+        input_shape,
+        output_shape,
         op_type: "Gemm".into(),
         node_name: name.into(),
         node_inputs: vec!["x".into()],
@@ -487,8 +505,8 @@ fn main() -> Result<()> {
             }
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
-        Cmd::Ffn2 { dir, output, profile, until, device_split } => {
-            use dxcc_target::m1a_graph::{FfnStage, Pwl, TwoPlaneFfn, two_plane_ffn_until};
+        Cmd::Ffn2 { dir, output, profile, until, device_split, rows, raw_io } => {
+            use dxcc_target::m1a_graph::{FfnStage, Pwl, RowsIo, TwoPlaneFfn, ffn_rows_shapes, two_plane_ffn_rows, two_plane_ffn_until};
             let stop = match until.as_deref() {
                 None => FfnStage::Out,
                 Some("x-planes") => FfnStage::XPlanes,
@@ -532,8 +550,20 @@ fn main() -> Result<()> {
                 device_split: device_split || cfg["device_split"].as_bool() == Some(true),
                 down_split: cfg["down_split"].as_u64().unwrap_or(1) as usize,
             };
-            let g = two_plane_ffn_until(&m, stop)?;
-            write_graph(&g, "ffn2", &profile, &output)?;
+            let g = match rows {
+                Some(r) => {
+                    let io = if raw_io { RowsIo::Raw } else { RowsIo::Formatted };
+                    let g = two_plane_ffn_rows(&m, r, stop, io)?;
+                    let out_ch = g.output.size / 4;
+                    write_graph_shaped(&g, "ffn2", &profile, &output, ffn_rows_shapes(d, r, io, out_ch))?;
+                    g
+                }
+                None => {
+                    let g = two_plane_ffn_until(&m, stop)?;
+                    write_graph(&g, "ffn2", &profile, &output)?;
+                    g
+                }
+            };
             println!("{}: d={d} f={f} commands={} layers={} weight_bytes={}", output.display(), g.commands, g.layers, g.weight.len());
         }
         Cmd::Sconv { dir, output, profile, until } => {

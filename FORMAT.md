@@ -189,6 +189,33 @@ In the same compile, a `[1, 12288, 1, 1]` graph input that feeds such a convolut
 
 A command whose PE1 bank word (205) is left 0 instead of `0x3F3F_3F3F` stalled a DX-M1 until the NPU was recovered [S]. `dxcc validate` checks every command stream before it goes to a device: checksums; words 120 and 205 set and naming banks below 18; PE blocks enabled where their banks are named; SRAM addresses inside the 18 banks and loads in named banks; and every DRAM range inside its memory region. All 1008 files pass: 635 reference compiles, 114 DEEPX-compiled LFM3-1.7B graphs and 259 of our own (LLM packs, convolutions, feed-forward graphs) [T], and so do the 18 ShortConv graphs of section 4b. DEEPX's compiles of fused LFM3-1.7B graphs (a whole feed-forward block or ShortConv operator in one graph) do not: they contain commands with word 13 set and word 83 zero, and a linear tile with a second operand load (word 126) of a different size. The validator keeps these rules for the graphs we build [R] [T].
 
+## 4c. Many pixels
+
+DEEPX's compiles of `[1, K, 1, P]` linear layers with P = 128 (batched prefill) follow one scheme [R], which `m1a_rows` in `dxcc-target` reproduces: every word of the linear commands of three of them (K x N = 2048 x 2048, 2048 x 15360 and 7680 x 2048) [T].
+
+An INT8 tensor over P pixels is stored in blocks of 64 channels, `[K / 64][P][64]`: byte `((c / 64) P + p) 64 + c % 64` holds pixel p, channel c. The input conversion writes this layout from FP32 rows `[P][K]`, a group of pixels per command (64 of 2048 channels, 26 of 7680), with a store of K / 64 segments of one unit per pixel, P units apart [R]. Its words are those of the two-pixel conversion of section 4b with the group's pixel count: 83 `64 px + 1`, 85 `4 K / 64 px << 16 | 4`, 86 `4 K / 64 << 16 | px`, 95 `px << 16 | 1`, 96 px, 97 `K << 16 | px`, 116 `K / 64 px` [R].
+
+A linear layer runs its pixels in groups of at most 64. For each output tile (PE0 and PE1 channels as in section 4) there is one command per group; the first fetches the tile's weights, the others reuse them [R]:
+
+| Word (PE1 at +85) | Content |
+| --- | --- |
+| 83 | 64 x pixels of the group |
+| 92 | `0x8100_0100 \| min(px, 32) << 16` |
+| 93 | `r << 26 \| (px - r)`, `r = (px - 1) % min(px, 32) + 1` |
+| 95, 96 | `1 << 16 \| px`, px |
+| 98 | `px << 16 \| channels` |
+| 115, 116 | `4 px`, `4 << 16 \| px x channels / 16` |
+| 119 | `floor(2^30 / px) + 1` |
+| 125 / 210 | 0x41 with the weight fetch, 0x5 on the tile's last group, 0x1 on the others |
+| 134-138 | input load: `(0x4000 \| K / 64) << 16 \| px` (`0xC000` from the OUTPUT region), P, the group's first block, px, SRAM |
+| 139-143 / 224-228 | store: `(0x4000 \| px) << 16 \| channels / 16`, the output row in units, the row of the group's first pixel plus the tile's channel offset, channels / 16, SRAM |
+
+The same formulas give the single- and two-pixel words. Banks: PE0's weights from bank 0, PE1's after them, then per buffer the group's input, PE0's output and PE1's output. A double-buffered plan alternates two buffers from command to command, each command stores the previous command's outputs and one store ends the layer; a single-buffered plan follows every command with a store. For each mode the plan takes the fewest tiles that fit 18 banks, with the fewest groups; the single-buffered plan only when it needs fewer tiles: 2048 x 2048 is double-buffered with 2 groups of 64 and tiles of 384, 320 and 320 channels per PE, 2048 x 15360 single-buffered with 18 tiles of 448 or 384, 7680 x 2048 double-buffered with groups of 43, 43 and 42 pixels and 16 tiles of 64 [R] [T].
+
+An input fed through a uint8 cast is `FORMATTED`: `dtype_encoded` INT8, scale 1 - 2^-16 (0.9999847412109375), bias -128, and the host writes the device's own INT8 values in the blocked layout. The linear commands then load it from the INPUT region (class `0x4000` in word 134) with no conversion command [R].
+
+`dxcc ffn2 --rows M` builds the two-plane feed-forward block of section 4b over M tokens. The host writes both INT8 planes of every token as one `FORMATTED` input `[1, D, 2, M]` (pixel p < M: plane 0 of token p; p >= M: plane 1 of token p - M), the gate and up projections run over the 2M pixels into FP32 rows, the elementwise commands of section 4b work on the rows in chunks of one SRAM bank, two conversions from the OUTPUT region write the planes of the down-projection input, and the output is `[1, D, 1, M]` stored channel-last. On a DX-M1 a quantizer and a dequantizer over 32768 channels (`0x8000` in their 16-bit channel fields) gave wrong values, while 16384 work, so those two run on half chunks. With M = 128, LFM3-1.7B's layer-5 block matches the host model of `tools/llm/ffn2.py` within 1.8e-4 [S].
+
 ## 5. Quantization constants
 
 Rules that reproduce the reference compiles [R] [T], all in FP32 unless stated:

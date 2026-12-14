@@ -12,6 +12,10 @@ y_hi + y_lo / k. The host splits the graph input; the device splits the down-pro
     ffn2.py inputs   --dir DIR --x X.npy --out INPUT_DIR
     ffn2.py score    --dir DIR --w13 W13.npy --w2 W2.npy --x X.npy --outputs OUT_DIR [--json FILE]
 
+With --rows M, inputs, emulate and score treat the block built by `dxcc ffn2 --rows M` (M tokens
+per call): the host writes both INT8 planes of each token as blocks of 64 channels over 2M pixels,
+and the graph outputs M rows of D (written raw with `--raw-io`).
+
 W13 is [2F, D] (gate rows, then up rows), W2 is [D, F], X holds one input row per token. prep
 writes the quantized tensors and the SiLU table that `dxcc ffn2 DIR -o ffn.dxnn` compiles.
 """
@@ -207,13 +211,14 @@ def ffn_fp32(x, w13, w2):
     return (silu(gu[:, :f]) * gu[:, f:]) @ w2.T.astype(np.float64)
 
 
-def load_dir(d):
+def load_dir(d, rows=None):
     d = Path(d)
     P = {k: np.load(d / f"{k}.npy") for k in ("q13", "s13", "q2", "s2", "silu")}
     for k in ("b13", "b2"):  # optional per-row biases (prefix B, added by each plane)
         if (d / f"{k}.npy").exists():
             P[k] = np.load(d / f"{k}.npy").astype(np.float32)
     P.update(json.loads((d / "ffn2.json").read_text()))
+    P["rows"] = rows
     return P
 
 
@@ -223,6 +228,22 @@ def split_host(x, inv_x, k):
     qh = np.clip(np.rint(x * np.float32(inv_x)), -127, 127).astype(np.float32)
     xh = qh / np.float32(inv_x)
     return np.concatenate([xh, np.float32(k) * (x - xh)], 1).astype(np.float32)
+
+
+def host_planes(x, inv_x, k):
+    """Both INT8 planes of x as the device splits them: xs = x inv_x, q_hi = round(xs),
+    q_lo = round(k (xs - q_hi)) (inputs truncated and results rounded to 15 mantissa bits)."""
+    xs = r15(t15(x) * np.float32(inv_x))
+    q_hi = np.clip(np.rint(xs), -128, 127)
+    q_lo = np.clip(np.rint(r15(np.float32(k) * r15(xs - q_hi))), -128, 127)
+    return q_hi, q_lo
+
+
+def blocks(q_hi, q_lo):
+    """Input bytes of a --rows graph: the planes of M tokens as INT8 blocks [D / 64][2M][64]
+    (pixel p < M: plane 0 of token p, p >= M: plane 1 of token p - M)."""
+    q = np.concatenate([q_hi, q_lo], 0).astype(np.int8)  # [2M][D]
+    return np.ascontiguousarray(q.reshape(len(q), -1, 64).transpose(1, 0, 2))
 
 
 def convert(x, inv):
@@ -240,10 +261,8 @@ def emulate(x, P, exact_silu=False, stages=False):
     With stages=True, also the intermediates that `dxcc ffn2 --until STAGE` outputs."""
     k, d = np.float32(P["k"]), x.shape[1]
     f = P["q13"].shape[0] // 2
-    if P.get("device_split"):  # the graph scales x (inputs truncated to 15 bits), then splits it
-        xs = r15(t15(x) * np.float32(P["inv_x"]))
-        q_hi = np.clip(np.rint(xs), -128, 127)
-        q_lo = np.clip(np.rint(r15(k * r15(xs - q_hi))), -128, 127)
+    if P.get("device_split") or P.get("rows"):  # split on the device, or by the host the same way
+        q_hi, q_lo = host_planes(x, P["inv_x"], k)
     else:
         xin = convert(split_host(x, P["inv_x"], k), P["inv_x"])
         q_hi, q_lo = xin[:, :d], xin[:, d:]
@@ -256,7 +275,7 @@ def emulate(x, P, exact_silu=False, stages=False):
     ph = np.clip(np.rint(p), -128, 127)
     r = r15(p - ph)
     pl = np.clip(np.rint(r15(k * r)), -128, 127)
-    parts = int(P.get("down_split", 1) or 1)
+    parts = 1 if P.get("rows") else int(P.get("down_split", 1) or 1)
     if parts > 1:  # one linear layer per K slice, the slices summed in FP32 (FP24 rounding) in order
         kp = f // parts
         y_hi = y_lo = None
@@ -274,6 +293,10 @@ def emulate(x, P, exact_silu=False, stages=False):
     # the down projection reads its planes interleaved every 64 channels
     planes = np.stack([ph.reshape(len(ph), -1, 64), pl.reshape(len(pl), -1, 64)], 2).reshape(len(ph), -1)
     xplanes = np.stack([q_hi.reshape(len(q_hi), -1, 64), q_lo.reshape(len(q_lo), -1, 64)], 2).reshape(len(q_hi), -1)
+    if P.get("rows"):  # one frame of M tokens: row blocks, flattened
+        flat = lambda *a: np.concatenate([v.reshape(-1) for v in a])[None, :]
+        return {"gate-up": flat(gu_hi[:, :f], gu_lo[:, :f], gu_hi[:, f:], gu_lo[:, f:]), "product": flat(p),
+                "down": flat(y_hi, y_lo), "out": flat(y)}
     return {"x-planes": xplanes, "gate-up": cat(gu_hi, gu_lo), "combined": gu, "silu": sg, "product": p, "planes": planes,
             "down": cat(y_hi, y_lo), "out": y}
 
@@ -323,7 +346,7 @@ def prep(a):
 
 
 def cmd_emulate(a):
-    P = load_dir(a.dir)
+    P = load_dir(a.dir, a.rows)
     x = np.load(a.x).astype(np.float32)
     ref = ffn_fp32(x, np.load(a.w13), np.load(a.w2))
     res = {"emulated": row_stats(emulate(x, P), ref), "emulated_exact_silu": row_stats(emulate(x, P, True), ref)}
@@ -332,20 +355,50 @@ def cmd_emulate(a):
         Path(a.json).write_text(json.dumps(res, indent=1))
 
 
+def frames(x, rows):
+    """Frames of `rows` tokens (whole frames only)."""
+    return [x[i:i + rows] for i in range(0, len(x) - rows + 1, rows)]
+
+
 def cmd_inputs(a):
-    P = load_dir(a.dir)
+    P = load_dir(a.dir, a.rows)
     x = np.load(a.x).astype(np.float32)
-    xs = x if P.get("device_split") else split_host(x, P["inv_x"], P["k"])
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    if a.rows:
+        fr = frames(x, a.rows)
+        for i, xf in enumerate(fr):
+            blocks(*host_planes(xf, P["inv_x"], P["k"])).tofile(out / f"x_{i}.bin")
+        print(f"{len(fr)} frames of {a.rows} tokens ({2 * a.rows * x.shape[1]} bytes) in {out}")
+        return
+    xs = x if P.get("device_split") else split_host(x, P["inv_x"], P["k"])
     for i, row in enumerate(xs):
         row.astype("<f4").tofile(out / f"x_{i}.bin")
     print(f"{len(xs)} frames of {xs.shape[1]} values in {out}")
 
 
 def cmd_score(a):
-    P = load_dir(a.dir)
+    P = load_dir(a.dir, a.rows)
     x = np.load(a.x).astype(np.float32)
+    if a.rows:  # one output file per frame of M tokens: rows [M][D] (or the stage's row blocks)
+        fr = frames(x, a.rows)
+        stage = a.stage or "out"
+        emu = np.concatenate([emulate(xf, P, stages=True)[stage] for xf in fr])
+        dev = np.stack([np.fromfile(Path(a.outputs) / f"y_{i}.bin", "<f4") for i in range(len(fr))])
+        if stage == "out":
+            emu, dev = emu.reshape(-1, x.shape[1]), dev.reshape(-1, x.shape[1])
+        bad = np.abs(dev - emu) > 1e-3 * np.maximum(np.abs(emu), 1)
+        res = {"stage": stage, "frames": len(fr), "device_vs_emulated": row_stats(dev, emu),
+               "max_abs": float(np.abs(dev - emu).max()), "mismatch_fraction": float(bad.mean())}
+        if stage == "out":
+            xr = np.concatenate(fr)
+            ref = ffn_fp32(xr, np.load(a.w13), np.load(a.w2)) if a.w13 else None
+            if ref is not None:
+                res["device_vs_fp32"], res["emulated_vs_fp32"] = row_stats(dev, ref), row_stats(emu, ref)
+        print(json.dumps(res, indent=1))
+        if a.json:
+            Path(a.json).write_text(json.dumps(res, indent=1))
+        return
     if a.stage:  # an intermediate (dxcc ffn2 --until STAGE) against the emulator only
         emu = emulate(x, P, stages=True)[a.stage]
         dev = np.stack([np.fromfile(Path(a.outputs) / f"y_{i}.bin", "<f4") for i in range(len(x))])[:, :emu.shape[1]]
@@ -386,6 +439,7 @@ def main():
     p.add_argument("--device-split", action="store_true", help="the graph splits x itself (input [1, D])")
     p.add_argument("--down-split", type=int, default=1, help="K slices of the down projection (dxcc linear_split)")
     p.add_argument("--silu-uniform", type=float, default=0.1, help="share of a uniform [-16, 16] term in the data fit")
+    p.add_argument("--rows", type=int, help="tokens per call of a block built with dxcc ffn2 --rows")
     a = p.parse_args()
     {"prep": prep, "emulate": cmd_emulate, "inputs": cmd_inputs, "score": cmd_score}[a.cmd](a)
 
