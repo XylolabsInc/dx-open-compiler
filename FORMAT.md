@@ -107,6 +107,7 @@ SRAM is addressed in 64-byte units with banks of `0x800` units (128 KiB); addres
 - Mode, first that fits with one 64-channel unit per PE: two PEs double-buffered (two buffers per PE), two PEs with one buffer each, or PE0 alone with one buffer (very wide inputs, 16384 channels and up in our set). [R] [T]
 - Tiles: the fewest that fit the 18 banks in that mode, with at most 4096 channels per PE tile; each PE's units are spread over the tiles, larger tiles first. [R] [T]
 - Double-buffered plans store tile i-1 inside the command of tile i and end with one store; single-buffered plans follow every tile with a store command. [R]
+- One 64-channel unit of weights takes K / 2048 banks, so wide inputs leave room for little: at K = 7680 the plan is single-buffered with one unit per PE per tile. A graph can cut K into slices instead, one linear layer per slice and FP32 adds of their outputs; each slice of 3840 then tiles double-buffered. The two-plane LFM3-1.7B feed-forward graph with its down projection cut in two takes 1.204 ms on the device instead of 1.310 ms, and still matches its host model [S].
 
 ### Scale and bias loads
 

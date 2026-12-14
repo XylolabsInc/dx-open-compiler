@@ -54,9 +54,16 @@ The 13 ShortConv operators then run as one graph each as well (`dxcc sconv`, `to
 
 | LFM3-1.7B | WikiText-2 KL | top-1 | Chat KL | top-1 | Decode | Calls per token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fused feed-forward and ShortConv graphs | 0.0182 | 93.0% | 0.0071 | 96.4% | 53.9 ms | 59 + head |
+| Fused feed-forward (down projection in two K slices) and ShortConv graphs | 0.0180 | 93.0% | 0.0075 | 94.4% | 51.2 ms | 59 + head |
+| Fused feed-forward and ShortConv graphs | 0.0182 | 93.0% | 0.0071 | 96.4% | 53.8 ms | 59 + head |
 | Fused feed-forward graphs | 0.0283 | 91.6% | 0.0092 | 97.7% | 54.4 ms | 72 + head |
-| Deployed graphs | 0.0488 | 88.4% | 0.0264 | 90.1% | 56.2 ms | 96 + head |
+| Deployed graphs | 0.0488 | 88.4% | 0.0264 | 90.1% | 56.0 ms | 96 + head |
 
-Decode is the mean of five alternating triples of 128 tokens with one runtime build. Per token, the fused stack spends 40.2 ms in the device's own timing of the layer graphs (38.0 ms deployed), 6.5 ms in the LM head and 6.8 ms between calls (11.2 ms deployed).
+Decode is the mean of five alternating rounds of 128 tokens with one runtime build (the third row from an earlier series). The down projection reads 7680 values, too wide for double-buffered tiles; cut into two slices of 3840 (`down_split` in `ffn2.json`), one fused block takes 1.20 ms on the device instead of 1.31 ms. Per token, the fastest stack spends 37.7 ms in the device's own timing of the layer graphs (38.0 ms deployed), 6.5 ms in the LM head and 6.7 ms between calls (11.1 ms deployed).
 
+Qwen3-0.6B with its 28 feed-forward blocks as two-plane graphs (one slice; its 3072-wide down projection already tiles double-buffered) and everything else from the DX-COM pack, traced and timed the same way:
+
+| Qwen3-0.6B | WikiText-2 KL | top-1 | Chat KL | top-1 | Decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fused feed-forward graphs | 0.0138 | 92.3% | 0.0125 | 97.4% | 25.4 ms |
+| DX-COM pack | 0.0446 | 88.4% | 0.0314 | 92.9% | 27.9 ms |
