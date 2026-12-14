@@ -49,3 +49,14 @@ With all 24 LFM3-1.7B feed-forward blocks as two-plane graphs (the input split o
 | Deployed gate/up and down graphs, host SiLU and rescale | 0.0488 | 88.4% | 0.0264 | 90.1% | 56.0 ms |
 
 Decode time per token is the mean of five alternating pairs of 128 tokens with the same runtime build. One fused block takes 1.40 ms per call (1.32 ms on the device), against 0.87 + 0.57 = 1.44 ms for the two graphs of the deployed pack (1.27 ms on the device) before the host's SiLU and rescale between them; five alternating pairs of 300 calls each. `tools/experiments/ffn_rescale.py` reproduces the first table.
+
+The 13 ShortConv operators then run as one graph each as well (`dxcc sconv`, `tools/llm/sconv.py`): in_proj and out_proj on two INT8 planes, the gating products and the seven conv taps in FP32 on the device, the six earlier B*x rows passed in by the host. Per-row cosine to FP32 of the operator output over 8 rows per layer is 0.99982 to 0.99996, and the device matches the host model. With both kinds of fused graphs:
+
+| LFM3-1.7B | WikiText-2 KL | top-1 | Chat KL | top-1 | Decode | Calls per token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fused feed-forward and ShortConv graphs | 0.0182 | 93.0% | 0.0071 | 96.4% | 53.9 ms | 59 + head |
+| Fused feed-forward graphs | 0.0283 | 91.6% | 0.0092 | 97.7% | 54.4 ms | 72 + head |
+| Deployed graphs | 0.0488 | 88.4% | 0.0264 | 90.1% | 56.2 ms | 96 + head |
+
+Decode is the mean of five alternating triples of 128 tokens with one runtime build. Per token, the fused stack spends 40.2 ms in the device's own timing of the layer graphs (38.0 ms deployed), 6.5 ms in the LM head and 6.8 ms between calls (11.2 ms deployed).
+
