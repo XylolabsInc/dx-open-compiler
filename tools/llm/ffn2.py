@@ -210,6 +210,9 @@ def ffn_fp32(x, w13, w2):
 def load_dir(d):
     d = Path(d)
     P = {k: np.load(d / f"{k}.npy") for k in ("q13", "s13", "q2", "s2", "silu")}
+    for k in ("b13", "b2"):  # optional per-row biases (prefix B, added by each plane)
+        if (d / f"{k}.npy").exists():
+            P[k] = np.load(d / f"{k}.npy").astype(np.float32)
     P.update(json.loads((d / "ffn2.json").read_text()))
     return P
 
@@ -226,9 +229,10 @@ def convert(x, inv):
     return np.clip(np.rint(r15(t15(x) * np.float32(inv))), -128, 127)
 
 
-def linear(q_in, q_w, s):
+def linear(q_in, q_w, s, b=None):
     acc = r15((q_in.astype(np.float64) @ q_w.T.astype(np.float64)).astype(np.float32))
-    return r15(t15(s)[None, :] * acc)
+    y = r15(t15(s)[None, :] * acc)
+    return y if b is None else r15(y + t15(b)[None, :])
 
 
 def emulate(x, P, exact_silu=False, stages=False):
@@ -243,7 +247,8 @@ def emulate(x, P, exact_silu=False, stages=False):
     else:
         xin = convert(split_host(x, P["inv_x"], k), P["inv_x"])
         q_hi, q_lo = xin[:, :d], xin[:, d:]
-    gu_hi, gu_lo = linear(q_hi, P["q13"], P["s13"]), linear(q_lo, P["q13"], P["s13"])
+    b13, b2 = P.get("b13"), P.get("b2")
+    gu_hi, gu_lo = linear(q_hi, P["q13"], P["s13"], b13), linear(q_lo, P["q13"], P["s13"], b13)
     gu = r15(gu_hi + r15(gu_lo * np.float32(1 / k)))
     g, u = gu[:, :f], gu[:, f:]
     sg = r15(silu(g.astype(np.float64)).astype(np.float32)) if exact_silu else pwl(g, P["silu"])
@@ -257,10 +262,11 @@ def emulate(x, P, exact_silu=False, stages=False):
         y_hi = y_lo = None
         for j in range(parts):
             q2j = P["q2"][:, j * kp:(j + 1) * kp]
-            h, lo = linear(ph[:, j * kp:(j + 1) * kp], q2j, P["s2"]), linear(pl[:, j * kp:(j + 1) * kp], q2j, P["s2"])
+            bj = b2 if j == 0 else None  # the bias rides on the first slice
+            h, lo = linear(ph[:, j * kp:(j + 1) * kp], q2j, P["s2"], bj), linear(pl[:, j * kp:(j + 1) * kp], q2j, P["s2"], bj)
             y_hi, y_lo = (h, lo) if y_hi is None else (r15(y_hi + h), r15(y_lo + lo))
     else:
-        y_hi, y_lo = linear(ph, P["q2"], P["s2"]), linear(pl, P["q2"], P["s2"])
+        y_hi, y_lo = linear(ph, P["q2"], P["s2"], b2), linear(pl, P["q2"], P["s2"], b2)
     y = r15(y_hi + r15(y_lo * np.float32(1 / k)))
     if not stages:
         return y
