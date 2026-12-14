@@ -1,0 +1,19 @@
+[package]
+name = "dxcc-emit"
+description = "Lower IR graphs to DXNN v9 files for DEEPX NPUs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dxcc-container.workspace = true
+dxcc-command.workspace = true
+dxcc-ir.workspace = true
+dxcc-quant.workspace = true
+dxcc-target.workspace = true
+dxcc-onnx.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

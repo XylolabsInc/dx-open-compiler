@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! Library side of the `dxcc` command line: reading back compiled linear layers and simulating
+//! them on the host with the device's INT8 arithmetic.
+
+pub mod npy;
+pub mod refcheck;
+
+use anyhow::{Context, Result, bail};
+use dxcc_container::Dxnn;
+use dxcc_quant::numerics::{InputQuant, linear_int8};
+use dxcc_target::{LinearSpec, Target};
+
+/// One linear NPU graph read back from a DXNN file.
+pub struct DecodedLinear {
+    pub spec: LinearSpec,
+    pub q: Vec<i8>,
+    pub scale: Vec<f32>,
+    pub bias: Vec<f32>,
+    pub inv: f32,
+    pub off: f32,
+    pub input_name: String,
+    pub output_name: String,
+    pub input_shape: Vec<usize>,
+    pub output_shape: Vec<usize>,
+}
+
+fn shape(v: &serde_json::Value) -> Vec<usize> {
+    v["shape"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default()
+}
+
+pub fn decode_linear(target: &dyn Target, d: &Dxnn) -> Result<DecodedLinear> {
+    let npu = target.npu_name();
+    let graphs = d.header["data"]["compiled_data"][npu].as_object().context("no compiled data for this target")?;
+    if graphs.len() != 1 {
+        bail!("expected one NPU graph, found {}", graphs.len());
+    }
+    let g = graphs.keys().next().unwrap().clone();
+    let info = d.section_json(&["compiled_data", npu, &g, "rmap_info"]).context("rmap_info")?;
+    let (inp, out) = (&info["inputs"][0], &info["outputs"][0]);
+    let (ishape, oshape) = (shape(inp), shape(out));
+    let spec = LinearSpec { k: ishape.iter().product(), n: oshape.iter().product(), flat_input: ishape.len() == 2 };
+    let rmap = d.section(&["compiled_data", npu, &g, "rmap"]).context("rmap")?;
+    let weight = d.section(&["compiled_data", npu, &g, "weight"]).context("weight")?;
+    let (q, scale, bias) = target.unpack_linear(spec, weight)?;
+    let (inv, off) = target.input_constants(spec, rmap)?;
+    Ok(DecodedLinear {
+        spec,
+        q,
+        scale,
+        bias,
+        inv,
+        off,
+        input_name: inp["name"].as_str().unwrap_or("").into(),
+        output_name: out["name"].as_str().unwrap_or("").into(),
+        input_shape: ishape,
+        output_shape: oshape,
+    })
+}
+
+impl DecodedLinear {
+    /// Host model of the device for one input vector.
+    pub fn simulate(&self, x: &[f32]) -> Vec<f32> {
+        let iq = InputQuant::from_constants(self.inv, self.off);
+        let qx: Vec<i8> = x.iter().map(|&v| iq.quantize(v)).collect();
+        linear_int8(&qx, &self.q, self.spec.n, &self.scale, &self.bias)
+    }
+}
+
+/// Rebuild a single-linear DXNN file from its own tensors and metadata. Byte equality with the
+/// input shows that the container, metadata, command stream and weight packing are reproduced.
+pub fn reemit(target: &dyn Target, src: &Dxnn) -> Result<Dxnn> {
+    reemit_with(target, src, None)
+}
+
+/// As [`reemit`], with the identity strings of `profile` instead of the source file's.
+pub fn reemit_with(target: &dyn Target, src: &Dxnn, profile: Option<dxcc_emit::Profile>) -> Result<Dxnn> {
+    use dxcc_emit::{LinearLayer, Profile, emit_linear};
+    let lin = decode_linear(target, src)?;
+    let cfg = src.section_json(&["compile_config"]).context("compile_config")?;
+    let vis = src.section(&["vis_npu_models", dxcc_emit::GRAPH]).context("visualization model")?;
+    let model = dxcc_onnx::decode_model(vis)?;
+    let node = model.graph.as_ref().and_then(|g| g.node.first()).context("visualization model has no node")?;
+    let attrs = node_attrs(node);
+    let profile = match profile {
+        Some(p) => p,
+        None => {
+            let mut p = Profile::default();
+            if let Some(v) = cfg["compile_version"].as_str() {
+                p.compile_version = v.into();
+            }
+            p
+        }
+    };
+    let layer = LinearLayer {
+        spec: lin.spec,
+        input_name: lin.input_name.clone(),
+        output_name: lin.output_name.clone(),
+        input_shape: lin.input_shape.clone(),
+        output_shape: lin.output_shape.clone(),
+        op_type: node.op_type.clone().unwrap_or_default(),
+        node_name: node.name.clone().unwrap_or_default(),
+        node_inputs: node.input.clone(),
+        attrs,
+        calib_num: cfg["calibration"]["num"].as_u64().unwrap_or(0) as usize,
+        calib_method: cfg["calibration"]["method"].as_str().unwrap_or("minmax").into(),
+    };
+    let data = dxcc_target::LinearData { q: &lin.q, scale: &lin.scale, bias: &lin.bias, inv: lin.inv, off: lin.off };
+    Ok(emit_linear(target, &layer, &data, &profile)?)
+}
+
+fn node_attrs(n: &dxcc_onnx::proto::NodeProto) -> std::collections::BTreeMap<String, dxcc_ir::Attr> {
+    use dxcc_onnx::proto::attr_type;
+    n.attribute
+        .iter()
+        .filter_map(|a| {
+            let v = match a.r#type {
+                Some(attr_type::INT) => dxcc_ir::Attr::Int(a.i.unwrap_or(0)),
+                Some(attr_type::INTS) => dxcc_ir::Attr::Ints(a.ints.clone()),
+                _ => return None,
+            };
+            Some((a.name.clone().unwrap_or_default(), v))
+        })
+        .collect()
+}
+
+pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+    let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+    dot / (na * nb).max(f64::MIN_POSITIVE)
+}
+
+pub fn rel_rms(a: &[f32], reference: &[f32]) -> f64 {
+    let e: f64 = a.iter().zip(reference).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum();
+    let r: f64 = reference.iter().map(|y| (*y as f64).powi(2)).sum();
+    (e / r.max(f64::MIN_POSITIVE)).sqrt()
+}
+
+/// max |a - b| / max |b|
+pub fn max_rel(a: &[f32], b: &[f32]) -> f64 {
+    let m = b.iter().fold(0.0f64, |m, y| m.max((*y as f64).abs()));
+    a.iter().zip(b).fold(0.0f64, |acc, (x, y)| acc.max((*x as f64 - *y as f64).abs())) / m.max(f64::MIN_POSITIVE)
+}
+
+/// Small deterministic generator for test data (64-bit LCG, Box-Muller normals).
+pub struct Lcg(u64);
+
+impl Lcg {
+    pub fn new(seed: u64) -> Lcg {
+        Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03)
+    }
+    pub fn uniform(&mut self) -> f64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    }
+    pub fn normal(&mut self) -> f64 {
+        let (u, v) = (self.uniform(), self.uniform());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    }
+}
