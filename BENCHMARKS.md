@@ -39,4 +39,13 @@ A token's largest value is 12 to 60 times its RMS, so one static range loses pre
 | 12 | 0.99971 | 0.99946 |
 | 23 | 0.99975 | 0.99914 |
 
-The device output matches the graph's host model (largest difference 0.0017 at outputs up to 15). A SiLU table fitted to the calibration gate values raises the three layers to 0.99992, 0.99980 and 0.99977 on the device (an exact SiLU would give 0.99993, 0.99981 and 0.99978), and splitting the input into its planes on the device instead of the host gives the same values. One fused block takes 1.40 ms per call (1.32 ms on the device), against 0.87 + 0.57 = 1.44 ms for the two graphs of the deployed pack (1.27 ms on the device) before the host's SiLU and rescale between them; five alternating pairs of 300 calls each. `tools/experiments/ffn_rescale.py` reproduces the first table.
+The device output matches the graph's host model (largest difference 0.0017 at outputs up to 15). A SiLU table fitted to the calibration gate values raises the three layers to 0.99992, 0.99980 and 0.99977 on the device (an exact SiLU would give 0.99993, 0.99981 and 0.99978), and splitting the input into its planes on the device instead of the host gives the same values.
+
+With all 24 LFM3-1.7B feed-forward blocks as two-plane graphs (the input split on the device, everything else from the deployed DX-COM pack, a prototype fused mode in dx-open-runtime), traced as above:
+
+| LFM3-1.7B feed-forward blocks | WikiText-2 KL | top-1 | Chat KL | top-1 | Decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Two-plane graphs, one call per layer | 0.0283 | 91.6% | 0.0092 | 97.7% | 54.3 ms |
+| Deployed gate/up and down graphs, host SiLU and rescale | 0.0488 | 88.4% | 0.0264 | 90.1% | 56.0 ms |
+
+Decode time per token is the mean of five alternating pairs of 128 tokens with the same runtime build. One fused block takes 1.40 ms per call (1.32 ms on the device), against 0.87 + 0.57 = 1.44 ms for the two graphs of the deployed pack (1.27 ms on the device) before the host's SiLU and rescale between them; five alternating pairs of 300 calls each. `tools/experiments/ffn_rescale.py` reproduces the first table.
