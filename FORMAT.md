@@ -178,6 +178,8 @@ An activation table has 15 ascending breakpoints (words 24-38), 16 slopes (39-54
 
 A linear layer over two pixels that share its weights (a `[1, K, 1, 2]` input) uses the single-pixel commands with these changes [R] [T]: word 83 (and 168) `0x80`, 92 `0x8102_0100`, 93 `0x800_0000`, 95 `0x1_0002`, 96 2, 98 `2 << 16 \| channels`, 115 and 200 8, 116 and 201 `4 << 16 \| 2 x channels / 16`, 119 and 204 `0x2000_0001`, twice the INT8 input units, and stores of two segments, one per pixel row (`0x4002 << 16 \| units`, then the row length in units as the stride). Its input conversion carries the pixel count (83 `0x81`, 86 `4 K / 64 << 16 \| 2`, 95 `0x2_0001`, 96 2, 97 `K << 16 \| 2`). The INT8 input holds the two pixels interleaved every 64 channels, not as two rows back to back: a gate/up projection fed two back-to-back rows gave wrong outputs on a DX-M1, and with the interleaved layout every stage matches the host model [S]. Two planes produced by separate quantizers are interleaved with segmented stores (`(0x4000 \| segments) << 16 \| 1`, stride 2), the form DEEPX's compiler uses for a two-row convolution input [R] [S].
 
+An elementwise command can read the FP32 graph input itself: its operand load with descriptor class `0x4001` (as the input conversion's) reads the INPUT region, and the operand is truncated to 15 mantissa bits before the operation, as in the input conversion [S]. `dxcc ffn2` uses this to split the input of a feed-forward block into its two planes on the device.
+
 A command whose PE1 bank word (205) is left 0 instead of `0x3F3F_3F3F` stalled a DX-M1 until the NPU was recovered [S]. `dxcc validate` checks every command stream before it goes to a device: checksums; words 120 and 205 set and naming banks below 18; PE blocks enabled where their banks are named; SRAM addresses inside the 18 banks and loads in named banks; and every DRAM range inside its memory region. All 1008 files pass: 635 reference compiles, 114 DEEPX-compiled LFM3-1.7B graphs and 259 of our own (LLM packs, convolutions, feed-forward graphs) [T].
 
 ## 5. Quantization constants
@@ -188,6 +190,7 @@ Rules that reproduce the reference compiles [R] [T], all in FP32 unless stated:
 - weight step per channel `w_s = absmax / 127 + eps`; `q = round_half_even(w / w_s)`;
 - `S = r15(w_s * s)`; `B = r15(b - w_s * s * zp * sum(q))` with `zp = -128 - lo / s` (matches 96% of reference bias values; the rest differ by a few units in the last place).
 
+A range symmetric about zero has no code for zero: with `lo = -hi`, `off = r15(-128 + 127.5)` is about -0.502, so an input of exactly 0 converts to code -1, which the bias term turns into -0.498 steps. A row of zeros then gives `-0.498 S sum(q)` per output instead of 0, and sparse rows (post-SiLU or post-GELU, normalized per row) carry that error for every zero input. The device follows the conversion model and the bias rule exactly here: linear layers over 1, 16 and 64 pixels with 0% to 99% zero inputs match the host model to within 1.5e-5 of outputs up to 2 [S]. Ranges with a whole-number offset keep zero exact; the two-plane quantizers of section 4b use `off = 0` (range `[-128 s, 127 s]`).
 ## 6. Not yet understood
 
 - The OPAQUE words (constant in every compile we made), for example 92, 101, 102, 118, 119 and word 1.
