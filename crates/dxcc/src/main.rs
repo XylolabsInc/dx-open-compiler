@@ -142,6 +142,7 @@ enum Cmd {
     /// INT8 inputs to both linear layers, from quantized tensors (tools/fusion/ffn2.py prep)
     Ffn2 {
         /// q13.npy (int8 [2F, D]: gate rows, then up rows), s13.npy, q2.npy (int8 [D, F]), s2.npy,
+        /// optional b13.npy [2F] and b2.npy [D] (per-row biases, added by each plane),
         /// silu.npy (15 breakpoints, 16 slopes, 16 intercepts) and ffn2.json ({"k", "inv_x"}, optional
         /// "down_split": the number of K slices of the down projection)
         dir: PathBuf,
@@ -511,6 +512,11 @@ fn main() -> Result<()> {
             let t = &silu.data;
             let pwl = Pwl { breaks: t[..15].try_into()?, slope: t[15..31].try_into()?, icpt: t[31..47].try_into()? };
             let (q13i, q2i) = (i8s(&q13), i8s(&q2));
+            let opt = |n: &str| if dir.join(n).exists() { npy::read(dir.join(n)).map(Some) } else { Ok(None) };
+            let (b13, b2) = (opt("b13.npy")?, opt("b2.npy")?);
+            if b13.as_ref().is_some_and(|b| b.data.len() != 2 * f) || b2.as_ref().is_some_and(|b| b.data.len() != d) {
+                bail!("expected b13 [2F] and b2 [D]");
+            }
             let m = TwoPlaneFfn {
                 d,
                 f,
@@ -520,6 +526,8 @@ fn main() -> Result<()> {
                 s13: &s13.data,
                 q2: &q2i,
                 s2: &s2.data,
+                b13: b13.as_ref().map(|b| &b.data[..]),
+                b2: b2.as_ref().map(|b| &b.data[..]),
                 silu: &pwl,
                 device_split: device_split || cfg["device_split"].as_bool() == Some(true),
                 down_split: cfg["down_split"].as_u64().unwrap_or(1) as usize,

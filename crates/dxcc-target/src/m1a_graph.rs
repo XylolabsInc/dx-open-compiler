@@ -698,6 +698,10 @@ pub struct TwoPlaneFfn<'a> {
     /// [d x f] and per-row scales (with 1 / inv_p)
     pub q2: &'a [i8],
     pub s2: &'a [f32],
+    /// Optional per-row biases of the two linear layers (prefix B; every plane adds them, so a
+    /// bias b on the combined output is stored as b k / (k + 1)); `None` stores zeros.
+    pub b13: Option<&'a [f32]>,
+    pub b2: Option<&'a [f32]>,
     pub silu: &'a Pwl,
     /// Split x into its two planes on the device (graph input [1, d]); otherwise the host passes
     /// [x_hi, k r] ([1, 2d]).
@@ -757,7 +761,8 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
         g.input_pixels(d, 2, m.inv_x, 0.0, xin)?;
     }
     let gu2 = dst(&mut g, GateUp, 4 * f)?;
-    g.linear(xin, 2, m.q13, m.s13, &vec![0.0; 2 * f], gu2)?;
+    let zero13 = vec![0.0; 2 * f];
+    g.linear(xin, 2, m.q13, m.s13, m.b13.unwrap_or(&zero13), gu2)?;
     if stop == GateUp {
         return g.finish();
     }
@@ -788,7 +793,8 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
         return g.finish();
     }
     let y2 = dst(&mut g, Down, 2 * d)?;
-    g.linear_split(planes, 2, (m.q2, m.s2, &vec![0.0; d]), y2, m.down_split)?;
+    let zero2 = vec![0.0; d];
+    g.linear_split(planes, 2, (m.q2, m.s2, m.b2.unwrap_or(&zero2)), y2, m.down_split)?;
     if stop == Down {
         return g.finish();
     }
@@ -1238,6 +1244,8 @@ mod tests {
             s13: &vec![0.01; 2 * f],
             q2: &q2,
             s2: &vec![0.01; d],
+            b13: None,
+            b2: None,
             silu: &silu,
             device_split: false,
             down_split: 1,
@@ -1361,6 +1369,8 @@ mod tests {
             s13: &vec![0.01; 2 * f],
             q2: &q2,
             s2: &vec![0.01; d],
+            b13: None,
+            b2: None,
             silu: &silu,
             device_split: false,
             down_split: 1,
@@ -1498,6 +1508,8 @@ mod tests {
             s13: &vec![0.01; 2 * f],
             q2: &q2,
             s2: &vec![0.01; d],
+            b13: None,
+            b2: None,
             silu: &silu,
             device_split: true,
             down_split: 2,
