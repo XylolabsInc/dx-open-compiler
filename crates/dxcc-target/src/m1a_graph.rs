@@ -278,6 +278,43 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// As [`Self::linear`] with K cut into `parts` equal slices (multiples of 64 channels): one
+    /// linear layer per slice, each into its own FP32 tensor, then FP32 adds into `out`. A layer
+    /// with a wide input then gets the double-buffered tiling of its narrower slices.
+    pub fn linear_split(
+        &mut self,
+        x: Tensor,
+        pixels: usize,
+        (q, s, b): (&[i8], &[f32], &[f32]),
+        out: Tensor,
+        parts: usize,
+    ) -> Result<(), TargetError> {
+        if parts <= 1 {
+            return self.linear(x, pixels, q, s, b, out);
+        }
+        let (k, n) = (x.ch / pixels.max(1), out.ch / pixels.max(1));
+        let kp = k / parts;
+        if kp * parts != k || !kp.is_multiple_of(LANES) || q.len() != n * k {
+            return unsupported(format!("splitting K={k} into {parts} slices of a multiple of 64 channels"));
+        }
+        let zeros = vec![0.0; b.len()];
+        let mut acc: Option<Tensor> = None;
+        for j in 0..parts {
+            let qj: Vec<i8> = (0..n).flat_map(|r| q[r * k + j * kp..r * k + (j + 1) * kp].iter().copied()).collect();
+            let yj = self.alloc_f32(out.ch)?;
+            self.linear(x.slice(pixels * j * kp, pixels * kp), pixels, &qj, s, if j == 0 { b } else { &zeros }, yj)?;
+            acc = Some(match acc {
+                None => yj,
+                Some(a) => {
+                    let sum = if j + 1 == parts { out } else { self.alloc_f32(out.ch)? };
+                    self.binary(Binary::Add, a, yj, sum)?;
+                    sum
+                }
+            });
+        }
+        Ok(())
+    }
+
     fn check_f32(ts: &[&Tensor], ch: usize) -> Result<(), TargetError> {
         if ts.iter().any(|t| t.int8 || t.ch != ch) {
             return Err(TargetError::Invalid(format!("elementwise operands {ts:?} must be FP32 of {ch} channels")));
@@ -665,6 +702,9 @@ pub struct TwoPlaneFfn<'a> {
     /// Split x into its two planes on the device (graph input [1, d]); otherwise the host passes
     /// [x_hi, k r] ([1, 2d]).
     pub device_split: bool,
+    /// Cut the down projection's input into this many slices (see [`GraphBuilder::linear_split`]);
+    /// 0 or 1 keeps one linear layer.
+    pub down_split: usize,
 }
 
 /// Where [`two_plane_ffn_until`] stops: the graph then outputs that intermediate as FP32 (for
@@ -748,7 +788,7 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
         return g.finish();
     }
     let y2 = dst(&mut g, Down, 2 * d)?;
-    g.linear(planes, 2, m.q2, m.s2, &vec![0.0; d], y2)?;
+    g.linear_split(planes, 2, (m.q2, m.s2, &vec![0.0; d]), y2, m.down_split)?;
     if stop == Down {
         return g.finish();
     }
@@ -1200,6 +1240,7 @@ mod tests {
             s2: &vec![0.01; d],
             silu: &silu,
             device_split: false,
+            down_split: 1,
         };
         let g = two_plane_ffn(&m).unwrap();
         for (i, c) in dxcc_command::decode(&g.rmap).unwrap().iter().enumerate() {
@@ -1322,6 +1363,7 @@ mod tests {
             s2: &vec![0.01; d],
             silu: &silu,
             device_split: false,
+            down_split: 1,
         };
         let g = two_plane_ffn(&m).unwrap();
         assert_eq!(g.rmap.len(), g.commands * 960);
@@ -1440,5 +1482,33 @@ mod tests {
         assert_eq!(fetches[0].get(131) >> 16, (6 * d / 16) as u32);
         assert_eq!(fetches[0].get(136), (d / 16) as u32, "state rows start after x in the INPUT region");
         assert!(two_plane_short_conv(&TwoPlaneShortConv { taps: &taps[..2 * d], ..m }).is_err());
+    }
+
+    #[test]
+    fn split_down_projection_builds() {
+        let (d, f) = (128, 512);
+        let (q13, q2) = (vec![1i8; 2 * f * d], vec![1i8; d * f]);
+        let silu = Pwl::linear(1.0);
+        let m = TwoPlaneFfn {
+            d,
+            f,
+            k: 256.0,
+            inv_x: 10.0,
+            q13: &q13,
+            s13: &vec![0.01; 2 * f],
+            q2: &q2,
+            s2: &vec![0.01; d],
+            silu: &silu,
+            device_split: true,
+            down_split: 2,
+        };
+        let g = two_plane_ffn(&m).unwrap();
+        let one = two_plane_ffn(&TwoPlaneFfn { down_split: 1, ..m }).unwrap();
+        // one more linear layer and one more add (with its store)
+        assert_eq!(g.layers, one.layers + 2);
+        let size = |n: &str| g.memory.iter().find(|r| r.name == n).unwrap().size as u64;
+        let r = crate::m1a_check::Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
+        assert_eq!(crate::m1a_check::check(&dxcc_command::decode(&g.rmap).unwrap(), &r), Vec::<String>::new());
+        assert!(two_plane_ffn(&TwoPlaneFfn { down_split: 3, ..m }).is_err());
     }
 }

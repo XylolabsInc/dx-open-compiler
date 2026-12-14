@@ -204,6 +204,7 @@ mod tests {
             s2: &vec![0.01; d],
             silu: &silu,
             device_split: false,
+            down_split: 1,
         };
         let g = two_plane_ffn(&m).unwrap();
         let size = |n: &str| g.memory.iter().find(|m| m.name == n).unwrap().size as u64;
@@ -236,6 +237,7 @@ mod tests {
             s2: &vec![0.01; d],
             silu: &silu,
             device_split: true,
+            down_split: 1,
         };
         let g = two_plane_ffn(&m).unwrap();
         let size = |n: &str| g.memory.iter().find(|m| m.name == n).unwrap().size as u64;
