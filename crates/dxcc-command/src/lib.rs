@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! NPU command stream ("rmap" section): fixed-size commands of little-endian 32-bit words.
 //!

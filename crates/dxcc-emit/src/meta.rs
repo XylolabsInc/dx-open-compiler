@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! Metadata sections: compile_config (one-line JSON), graph_info and rmap_info (two-space indented
 //! JSON), as laid out in our reference files.

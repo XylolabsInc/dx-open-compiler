@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! Reference comparison; runs only when DX_REF_DIR points at a directory written by
 //! tools/oracle/dxcom_refs.py (DX-COM is not needed to run it, only to create the references).

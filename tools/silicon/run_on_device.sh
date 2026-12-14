@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 # Run compiled graphs on a DX-M1 with the open runtime, one short device hold per graph.
 # Runs on the PC that hosts the module. Before each graph: take the shared device lock, pass the

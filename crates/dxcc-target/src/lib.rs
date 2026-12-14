@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! Target abstraction. A target turns a lowered layer (shapes plus quantized tensors) into the
 //! chip-specific parts of a DXNN graph: the command stream, the weight section and the memory map.

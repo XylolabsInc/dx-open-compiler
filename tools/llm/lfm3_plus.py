@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Build LiquidAI LFM3-1.7B graphs and scales for dx-open-runtime with `dxcc compile --plus`.
 

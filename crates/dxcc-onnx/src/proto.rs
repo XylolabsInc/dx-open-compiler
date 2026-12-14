@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! The part of the ONNX schema this crate reads and writes, as prost messages. Field numbers and
 //! enum values follow the public onnx.proto (ONNX project, Apache-2.0); fields we never use are
