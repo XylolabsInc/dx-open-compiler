@@ -236,8 +236,8 @@ def emulate(x, P, exact_silu=False, stages=False):
     With stages=True, also the intermediates that `dxcc ffn2 --until STAGE` outputs."""
     k, d = np.float32(P["k"]), x.shape[1]
     f = P["q13"].shape[0] // 2
-    if P.get("device_split"):  # the graph scales x, then splits it as it splits the down input
-        xs = r15(x.astype(np.float32) * np.float32(P["inv_x"]))
+    if P.get("device_split"):  # the graph scales x (inputs truncated to 15 bits), then splits it
+        xs = r15(t15(x) * np.float32(P["inv_x"]))
         q_hi = np.clip(np.rint(xs), -128, 127)
         q_lo = np.clip(np.rint(r15(k * r15(xs - q_hi))), -128, 127)
     else:
