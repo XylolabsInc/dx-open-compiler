@@ -31,4 +31,12 @@ Per-row cosine to FP32 of an FFN down projection with real activations, when its
 | Qwen3-0.6B layer 14 | 0.957 | 0.993 | 0.998 |
 | LFM3-1.7B layer 1 | 0.973 | 0.997 | 0.999 |
 
-A token's largest value is 12 to 60 times its RMS, so one static range loses precision. The two-plane feed-forward graph (`dxcc ffn2`) splits each intermediate into two INT8 planes instead; on LFM3-1.7B activations its host model gives per-row cosine 0.99971 to 0.99989, against 0.99914 to 0.99946 for two graphs with a host rescale. `tools/experiments/ffn_rescale.py` reproduces the first table.
+A token's largest value is 12 to 60 times its RMS, so one static range loses precision. The two-plane feed-forward graph (`dxcc ffn2`, `tools/llm/ffn2.py`) instead splits the input of each linear layer into two INT8 planes and keeps the whole block in one graph. On 302 rows of LFM3-1.7B activations per layer, per-row cosine to FP32 of the block output:
+
+| LFM3-1.7B layer | Two-plane graph on the DX-M1 | Two graphs, host rescale |
+| --- | ---: | ---: |
+| 0 | 0.99989 | 0.99942 |
+| 12 | 0.99971 | 0.99946 |
+| 23 | 0.99975 | 0.99914 |
+
+The device output matches the graph's host model (largest difference 0.0017 at outputs up to 15). One fused block takes 1.40 ms per call (1.32 ms on the device), against 0.87 + 0.57 = 1.44 ms for the two graphs of the deployed pack (1.27 ms on the device) before the host's SiLU and rescale between them; five alternating pairs of 300 calls each. `tools/experiments/ffn_rescale.py` reproduces the first table.
