@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! From IR to a DXNN v9 file: quantize, lower with a target, write the container and metadata.
 //!

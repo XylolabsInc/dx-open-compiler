@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Reference compiles of small fused graphs with DEEPX's DX-COM (black-box oracle, as dxcom_refs.py).
 

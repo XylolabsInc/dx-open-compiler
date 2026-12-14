@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! The host model of the device arithmetic against our own DX-M1 measurements
 //! (tests/fixtures/silicon: identity and random INT8 graphs, six input frames, 2026-12-14).

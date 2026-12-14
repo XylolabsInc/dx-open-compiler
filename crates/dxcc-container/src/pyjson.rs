@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! JSON text in the three layouts our reference files use: compact (`,` and `:`), one line with
 //! spaces (`, ` and `: `), and two-space indentation. Non-ASCII characters are escaped as `\uXXXX`.

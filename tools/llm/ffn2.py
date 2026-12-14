@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Two-plane INT8 gated feed-forward block y = W2 (SiLU(W1 x) * W3 x) as one DX-M1 graph.
 

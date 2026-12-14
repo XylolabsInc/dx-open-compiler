@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! Comparison against reference compiles made with DX-COM from our own ONNX models
 //! (tools/oracle/dxcom_refs.py writes one directory per case: m.onnx, calib.npy, m.dxnn).

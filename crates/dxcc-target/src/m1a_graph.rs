@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! Graphs of several layers on M1A: linear layers over one or two pixels, elementwise commands on
 //! FP32 tensors, quantizers from FP32 tensors to INT8 and a dequantizer. Each tensor sits at an

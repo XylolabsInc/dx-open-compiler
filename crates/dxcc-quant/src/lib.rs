@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! Quantizers for DEEPX NPUs: per-output-channel symmetric INT8 weights and per-tensor activation
 //! ranges, plus the NPU number formats (`numerics`).

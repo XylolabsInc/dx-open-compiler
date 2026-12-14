@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Build a Qwen3 pack for dx-open-runtime with `dxcc compile --plus`, and measure packs.
 
