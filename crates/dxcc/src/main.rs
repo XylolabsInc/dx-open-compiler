@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! `dxcc`: compile ONNX models for DEEPX NPUs and inspect DXNN files.
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use dxcc::{decode_linear, npy};
+use dxcc_command::{decode, fields};
+use dxcc_container::Dxnn;
+use dxcc_emit::{Options, Profile, compile_graph};
+use dxcc_quant::{ActivationCalibrator, MinMaxCalibrator, PercentileCalibrator, weight_quantizer};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "dxcc", version, about = "Open-source compiler for DEEPX NPUs")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Compile an ONNX model to a DXNN file
+    Compile {
+        model: PathBuf,
+        /// Calibration inputs (.npy, float32, first axis = samples)
+        #[arg(long)]
+        calib: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "M1A")]
+        target: String,
+        /// minmax, mse, gptq or gptq-mse
+        #[arg(long, default_value = "minmax")]
+        weights: String,
+        /// Activation range: minmax or a percentile such as p99.99
+        #[arg(long, default_value = "minmax")]
+        act: String,
+        /// Write the quantization decisions as JSON
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Identity strings in the output: own (dx-open-compiler) or dxcom (the values DX-COM 2.5.1 writes)
+        #[arg(long, default_value = "own")]
+        profile: String,
+        /// Same as --profile dxcom
+        #[arg(long)]
+        compat_dxcom_strings: bool,
+        /// Override compile_version (runtimes parse it as a dotted number, at least 1.18.1)
+        #[arg(long)]
+        compile_version: Option<String>,
+        /// Per-group quantizer (rtn, search, gptq or plus) instead of --weights / --act; the host
+        /// then scales inputs per channel and per token (written to --scales)
+        #[arg(long)]
+        plus: Option<String>,
+        /// Host-side scales for --plus (JSON)
+        #[arg(long)]
+        scales: Option<PathBuf>,
+        /// With --plus: split the outputs into graphs of at most N channels (NAME00.dxnn, NAME01.dxnn, ...)
+        #[arg(long)]
+        split: Option<usize>,
+        /// With --plus: also write PREFIX.q.i8, PREFIX.S.f32 and PREFIX.B.f32 (raw little-endian)
+        #[arg(long)]
+        tensors: Option<PathBuf>,
+    },
+    /// Apply the ONNX rewrites (pow2, div-const, softmax, rmsnorm, rotate-half) and write the model
+    Rewrite {
+        model: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Comma-separated subset of the rewrites to apply
+        #[arg(long)]
+        only: Option<String>,
+    },
+    /// Show sections, metadata and commands of a DXNN file
+    Inspect {
+        file: PathBuf,
+        /// Print every command's named fields
+        #[arg(long)]
+        commands: bool,
+    },
+    /// Check that reading and writing each file returns the same bytes
+    Roundtrip { files: Vec<PathBuf> },
+    /// Rebuild a linear-layer file from its decoded tensors and compare the bytes
+    Reemit {
+        file: PathBuf,
+        #[arg(long, default_value = "M1A")]
+        target: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Rewrite with these identity strings (own or dxcom) instead of comparing
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        compile_version: Option<String>,
+    },
+    /// Run a linear-layer file on the host with the device's INT8 arithmetic
+    Sim {
+        file: PathBuf,
+        /// Inputs (.npy, one row per sample)
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "M1A")]
+        target: String,
+    },
+    /// Word-level difference of two command streams
+    Diff { a: PathBuf, b: PathBuf },
+    /// Compare a compiled file with the float ONNX model (tract) on given inputs
+    Check {
+        model: PathBuf,
+        file: PathBuf,
+        /// Inputs (.npy, one row per sample)
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value = "M1A")]
+        target: String,
+        /// Also compare with device outputs (.npy, one row per sample)
+        #[arg(long)]
+        device: Option<PathBuf>,
+    },
+    /// Write a random one-layer test model, a calibration set and input frames
+    Testgen {
+        #[arg(long)]
+        k: usize,
+        #[arg(long)]
+        n: usize,
+        #[arg(long)]
+        bias: bool,
+        /// MatMul / Gemm form with a rank-2 input
+        #[arg(long)]
+        flat: bool,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 4)]
+        frames: usize,
+        /// Output directory (model.onnx, calib.npy, inputs.npy, inputs/x_<frame>.bin)
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Build a gated feed-forward block y = W2 (SiLU(W1 x) * W3 x) as one graph with two-plane
+    /// INT8 inputs to both linear layers, from quantized tensors (tools/fusion/ffn2.py prep)
+    Ffn2 {
+        /// q13.npy (int8 [2F, D]: gate rows, then up rows), s13.npy, q2.npy (int8 [D, F]), s2.npy,
+        /// silu.npy (15 breakpoints, 16 slopes, 16 intercepts) and ffn2.json ({"k", "inv_x"})
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Identity strings in the output: own or dxcom
+        #[arg(long, default_value = "own")]
+        profile: String,
+        /// Stop after a stage and output it (gate-up, combined, silu, product, planes, down)
+        #[arg(long)]
+        until: Option<String>,
+    },
+    /// Check command streams before they run on a device: checksums, SRAM bank words, processing
+    /// element blocks and DMA ranges against the memory regions (exit status 1 on any problem)
+    Validate { files: Vec<PathBuf> },
+    /// Compare against a directory of reference compiles (see tools/oracle)
+    Refcheck {
+        dir: PathBuf,
+        #[arg(long, default_value = "M1A")]
+        target: String,
+        /// Print every case
+        #[arg(long)]
+        verbose: bool,
+    },
+}
+
+/// Problems `dxcc_target::m1a_check` finds in every NPU graph of a file.
+fn validate(d: &Dxnn) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let graphs: Vec<Vec<String>> = d.paths().filter(|p| p.last().map(String::as_str) == Some("rmap")).cloned().collect();
+    if graphs.is_empty() {
+        bail!("no command stream");
+    }
+    for p in graphs {
+        let mut info_path: Vec<&str> = p.iter().map(String::as_str).collect();
+        let rmap = d.section(&info_path).context("rmap")?.to_vec();
+        *info_path.last_mut().unwrap() = "rmap_info";
+        let info = d.section_json(&info_path).context("rmap_info")?;
+        let size = |n: &str| -> u64 {
+            info["memory"].as_array().into_iter().flatten().find(|m| m["name"] == n).and_then(|m| m["size"].as_u64()).unwrap_or(0)
+        };
+        let r = dxcc_target::m1a_check::Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
+        let cmds = decode(&rmap)?;
+        out.extend(dxcc_target::m1a_check::check(&cmds, &r).into_iter().map(|e| format!("{}: {e}", p.join("/"))));
+    }
+    Ok(out)
+}
+
+fn target(name: &str) -> Result<Box<dyn dxcc_target::Target>> {
+    dxcc_target::by_name(name).with_context(|| format!("unknown target {name}"))
+}
+
+fn rows(a: &npy::Array) -> Result<Vec<Vec<f32>>> {
+    let n = *a.shape.first().context("empty array")?;
+    if n == 0 {
+        bail!("no samples");
+    }
+    let w = a.data.len() / n;
+    Ok(a.data.chunks_exact(w).map(<[f32]>::to_vec).collect())
+}
+
+fn rmap_of(d: &Dxnn) -> Vec<(String, Vec<u8>)> {
+    d.paths()
+        .filter(|p| p.last().map(String::as_str) == Some("rmap"))
+        .map(|p| {
+            let path: Vec<&str> = p.iter().map(String::as_str).collect();
+            (p.join("/"), d.section(&path).unwrap().to_vec())
+        })
+        .collect()
+}
+
+fn main() -> Result<()> {
+    // Worker threads for the quantizers' matrix products (DXCC_THREADS, default 16).
+    let threads = std::env::var("DXCC_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize);
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        // SAFETY: no other thread exists yet.
+        unsafe { std::env::set_var("RAYON_NUM_THREADS", threads.to_string()) };
+    }
+    dxcc_quant::set_threads(threads);
+    match Cli::parse().cmd {
+        Cmd::Compile {
+            model,
+            calib,
+            output,
+            target: t,
+            weights,
+            act,
+            report,
+            profile,
+            compat_dxcom_strings,
+            compile_version,
+            plus,
+            scales,
+            split,
+            tensors,
+        } => {
+            let profile = if compat_dxcom_strings { "dxcom".to_string() } else { profile };
+            let tg = target(&t)?;
+            let graph = dxcc_onnx::load(&model).with_context(|| format!("reading {}", model.display()))?;
+            if let Some(m) = plus {
+                use dxcc_quant::plus::Method;
+                let method = match m.as_str() {
+                    "rtn" => Method::Rtn,
+                    "search" => Method::Search,
+                    "gptq" => Method::Gptq,
+                    "plus" => Method::Plus,
+                    _ => bail!("unknown --plus method {m} (rtn, search, gptq, plus)"),
+                };
+                let scales = scales.context("--plus needs --scales FILE for the host-side scales")?;
+                let mut prof = Profile::by_name(&profile).with_context(|| format!("unknown profile {profile}"))?;
+                if let Some(v) = compile_version {
+                    prof.compile_version = v;
+                }
+                let t0 = std::time::Instant::now();
+                let x = npy::read(&calib)?;
+                if std::env::var_os("DXCC_PROFILE").is_some() {
+                    eprintln!("profile load: {:.3}s", t0.elapsed().as_secs_f64());
+                }
+                if x.shape.len() < 2 {
+                    bail!("calibration must have samples on the first axis");
+                }
+                let samples = dxcc_quant::Matrix::new(x.shape[0], x.data.len() / x.shape[0], x.data);
+                let mut pc = dxcc_emit::compile_graph_plus(tg.as_ref(), &graph, &samples, method, &prof, split)?;
+                let paths: Vec<PathBuf> = if pc.graphs.len() == 1 {
+                    vec![output.clone()]
+                } else {
+                    let stem = output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let ext = output.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "dxnn".into());
+                    (0..pc.graphs.len()).map(|i| output.with_file_name(format!("{stem}{i:02}.{ext}"))).collect()
+                };
+                for (d, p) in pc.graphs.iter_mut().zip(&paths) {
+                    d.write(p)?;
+                }
+                let hs = &pc.host;
+                let v = serde_json::json!({
+                    "method": hs.method, "alpha": hs.alpha, "clip": hs.clip, "inv": pc.inv, "off": pc.off,
+                    "host_input": "xn = (x * in_scale) / max|x * in_scale| per token",
+                    "host_output": "y = device_output * max|x * in_scale| + bias",
+                    "graphs": paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                    "in_scale": hs.in_scale, "bias": hs.bias,
+                });
+                std::fs::write(&scales, serde_json::to_string(&v)?)?;
+                if let Some(prefix) = tensors {
+                    let with = |ext: &str| PathBuf::from(format!("{}.{ext}", prefix.display()));
+                    std::fs::write(with("q.i8"), pc.q.iter().map(|&v| v as u8).collect::<Vec<u8>>())?;
+                    std::fs::write(with("S.f32"), pc.scale.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                    std::fs::write(with("B.f32"), pc.bias.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                }
+                println!(
+                    "{}: per-group {} alpha={} clip={} graphs={}; host scales in {}",
+                    output.display(),
+                    hs.method,
+                    hs.alpha,
+                    hs.clip,
+                    paths.len(),
+                    scales.display()
+                );
+                return Ok(());
+            }
+            let samples = rows(&npy::read(&calib)?)?;
+            let wq = weight_quantizer(&weights).with_context(|| format!("unknown weight quantizer {weights}"))?;
+            let (mut cal, method): (Box<dyn ActivationCalibrator>, String) = match act.as_str() {
+                "minmax" => (Box::new(MinMaxCalibrator::default()), "minmax".into()),
+                p if p.starts_with('p') => (Box::new(PercentileCalibrator::new(p[1..].parse()?)), format!("percentile{}", &p[1..])),
+                _ => bail!("unknown activation calibrator {act}"),
+            };
+            let mut prof = Profile::by_name(&profile).with_context(|| format!("unknown profile {profile}"))?;
+            if let Some(v) = compile_version {
+                prof.compile_version = v;
+            }
+            let opts = Options { weights: wq.as_ref(), profile: prof, calib_method: method };
+            let (mut d, qz) = compile_graph(tg.as_ref(), &graph, &samples, cal.as_mut(), &opts)?;
+            d.write(&output)?;
+            println!(
+                "{}: K={} N={} range=[{}, {}] inv={} off={} weights={}",
+                output.display(),
+                qz.spec.k,
+                qz.spec.n,
+                qz.range.0,
+                qz.range.1,
+                qz.iq.inv,
+                qz.iq.off,
+                weights
+            );
+            if let Some(r) = report {
+                let v = serde_json::json!({"k": qz.spec.k, "n": qz.spec.n, "range": [qz.range.0, qz.range.1], "inv": qz.iq.inv, "off": qz.iq.off,
+                    "weights": weights, "act": act, "samples": samples.len()});
+                std::fs::write(r, serde_json::to_string_pretty(&v)?)?;
+            }
+        }
+        Cmd::Rewrite { model, output, only } => {
+            let mut g = dxcc_onnx::load(&model).with_context(|| format!("reading {}", model.display()))?;
+            let all = dxcc_ir::rewrite::all();
+            let chosen: Vec<&dyn dxcc_ir::Pass> = match &only {
+                None => all.to_vec(),
+                Some(list) => {
+                    let want: Vec<&str> = list.split(',').map(str::trim).collect();
+                    if let Some(bad) = want.iter().find(|w| !all.iter().any(|p| p.name() == **w)) {
+                        bail!("unknown rewrite {bad}");
+                    }
+                    all.iter().copied().filter(|p| want.contains(&p.name())).collect()
+                }
+            };
+            let applied = dxcc_ir::run_passes(&mut g, &chosen)?;
+            std::fs::write(&output, dxcc_onnx::to_bytes(&g, "dx-open-compiler"))?;
+            println!(
+                "{}: {} nodes; applied: {}",
+                output.display(),
+                g.nodes.len(),
+                if applied.is_empty() { "none".into() } else { applied.join(", ") }
+            );
+        }
+        Cmd::Inspect { file, commands } => {
+            let d = Dxnn::read(&file)?;
+            println!("{} hw_config={} payload={} B", file.display(), d.header["hw_config"], d.header["payload_size"]);
+            for p in d.order() {
+                let path: Vec<&str> = p.iter().map(String::as_str).collect();
+                println!("  {:48} {:>12} B", p.join("/"), d.section(&path).unwrap().len());
+            }
+            for (name, blob) in rmap_of(&d) {
+                let cmds = decode(&blob)?;
+                println!("{name}: {} commands, checksums {}", cmds.len(), if cmds.iter().all(|c| c.checksum_ok()) { "ok" } else { "BAD" });
+                for (i, c) in cmds.iter().enumerate() {
+                    println!("  cmd {i:3} {}", fields::class_name(c.get(0)));
+                    if commands {
+                        let (named, rest) = fields::describe(c);
+                        for (f, v) in named {
+                            println!("      {:18} {}", f.name, v);
+                        }
+                        if !rest.is_empty() {
+                            let r: Vec<String> = rest.iter().map(|(i, v)| format!("{i}:{v:x}")).collect();
+                            println!("      opaque             {}", r.join(" "));
+                        }
+                    }
+                }
+            }
+        }
+        Cmd::Roundtrip { files } => {
+            let mut bad = 0;
+            for f in &files {
+                let raw = std::fs::read(f)?;
+                match Dxnn::from_bytes(&raw) {
+                    Ok(mut d) => {
+                        if d.to_bytes() == raw {
+                            println!("ok    {}", f.display())
+                        } else {
+                            bad += 1;
+                            println!("DIFF  {}", f.display())
+                        }
+                    }
+                    Err(e) => {
+                        bad += 1;
+                        println!("ERROR {}: {e}", f.display())
+                    }
+                }
+            }
+            if bad > 0 {
+                bail!("{bad} of {} files did not round-trip", files.len());
+            }
+        }
+        Cmd::Reemit { file, target: t, output, profile, compile_version } => {
+            let tg = target(&t)?;
+            let raw = std::fs::read(&file)?;
+            let src = Dxnn::from_bytes(&raw)?;
+            let restring = profile.is_some() || compile_version.is_some();
+            let prof = match profile {
+                Some(p) => Some(Profile::by_name(&p).with_context(|| format!("unknown profile {p}"))?),
+                None => compile_version.as_ref().map(|_| Profile::default()),
+            };
+            let prof = prof.map(|mut p| {
+                if let Some(v) = &compile_version {
+                    p.compile_version = v.clone();
+                }
+                p
+            });
+            let mut d = dxcc::reemit_with(tg.as_ref(), &src, prof)?;
+            let out = d.to_bytes();
+            if let Some(o) = output {
+                std::fs::write(o, &out)?;
+            }
+            if restring {
+                println!("rewrote {} ({} B)", file.display(), out.len());
+                return Ok(());
+            }
+            if out == raw {
+                println!("identical {} ({} B)", file.display(), raw.len());
+            } else {
+                bail!("{} differs ({} vs {} B)", file.display(), out.len(), raw.len());
+            }
+        }
+        Cmd::Sim { file, input, output, target: t } => {
+            let tg = target(&t)?;
+            let lin = decode_linear(tg.as_ref(), &Dxnn::read(&file)?)?;
+            let xs = rows(&npy::read(&input)?)?;
+            let mut out = Vec::new();
+            for x in &xs {
+                out.extend(lin.simulate(x));
+            }
+            npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
+        }
+        Cmd::Ffn2 { dir, output, profile, until } => {
+            use dxcc_target::m1a_graph::{FfnStage, Pwl, TwoPlaneFfn, two_plane_ffn_until};
+            let stop = match until.as_deref() {
+                None => FfnStage::Out,
+                Some("gate-up") => FfnStage::GateUp,
+                Some("combined") => FfnStage::Combined,
+                Some("silu") => FfnStage::Silu,
+                Some("product") => FfnStage::Product,
+                Some("planes") => FfnStage::Planes,
+                Some("down") => FfnStage::Down,
+                Some(s) => bail!("unknown stage {s}"),
+            };
+            let rd = |n: &str| npy::read(dir.join(n));
+            let (q13, s13, q2, s2, silu) = (rd("q13.npy")?, rd("s13.npy")?, rd("q2.npy")?, rd("s2.npy")?, rd("silu.npy")?);
+            let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("ffn2.json"))?)?;
+            let num = |k: &str| cfg[k].as_f64().with_context(|| format!("ffn2.json: {k}"));
+            if q13.shape.len() != 2 || q2.shape.len() != 2 || silu.data.len() != 47 {
+                bail!("expected q13 [2F, D], q2 [D, F] and 47 activation-table values");
+            }
+            let (d, f) = (q13.shape[1], q13.shape[0] / 2);
+            let i8s = |a: &npy::Array| a.data.iter().map(|&v| v as i8).collect::<Vec<i8>>();
+            let t = &silu.data;
+            let pwl = Pwl { breaks: t[..15].try_into()?, slope: t[15..31].try_into()?, icpt: t[31..47].try_into()? };
+            let (q13i, q2i) = (i8s(&q13), i8s(&q2));
+            let m = TwoPlaneFfn {
+                d,
+                f,
+                k: num("k")? as f32,
+                inv_x: num("inv_x")? as f32,
+                q13: &q13i,
+                s13: &s13.data,
+                q2: &q2i,
+                s2: &s2.data,
+                silu: &pwl,
+            };
+            let g = two_plane_ffn_until(&m, stop)?;
+            let prof = Profile::by_name(&profile).with_context(|| format!("unknown profile {profile}"))?;
+            let meta = dxcc_emit::LayerMeta {
+                input_name: "x".into(),
+                output_name: "y".into(),
+                input_shape: vec![1, 2 * d],
+                output_shape: vec![1, g.output.size / 4],
+                op_type: "Gemm".into(),
+                node_name: "ffn2".into(),
+                node_inputs: vec!["x".into()],
+                attrs: Default::default(),
+                calib_num: 0,
+                calib_method: "minmax".into(),
+            };
+            let tg = target("M1A")?;
+            let mut dx = dxcc_emit::assemble(tg.as_ref(), &meta, &g, &prof);
+            let issues = validate(&dx)?;
+            if !issues.is_empty() {
+                bail!("the graph fails validation:\n{}", issues.join("\n"));
+            }
+            dx.write(&output)?;
+            println!("{}: d={d} f={f} commands={} layers={} weight_bytes={}", output.display(), g.commands, g.layers, g.weight.len());
+        }
+        Cmd::Validate { files } => {
+            let mut bad = 0;
+            for f in &files {
+                let issues = match Dxnn::read(f) {
+                    Ok(d) => validate(&d).unwrap_or_else(|e| vec![e.to_string()]),
+                    Err(e) => vec![e.to_string()],
+                };
+                if issues.is_empty() {
+                    println!("{}: ok", f.display());
+                } else {
+                    bad += 1;
+                    for e in issues {
+                        println!("{}: {e}", f.display());
+                    }
+                }
+            }
+            if bad > 0 {
+                bail!("{bad} of {} files failed validation", files.len());
+            }
+        }
+        Cmd::Refcheck { dir, target: t, verbose } => {
+            let tg = target(&t)?;
+            let res = dxcc::refcheck::check_dir(tg.as_ref(), &dir)?;
+            let rt = res.iter().filter(|r| r.roundtrip).count();
+            let emitted: Vec<_> = res.iter().filter(|r| r.emit_identical.is_some()).collect();
+            let same = emitted.iter().filter(|r| r.emit_identical == Some(true)).count();
+            let consts = res.iter().filter(|r| r.inv_off_equal == Some(true)).count();
+            let quant: Vec<_> = res.iter().filter(|r| r.inv_off_equal.is_some()).collect();
+            let mean = |f: &dyn Fn(&dxcc::refcheck::CaseResult) -> f64| quant.iter().map(|r| f(r)).sum::<f64>() / quant.len().max(1) as f64;
+            for r in &res {
+                if verbose || !r.roundtrip || r.emit_identical == Some(false) {
+                    println!(
+                        "{:28} roundtrip={} emit={:?} consts={:?} q={:.5} S={:.4} B={:.4} {}",
+                        r.name,
+                        r.roundtrip,
+                        r.emit_identical,
+                        r.inv_off_equal,
+                        r.q_equal,
+                        r.scale_equal,
+                        r.bias_equal,
+                        r.first_diff.clone().unwrap_or_default()
+                    );
+                }
+            }
+            println!(
+                "cases {}: round-trip identical {rt}/{}; emitter identical {same}/{} lowered ({} outside the phase-1 lowering)",
+                res.len(),
+                res.len(),
+                emitted.len(),
+                res.len() - emitted.len()
+            );
+            println!(
+                "own quantizer vs reference over {} cases: input constants equal {consts}; mean equal fraction q {:.6}, scale {:.4}, bias {:.4}",
+                quant.len(),
+                mean(&|r| r.q_equal),
+                mean(&|r| r.scale_equal),
+                mean(&|r| r.bias_equal)
+            );
+            let e2e = res.iter().filter(|r| r.end_to_end_identical == Some(true)).count();
+            println!("end to end from ONNX + calibration (own quantizer): {e2e}/{} files identical", emitted.len());
+            if rt != res.len() || same != emitted.len() {
+                bail!("reference mismatch");
+            }
+        }
+        Cmd::Check { model, file, input, target: t, device } => {
+            let tg = target(&t)?;
+            let lin = decode_linear(tg.as_ref(), &Dxnn::read(&file)?)?;
+            let xs = rows(&npy::read(&input)?)?;
+            let fm = dxcc_calib::FloatModel::load(&model, &lin.input_shape, &[])?;
+            let dev = device.map(|p| npy::read(p).and_then(|a| rows(&a))).transpose()?;
+            for (i, x) in xs.iter().enumerate() {
+                let fp = fm.run(x)?.remove(0);
+                let sim = lin.simulate(x);
+                let mut line =
+                    format!("sample {i}: cos(sim, fp32) {:.6} rel_rms {:.3e}", dxcc::cosine(&sim, &fp), dxcc::rel_rms(&sim, &fp));
+                if let Some(d) = &dev {
+                    let y = &d[i];
+                    line += &format!(" | cos(dev, fp32) {:.6} max|dev-sim|/max|sim| {:.3e}", dxcc::cosine(y, &fp), dxcc::max_rel(y, &sim));
+                }
+                println!("{line}");
+            }
+        }
+        Cmd::Testgen { k, n, bias, flat, seed, frames, output } => {
+            std::fs::create_dir_all(output.join("inputs"))?;
+            let mut rng = dxcc::Lcg::new(seed);
+            // rows with magnitudes spread over 1.6 decades, like real projections
+            let mut w = vec![0f32; n * k];
+            for r in 0..n {
+                let mag = (0.05f64.ln() + rng.uniform() * (2.0f64 / 0.05).ln()).exp() / (k as f64).sqrt();
+                for c in 0..k {
+                    w[r * k + c] = (rng.normal() * mag) as f32;
+                }
+            }
+            let b: Option<Vec<f32>> = bias.then(|| (0..n).map(|_| (rng.normal() * 0.3) as f32).collect());
+            std::fs::write(output.join("model.onnx"), dxcc_onnx::linear_model(k, n, &w, b.as_deref(), flat, 18))?;
+            let mut calib: Vec<f32> = (0..8 * k).map(|_| (rng.uniform() * 2.0 - 1.0) as f32).collect();
+            calib[0] = -1.0;
+            calib[k - 1] = 1.0;
+            npy::write_f32(output.join("calib.npy"), &[8, k], &calib)?;
+            let xs: Vec<f32> = (0..frames * k).map(|_| (rng.uniform() * 2.0 - 1.0) as f32).collect();
+            npy::write_f32(output.join("inputs.npy"), &[frames, k], &xs)?;
+            for f in 0..frames {
+                let bytes: Vec<u8> = xs[f * k..(f + 1) * k].iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(output.join("inputs").join(format!("x_{f}.bin")), bytes)?;
+            }
+            println!("wrote {}", output.display());
+        }
+        Cmd::Diff { a, b } => {
+            let (da, db) = (Dxnn::read(&a)?, Dxnn::read(&b)?);
+            let (ra, rb) = (rmap_of(&da), rmap_of(&db));
+            for ((na, ba), (_, bb)) in ra.iter().zip(&rb) {
+                let (ca, cb) = (decode(ba)?, decode(bb)?);
+                println!("{na}: {} vs {} commands", ca.len(), cb.len());
+                for (i, (x, y)) in ca.iter().zip(&cb).enumerate() {
+                    let d: Vec<String> = (0..dxcc_command::WORDS)
+                        .filter(|&w| x.get(w) != y.get(w))
+                        .map(|w| format!("w{w}:{:x}/{:x}", x.get(w), y.get(w)))
+                        .collect();
+                    if !d.is_empty() {
+                        println!("  cmd {i}: {}", d.join(" "));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,391 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+"""Build a Qwen3 pack for dx-open-runtime with `dxcc compile --plus`, and measure packs.
+
+  build   FP32 checkpoint -> one ONNX model and one calibration set per projection group, the
+          inputs captured with every earlier group already running in the device arithmetic ->
+          `dxcc compile --plus` -> graphs/ (l00_qkv.dxnn ... head18.dxnn) and pack/ (the runtime's
+          host files, "zoo" layout: per-channel input scales, per-token gains, head scales).
+          Then scores the emulated pack against FP32 on WikiText-2 (8 x 512) and the chat prompts.
+  ids     writes the same evaluation sequences as ids files for `dx_open_llm --trace`.
+  score   KL and top-1 against FP32 for logits traced on a module (<stem>.logits.f32 files).
+
+The emulation is the runtime's host arithmetic (per-token gain, FP32 attention, f16 embeddings)
+around the device's input conversion and INT8 product as measured on silicon.
+"""
+import argparse
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+EVAL = {
+    "en_capital": "What is the capital of France? Answer with the city name.",
+    "en_science": "In one sentence, why does the Moon appear to change shape?",
+    "ko_capital": "대한민국의 수도는 어디인가요?",
+    "ko_science": "하늘이 파랗게 보이는 이유를 한 문장으로 설명해 주세요.",
+    "math_product": "Calculate 17 × 23. Give the number and one line of working.",
+    "math_fraction": "What is three quarters of 48? Answer briefly.",
+    "code_python": "Write a Python function that reverses a list without changing the input.",
+    "code_sql": "Write SQL to count orders by customer_id from a table named orders.",
+}
+SHARD = 8192
+ROTARY_ROWS = 2048
+
+
+# ------------------------------------------------------------------------------- device arithmetic
+def t15(x):
+    return (x.contiguous().view(torch.int32) & ~0xFF).view(torch.float32)
+
+
+def r15(x):
+    u = x.contiguous().view(torch.int32)
+    return ((u + 0x7F + ((u >> 8) & 1)) & ~0xFF).view(torch.float32)
+
+
+class Npu:
+    """One compiled group: host scaling, device input conversion, INT8 product, prefix step."""
+
+    def __init__(self, prefix, scales):
+        self.inv = torch.tensor(scales["inv"], dtype=torch.float32)
+        self.off = torch.tensor(scales["off"], dtype=torch.float32)
+        self.in_scale = torch.tensor(scales["in_scale"], dtype=torch.float32)
+        k = self.in_scale.numel()
+        self.q = torch.from_numpy(np.fromfile(f"{prefix}.q.i8", np.int8).astype(np.float64).reshape(-1, k))
+        self.S = t15(torch.from_numpy(np.fromfile(f"{prefix}.S.f32", "<f4")))
+        self.B = t15(torch.from_numpy(np.fromfile(f"{prefix}.B.f32", "<f4")))
+
+    def __call__(self, x, chunk=2048):
+        outs = []
+        for i in range(0, x.shape[0], chunk):
+            xs = x[i:i + chunk].float() * self.in_scale
+            gain = xs.abs().amax(1, keepdim=True).clamp_min(1e-8)
+            xn = xs * (1.0 / gain)
+            t = r15(r15(t15(xn) * self.inv) + self.off)
+            qx = torch.clamp(torch.round(t), -128, 127).double()
+            acc = (qx @ self.q.t()).float()
+            y = r15(r15(self.S * r15(acc)) + self.B)
+            outs.append(y * gain)
+        return torch.cat(outs)
+
+
+# ------------------------------------------------------------------------------- model
+class Qwen3:
+    """Qwen3 decoder with every projection group replaceable (FP32 by default)."""
+
+    def __init__(self, path):
+        from transformers import AutoModelForCausalLM
+        m = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32, local_files_only=True).eval()
+        c = m.config
+        self.hf = m
+        self.L, self.D, self.F = c.num_hidden_layers, c.hidden_size, c.intermediate_size
+        self.H, self.KV, self.hd = c.num_attention_heads, c.num_key_value_heads, c.head_dim
+        self.V, self.eps, self.theta = c.vocab_size, c.rms_norm_eps, c.rope_theta
+        g = lambda t: t.detach().float().contiguous()
+        self.embed = g(m.model.embed_tokens.weight)
+        self.embed16 = self.embed.half().float()
+        self.final_norm = g(m.model.norm.weight)
+        self.head_w = g(m.lm_head.weight)
+        self.layers = []
+        for lay in m.model.layers:
+            a, f = lay.self_attn, lay.mlp
+            self.layers.append({
+                "in_norm": g(lay.input_layernorm.weight), "post_norm": g(lay.post_attention_layernorm.weight),
+                "q_norm": g(a.q_norm.weight), "k_norm": g(a.k_norm.weight),
+                "qkv": torch.cat([g(a.q_proj.weight), g(a.k_proj.weight), g(a.v_proj.weight)]),
+                "o": g(a.o_proj.weight), "mlp_in": torch.cat([g(f.gate_proj.weight), g(f.up_proj.weight)]),
+                "mlp_out": g(f.down_proj.weight),
+            })
+        self.npu = {}
+        inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.hd, 2, dtype=torch.int64).float() / self.hd))
+        pos = torch.arange(ROTARY_ROWS, dtype=torch.int64).float()
+        freqs = torch.outer(pos, inv_freq)
+        self.cos, self.sin = freqs.cos(), freqs.sin()
+
+    def rms(self, x, w):
+        return (x * (1.0 / torch.sqrt((x * x).mean(-1, keepdim=True) + self.eps))) * w
+
+    def project(self, name, w, x):
+        if name in self.npu:
+            return self.npu[name](x)
+        return x @ w.t()
+
+    def rope(self, x, n):
+        half = self.hd // 2
+        c, s = self.cos[:n, None, :], self.sin[:n, None, :]
+        a, b = x[..., :half], x[..., half:]
+        return torch.cat([a * c - b * s, b * c + a * s], -1)
+
+    def attention(self, i, qkv, n):
+        lay = self.layers[i]
+        qw, kw = self.H * self.hd, self.KV * self.hd
+        q = qkv[:, :qw].reshape(n, self.H, self.hd)
+        k = qkv[:, qw:qw + kw].reshape(n, self.KV, self.hd)
+        v = qkv[:, qw + kw:].reshape(n, self.KV, self.hd)
+        q = self.rope(self.rms(q, lay["q_norm"]), n)
+        k = self.rope(self.rms(k, lay["k_norm"]), n)
+        rep = self.H // self.KV
+        k = k.repeat_interleave(rep, 1)
+        v = v.repeat_interleave(rep, 1)
+        s = torch.einsum("thd,uhd->htu", q, k) / math.sqrt(self.hd)
+        s = s.masked_fill(torch.triu(torch.ones(n, n, dtype=torch.bool), 1), float("-inf"))
+        return torch.einsum("htu,uhd->thd", s.softmax(-1), v).reshape(n, qw)
+
+    def layer_parts(self, i, hidden, seqs, n, until=None):
+        """Run layer i over `seqs` sequences of n tokens ([seqs * n, D]); stop and return the input
+        of group `until` if given."""
+        lay = self.layers[i]
+        x = self.rms(hidden, lay["in_norm"])
+        if until == "qkv":
+            return x
+        qkv = self.project(f"l{i:02}_qkv", lay["qkv"], x)
+        att = torch.cat([self.attention(i, qkv[s * n:(s + 1) * n], n) for s in range(seqs)])
+        if until == "o":
+            return att
+        hidden = hidden + self.project(f"l{i:02}_o", lay["o"], att)
+        x = self.rms(hidden, lay["post_norm"])
+        if until == "mlp_in":
+            return x
+        gu = self.project(f"l{i:02}_mlp_in", lay["mlp_in"], x)
+        prod = F.silu(gu[:, :self.F]) * gu[:, self.F:]
+        if until == "mlp_out":
+            return prod
+        return hidden + self.project(f"l{i:02}_mlp_out", lay["mlp_out"], prod)
+
+    def logits(self, ids):
+        n = ids.numel()
+        hidden = self.embed16[ids]
+        for i in range(self.L):
+            hidden = self.layer_parts(i, hidden, 1, n)
+        return self.project("head", self.head_w, self.rms(hidden, self.final_norm))
+
+
+# ------------------------------------------------------------------------------- data
+def wiki(tok, path, nseq, seqlen, offset=0):
+    ids = tok(Path(path).read_text(), return_tensors="pt").input_ids[0]
+    return list(ids[offset:offset + nseq * seqlen].view(nseq, seqlen))
+
+
+@torch.no_grad()
+def prompt_set(tok, hf, new_tokens=16):
+    seqs = {}
+    stop = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")}
+    for key, text in EVAL.items():
+        out = tok.apply_chat_template([{"role": "user", "content": text}], tokenize=True, add_generation_prompt=True,
+                                      enable_thinking=False, return_dict=False)
+        ids = torch.tensor(out["input_ids"] if hasattr(out, "keys") else out).reshape(-1)
+        for _ in range(new_tokens):
+            nxt = hf(ids[None]).logits[0, -1].argmax()
+            ids = torch.cat([ids, nxt[None]])
+            if nxt.item() in stop:
+                break
+        seqs[key] = ids
+    return seqs
+
+
+def eval_sets(tok, hf, a):
+    w = wiki(tok, a.wiki_test, 8, 512)
+    return {"wiki": {f"wiki_{i}": s for i, s in enumerate(w)}, "prompts": prompt_set(tok, hf)}
+
+
+class Metrics:
+    """KL(FP32 || quant), top-1 agreement, perplexity and raw-logit cosine over predicted rows."""
+
+    def __init__(self):
+        self.kl = self.top1 = self.n = self.nll = 0.0
+        self.cos = []
+
+    def add(self, logits, ref, ids):
+        lp, lr = F.log_softmax(logits.double(), -1), F.log_softmax(ref.double(), -1)
+        self.kl += (lr.exp() * (lr - lp)).sum().item()
+        self.top1 += (logits.argmax(-1) == ref.argmax(-1)).sum().item()
+        self.n += logits.shape[0]
+        self.nll += -lp.gather(-1, ids[1:, None]).sum().item()
+        self.cos.append(F.cosine_similarity(logits.double(), ref.double(), -1))
+
+    def result(self):
+        c = torch.cat(self.cos)
+        return {"kl": self.kl / self.n, "top1": self.top1 / self.n, "ppl": math.exp(self.nll / self.n),
+                "cos_mean": c.mean().item(), "cos_min": c.min().item(), "rows": int(self.n)}
+
+
+# ------------------------------------------------------------------------------- build
+def conv_model(path, w):
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+    n, k = w.shape
+    g = helper.make_graph([helper.make_node("Conv", ["x", "const_0"], ["y"], name="y", kernel_shape=[1, 1])], "g",
+                          [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, k, 1, 1])],
+                          [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, n, 1, 1])],
+                          [numpy_helper.from_array(w.numpy().reshape(n, k, 1, 1), "const_0")])
+    m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
+    m.ir_version = 9
+    onnx.save(m, str(path))
+
+
+def compile_group(a, name, w, x, split=None):
+    """Compile one group with dxcc (or reuse an earlier run's result) and return its emulation."""
+    out = Path(a.out)
+    tmp, graphs, scales, tensors = out / "tmp", out / "graphs", out / "scales", out / "tensors"
+    for d in (tmp, graphs, scales, tensors):
+        d.mkdir(parents=True, exist_ok=True)
+    js, prefix = scales / f"{name}.json", tensors / name
+    first = graphs / (f"{name}00.dxnn" if split else f"{name}.dxnn")
+    if not (js.exists() and first.exists() and Path(f"{prefix}.B.f32").exists()):
+        conv_model(tmp / f"{name}.onnx", w)
+        np.save(tmp / f"{name}.npy", x.numpy())
+        cmd = [a.dxcc, "compile", str(tmp / f"{name}.onnx"), "--calib", str(tmp / f"{name}.npy"),
+               "-o", str(graphs / f"{name}.dxnn"), "--plus", a.method, "--scales", str(js), "--tensors", str(prefix)]
+        if split:
+            cmd += ["--split", str(split)]
+        t = time.time()
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+        seconds = time.time() - t
+        sc = json.loads(js.read_text())
+        line = f"{name}: alpha={sc['alpha']:.1f} clip={sc['clip']:.2f} {seconds:.1f}s"
+        if a.reference:
+            line += " " + compare_group(a, name, split, tmp)
+        for f in tmp.glob(f"{name}.*"):
+            f.unlink()
+        print(line, flush=True)
+    if a.reference:
+        # emulate with the reference build's tensors so a difference stays local to one group
+        ref = Path(a.reference)
+        return Npu(str(ref / "tensors" / name), json.loads((ref / "scales" / f"{name}.json").read_text()))
+    return Npu(str(prefix), json.loads(js.read_text()))
+
+
+def compare_group(a, name, split, tmp):
+    """Bytes of this group's graphs, tensors and scales against the reference build."""
+    out, ref = Path(a.out), Path(a.reference)
+    files = [f"graphs/{g.name}" for g in sorted((ref / "graphs").glob(f"{name}{'[0-9][0-9]' if split else ''}.dxnn"))]
+    files += [f"tensors/{name}.{x}" for x in ("q.i8", "S.f32", "B.f32")]
+    bad = [f for f in files if (out / f).read_bytes() != (ref / f).read_bytes()]
+    strip = lambda p: {k: v for k, v in json.loads(p.read_text()).items() if k != "graphs"}
+    if strip(out / "scales" / f"{name}.json") != strip(ref / "scales" / f"{name}.json"):
+        bad.append("scales")
+    return "identical" if not bad else "DIFFERS " + " ".join(bad)
+
+
+def write_pack(a, m):
+    out = Path(a.out) / "pack"
+    out.mkdir(parents=True, exist_ok=True)
+    sc = lambda name: json.loads((Path(a.out) / "scales" / f"{name}.json").read_text())["in_scale"]
+    (out / "dims.txt").write_text(f"{m.L} {m.D} {m.F} {m.H} {m.KV} {m.hd} {m.V} {SHARD} {ROTARY_ROWS} 1 {m.eps:g} 2 151645 151643\n")
+    (out / "zoo.txt").write_text(" ".join(["0"] * (m.L + 1)) + "\n")
+    norms = []
+    for lay in m.layers:
+        norms += [lay["in_norm"], lay["post_norm"], lay["q_norm"], lay["k_norm"]]
+    torch.cat(norms + [m.final_norm]).numpy().astype("<f4").tofile(out / "norms.f32")
+    widths = {"qkv": (m.D, (m.H + 2 * m.KV) * m.hd), "o": (m.H * m.hd, m.D), "mlp_in": (m.D, 2 * m.F), "mlp_out": (m.F, m.D)}
+    parts = []
+    for i in range(m.L):
+        for g, (_, n_out) in widths.items():
+            parts += [np.asarray(sc(f"l{i:02}_{g}"), "<f4"), np.ones(n_out, "<f4")]
+    np.concatenate(parts).tofile(out / "balanced.f32")
+    np.asarray(sc("head"), "<f4").tofile(out / "head_scale.f32")
+    m.embed.half().numpy().tofile(out / "embed_head.f16")
+    torch.cat([m.cos, m.sin], 1).numpy().astype("<f4").tofile(out / "rotary.f32")
+
+
+@torch.no_grad()
+def build(a):
+    torch.set_num_threads(a.threads)
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(a.model, local_files_only=True)
+    m = Qwen3(a.model)
+    cal = torch.stack(wiki(tok, a.wiki_train, a.ncal, a.seqlen, offset=1000))
+    seqs, n = cal.shape
+    hidden = m.embed16[cal.reshape(-1)]
+    t0 = time.time()
+    layers = range(m.L) if a.layers is None else range(a.layers)
+    for i in layers:
+        lay = m.layers[i]
+        for g in ("qkv", "o", "mlp_in", "mlp_out"):
+            x = m.layer_parts(i, hidden, seqs, n, until=g)
+            m.npu[f"l{i:02}_{g}"] = compile_group(a, f"l{i:02}_{g}", lay[g], x)
+            del x
+        hidden = m.layer_parts(i, hidden, seqs, n)
+        print(f"layer {i} done at {time.time() - t0:.0f}s", flush=True)
+    if a.layers is not None:
+        return
+    xf = m.rms(hidden, m.final_norm)
+    m.npu["head"] = compile_group(a, "head", m.head_w, xf, split=SHARD)
+    write_pack(a, m)
+    shutil.rmtree(Path(a.out) / "tmp", ignore_errors=True)
+    res = {"method": a.method, "cal_sequences": a.ncal, "build_seconds": time.time() - t0}
+    sets = eval_sets(tok, m.hf, a)
+    for name, group in sets.items():
+        mq, mf = Metrics(), Metrics()
+        for s in group.values():
+            ref = m.hf(s[None]).logits[0, :-1]
+            mq.add(m.logits(s)[:-1], ref, s)
+        res[name] = mq.result()
+        print(name, json.dumps(res[name]), flush=True)
+    (Path(a.out) / "emulated.json").write_text(json.dumps(res, indent=1))
+
+
+def write_ids(a):
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(a.model, local_files_only=True)
+    hf = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float32, local_files_only=True).eval()
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    for name, group in eval_sets(tok, hf, a).items():
+        for stem, s in group.items():
+            v = s.tolist()
+            (out / f"{stem}.ids").write_text(f"{v[0]}\n{' '.join(map(str, v[1:]))}\n")
+
+
+@torch.no_grad()
+def score(a):
+    from transformers import AutoModelForCausalLM
+    torch.set_num_threads(a.threads)
+    hf = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float32, local_files_only=True).eval()
+    res = {}
+    for name in ("wiki", "prompts"):
+        mt = Metrics()
+        for f in sorted(Path(a.ids).glob("*.ids")):
+            if f.stem.startswith("wiki") != (name == "wiki"):
+                continue
+            lines = f.read_text().split("\n")
+            s = torch.tensor([int(lines[0])] + [int(t) for t in lines[1].split()])
+            lg = torch.from_numpy(np.fromfile(Path(a.logits) / f"{f.stem}.logits.f32", "<f4")).reshape(len(s) - 1, -1)
+            mt.add(lg, hf(s[None]).logits[0, :-1], s)
+        res[name] = mt.result()
+        print(name, json.dumps(res[name]), flush=True)
+    if a.json:
+        Path(a.json).write_text(json.dumps(res, indent=1))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("cmd", choices=["build", "ids", "score"])
+    p.add_argument("--model", required=True, help="local Hugging Face snapshot directory")
+    p.add_argument("--wiki-train")
+    p.add_argument("--wiki-test")
+    p.add_argument("--out", help="build: output directory; ids: directory for the ids files")
+    p.add_argument("--dxcc", default="dxcc")
+    p.add_argument("--method", default="plus")
+    p.add_argument("--ncal", type=int, default=48)
+    p.add_argument("--seqlen", type=int, default=512)
+    p.add_argument("--layers", type=int, help="build only the first N layers (timing runs)")
+    p.add_argument("--reference", help="build: compare every group with this earlier build and emulate with its tensors")
+    p.add_argument("--threads", type=int, default=16)
+    p.add_argument("--ids", help="score: directory with the ids files")
+    p.add_argument("--logits", help="score: directory with <stem>.logits.f32")
+    p.add_argument("--json", help="score: write the result here")
+    a = p.parse_args()
+    {"build": build, "ids": write_ids, "score": score}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

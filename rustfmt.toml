@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+max_width = 140
+use_small_heuristics = "Max"

@@ -1,0 +1,13 @@
+[package]
+name = "dxcc-target"
+description = "Target descriptions for DEEPX NPUs (DX-M1 / M1A first)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dxcc-command.workspace = true
+thiserror.workspace = true

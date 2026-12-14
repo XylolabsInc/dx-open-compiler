@@ -1,0 +1,26 @@
+[package]
+name = "dxcc"
+description = "dx-open-compiler command line: compile ONNX models for DEEPX NPUs, inspect DXNN files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dxcc"
+path = "src/main.rs"
+
+[dependencies]
+dxcc-container.workspace = true
+dxcc-command.workspace = true
+dxcc-ir.workspace = true
+dxcc-quant.workspace = true
+dxcc-target.workspace = true
+dxcc-onnx.workspace = true
+dxcc-calib.workspace = true
+dxcc-emit.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
