@@ -518,6 +518,7 @@ pub fn compile_conv(spec: ConvSpec, d: &ConvData) -> Result<NpuGraph, TargetErro
             size: p.input_bytes(),
             name_encoded: "%arg0",
             region: "INPUT",
+            formatted: None,
         },
         output: TensorLayout {
             shape_encoded: vec![1, p.ho, p.wo, n],
@@ -526,6 +527,7 @@ pub fn compile_conv(spec: ConvSpec, d: &ConvData) -> Result<NpuGraph, TargetErro
             size: p.out_fp32_bytes(),
             name_encoded: if p.compact() { "%12" } else { "%9" },
             region: "OUTPUT",
+            formatted: None,
         },
         rmap,
         weight,

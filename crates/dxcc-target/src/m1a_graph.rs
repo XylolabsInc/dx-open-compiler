@@ -15,6 +15,7 @@ use crate::m1a::{
     self, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, DMA_INT8_IN, LANES, NO_EVENT, NONE4, Placement, sram,
     store, units, unsupported,
 };
+use crate::m1a_rows;
 use crate::{LinearSpec, MemRegion, NpuGraph, TargetError, TensorLayout};
 use dxcc_command::{Command, encode};
 
@@ -112,13 +113,53 @@ pub struct GraphBuilder {
     top: u32,
     input: Option<(usize, usize)>,
     output: Tensor,
+    /// Descriptions of the graph input and output when they are not rank-2 FP32 vectors.
+    input_layout: Option<TensorLayout>,
+    output_layout: Option<TensorLayout>,
+}
+
+/// An INT8 tensor over `pixels` pixels stored in blocks of 64 channels, `[K / 64][pixels][64]`,
+/// in the OUTPUT region (or, with `input`, the graph input): the input layout of a linear layer
+/// over many pixels (see [`m1a_rows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blocks {
+    pub at: u32,
+    pub k: usize,
+    pub pixels: usize,
+    pub input: bool,
+}
+
+/// FP32 values one elementwise command takes per operand (one SRAM bank).
+pub const ELEMENTWISE_CHUNK: usize = m1a::BANK_UNITS as usize * m1a::UNIT / 4;
+
+/// Values one quantizer or dequantizer takes: these commands carry the channel count in 16-bit
+/// halves, and a count of 32768 gave wrong results on a DX-M1.
+pub const QUANT_CHUNK: usize = ELEMENTWISE_CHUNK / 2;
+
+/// Ranges (start, length) of at most `step` values covering `total`.
+fn chunks_of(total: usize, step: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..total).step_by(step).map(move |from| (from, step.min(total - from)))
+}
+
+/// Ranges (start, length) of at most [`ELEMENTWISE_CHUNK`] values covering `total`.
+fn chunks(total: usize) -> impl Iterator<Item = (usize, usize)> {
+    chunks_of(total, ELEMENTWISE_CHUNK)
 }
 
 impl GraphBuilder {
     /// A graph whose output is `out_ch` FP32 values at the start of the OUTPUT region.
     pub fn new(out_ch: usize) -> GraphBuilder {
         let output = Tensor { at: 0, ch: out_ch, int8: false, input: false };
-        GraphBuilder { cmds: Vec::new(), weight: Vec::new(), layer: 0, top: output.units(), input: None, output }
+        GraphBuilder {
+            cmds: Vec::new(),
+            weight: Vec::new(),
+            layer: 0,
+            top: output.units(),
+            input: None,
+            output,
+            input_layout: None,
+            output_layout: None,
+        }
     }
     pub fn output(&self) -> Tensor {
         self.output
@@ -266,6 +307,86 @@ impl GraphBuilder {
         self.weight.extend(m1a::pack_weights(&p, q, s, b)?);
         for c in m1a::tile_commands(&p, self.cmds.len()) {
             self.cmds.push(c);
+        }
+        Ok(())
+    }
+
+    /// The graph input as INT8 blocks over `pixels` pixels of K channels: the device's own INT8
+    /// values, written by the host (the `FORMATTED` encoding of DEEPX's uint8-input graphs).
+    /// `layout` describes it to the runtime (logical shape and encoding).
+    pub fn input_blocks(&mut self, k: usize, pixels: usize, layout: TensorLayout) -> Result<Blocks, TargetError> {
+        if self.input.is_some() || !self.cmds.is_empty() {
+            return Err(TargetError::Invalid("the graph input must come first, once".into()));
+        }
+        if k == 0 || !k.is_multiple_of(LANES) || layout.size != k * pixels {
+            return Err(TargetError::Invalid(format!("blocked input of {pixels} x {k} channels described as {layout:?}")));
+        }
+        self.input = Some((k * pixels, k * pixels));
+        self.input_layout = Some(layout);
+        Ok(Blocks { at: 0, k, pixels, input: true })
+    }
+
+    pub fn alloc_blocks(&mut self, k: usize, pixels: usize) -> Result<Blocks, TargetError> {
+        let t = self.alloc_i8(k * pixels)?;
+        Ok(Blocks { at: t.at, k, pixels, input: false })
+    }
+
+    /// Describe the graph output to the runtime instead of as a rank-2 FP32 vector.
+    pub fn output_layout(&mut self, layout: TensorLayout) {
+        self.output_layout = Some(layout);
+    }
+
+    /// y = S (W x) + b for pixels [first, first + count) of the blocked INT8 tensor `x`, written
+    /// to `out` as `count` FP32 rows of N (q is N x K row-major), tiled as DEEPX tiles its
+    /// many-pixel compiles.
+    pub fn linear_rows(
+        &mut self,
+        x: Blocks,
+        (first, count): (usize, usize),
+        (q, s, b): (&[i8], &[f32], &[f32]),
+        out: Tensor,
+    ) -> Result<(), TargetError> {
+        if first + count > x.pixels || out.int8 || out.input || count == 0 || !out.ch.is_multiple_of(count) {
+            return Err(TargetError::Invalid(format!("linear over pixels {first}+{count} of {x:?} into {out:?}")));
+        }
+        let (k, n) = (x.k, out.ch / count);
+        let mut p = m1a_rows::plan_rows(k, n, count)?;
+        let base = units(self.weight.len());
+        p.place = m1a_rows::RowPlace {
+            layer: self.next_layer(),
+            input: (x.at, x.pixels, first, x.input),
+            output: (out.at, units(4 * n)),
+            weights: (base, base + (n / 16) as u32, base + units(8 * n)),
+        };
+        self.weight.extend(m1a::pack_kn(n, k, k, q, s, b)?);
+        for c in m1a_rows::commands(&p, self.cmds.len()) {
+            self.cmds.push(c);
+        }
+        Ok(())
+    }
+
+    /// INT8 blocks of `count` FP32 rows of K channels (`src`, OUTPUT region): q = clamp(round(
+    /// r15(r15(t15(x) inv) + off))) into pixels [first, first + count) of `dst`, a few pixels
+    /// per command (one layer per command and its store).
+    pub fn convert_rows(
+        &mut self,
+        src: Tensor,
+        count: usize,
+        (inv, off): (f32, f32),
+        dst: Blocks,
+        first: usize,
+    ) -> Result<(), TargetError> {
+        let k = dst.k;
+        if src.int8 || src.input || dst.input || src.ch != count * k || first + count > dst.pixels {
+            return Err(TargetError::Invalid(format!("conversion of {src:?} ({count} rows) into {dst:?} from pixel {first}")));
+        }
+        let mut done = 0;
+        for gs in m1a_rows::conversion_groups(k, count)? {
+            let layer = self.next_layer();
+            let (c, bank) = m1a_rows::convert(k, gs, (src.at + units(4 * k * done), true), inv, off);
+            self.push(c, layer);
+            self.push(m1a_rows::store_blocks(k, gs, bank, (dst.at, dst.pixels, first + done)), layer);
+            done += gs;
         }
         Ok(())
     }
@@ -634,7 +755,8 @@ impl GraphBuilder {
         Ok(())
     }
 
-    /// The finished graph: commands sealed, memory regions sized, a rank-2 input and output.
+    /// The finished graph: commands sealed, memory regions sized, a rank-2 input and output
+    /// unless [`Self::input_blocks`] or [`Self::output_layout`] described them.
     pub fn finish(mut self) -> Result<NpuGraph, TargetError> {
         let (k, input_bytes) = self.input.ok_or_else(|| TargetError::Invalid("graph without an input conversion".into()))?;
         for c in &mut self.cmds {
@@ -649,25 +771,20 @@ impl GraphBuilder {
             MemRegion { name: "OUTPUT", size: self.top as usize * m1a::UNIT },
             MemRegion { name: "TEMP", size: 0 },
         ];
+        let rank2 = |ch: usize, bytes: usize, name_encoded, region| TensorLayout {
+            shape_encoded: vec![1, ch],
+            align_unit: 64,
+            transpose: None,
+            size: bytes,
+            name_encoded,
+            region,
+            formatted: None,
+        };
         Ok(NpuGraph {
             commands: self.cmds.len(),
             layers: self.layer as usize,
-            input: TensorLayout {
-                shape_encoded: vec![1, k],
-                align_unit: 64,
-                transpose: None,
-                size: input_bytes,
-                name_encoded: "%arg0",
-                region: "INPUT",
-            },
-            output: TensorLayout {
-                shape_encoded: vec![1, out.ch],
-                align_unit: 64,
-                transpose: None,
-                size: 4 * out.ch,
-                name_encoded: "%out",
-                region: "OUTPUT",
-            },
+            input: self.input_layout.unwrap_or_else(|| rank2(k, input_bytes, "%arg0", "INPUT")),
+            output: self.output_layout.unwrap_or_else(|| rank2(out.ch, 4 * out.ch, "%out", "OUTPUT")),
             rmap,
             weight: self.weight,
             memory,
@@ -802,6 +919,162 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
     g.scale(y2.row(1, 2), 1.0 / m.k, ylo)?;
     let out = g.output();
     g.binary(Binary::Add, y2.row(0, 2), ylo, out)?;
+    g.finish()
+}
+
+/// How a many-row graph describes its input and output to the runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowsIo {
+    /// DEEPX's forms: a `FORMATTED` INT8 input `[1, D, 2, M]` (the planes as two rows of M
+    /// pixels) and an FP32 output `[1, D, 1, M]`, both stored channel-last.
+    Formatted,
+    /// The same bytes as rank-2 FP32 vectors (`[1, 2 D M / 4]` in, `[1, M D]` out), for runtimes
+    /// that copy tensors as they are.
+    Raw,
+}
+
+/// Scale and bias of a `FORMATTED` INT8 input: the host's uint8 value u stands for the INT8
+/// value u - 128 (DEEPX's compiler writes 1 - 2^-16 and -128).
+pub const FORMATTED_SCALE_BIAS: (f64, f64) = (1.0 - 1.0 / 65536.0, -128.0);
+
+/// Logical shapes of the input and output of [`two_plane_ffn_rows`].
+pub fn ffn_rows_shapes(d: usize, rows: usize, io: RowsIo, out_ch: usize) -> (Vec<usize>, Vec<usize>) {
+    match io {
+        RowsIo::Formatted => (vec![1, d, 2, rows], vec![1, out_ch / rows, 1, rows]),
+        RowsIo::Raw => (vec![1, 2 * d * rows / 4], vec![1, out_ch]),
+    }
+}
+
+/// The feed-forward block of [`TwoPlaneFfn`] over `rows` tokens at once (a prefill block). The
+/// host writes both INT8 planes of every token, q_hi = round(xs) and q_lo = round(k (xs - q_hi))
+/// with xs = x inv_x, as blocks over 2 M pixels (pixel p < M: plane 0 of token p; p >= M: plane 1
+/// of token p - M):
+///
+/// ```text
+/// x blocks --W1, 2M px--> g rows (hi | lo);  --W3, 2M px--> u rows (hi | lo)
+/// in chunks of one SRAM bank:  g = hi + lo / k;  u = hi + lo / k;  p = silu(g) * u;
+///                              r = p - round(p)
+/// round(p), round(k r) --convert--> blocks over 2M px --W2--> y rows (hi | lo)
+/// y = hi + lo / k  ->  output rows [M][D]
+/// ```
+///
+/// `stop` may end the graph after the gate/up rows (`GateUp`: [g | u] rows), the product
+/// (`Product`) or the down projection (`Down`: its hi and lo rows).
+pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, stop: FfnStage, io: RowsIo) -> Result<NpuGraph, TargetError> {
+    use FfnStage::*;
+    let (d, f) = (m.d, m.f);
+    if m.q13.len() != 2 * f * d || m.s13.len() != 2 * f || m.q2.len() != d * f || m.s2.len() != d {
+        return Err(TargetError::Invalid(format!("two-plane FFN tensors do not match d={d}, f={f}")));
+    }
+    if rows < 2 || !f.is_multiple_of(LANES) || !d.is_multiple_of(LANES) {
+        return unsupported(format!("a {rows}-row feed-forward block with d={d}, f={f}"));
+    }
+    let a = rows * f; // values of one plane's gate (or up) rows
+    let out_ch = match stop {
+        GateUp => 4 * a,
+        Product => a,
+        Down => 2 * rows * d,
+        Out => rows * d,
+        s => return unsupported(format!("stage {s:?} of a many-row feed-forward block")),
+    };
+    let mut g = GraphBuilder::new(out_ch);
+    let (in_shape, out_shape) = ffn_rows_shapes(d, rows, io, out_ch);
+    let (input, output) = match io {
+        RowsIo::Formatted => (
+            TensorLayout {
+                shape_encoded: vec![1, 2, rows, d],
+                align_unit: 64,
+                transpose: Some("CHANNEL_FIRST_TO_LAST"),
+                size: 2 * rows * d,
+                name_encoded: "%arg0",
+                region: "INPUT",
+                formatted: Some(FORMATTED_SCALE_BIAS),
+            },
+            TensorLayout {
+                shape_encoded: vec![1, 1, rows, out_shape[1]],
+                align_unit: 64,
+                transpose: Some("CHANNEL_LAST_TO_FIRST"),
+                size: 4 * out_ch,
+                name_encoded: "%out",
+                region: "OUTPUT",
+                formatted: None,
+            },
+        ),
+        RowsIo::Raw => (
+            TensorLayout {
+                shape_encoded: in_shape,
+                align_unit: 64,
+                transpose: None,
+                size: 2 * rows * d,
+                name_encoded: "%arg0",
+                region: "INPUT",
+                formatted: None,
+            },
+            TensorLayout {
+                shape_encoded: out_shape,
+                align_unit: 64,
+                transpose: None,
+                size: 4 * out_ch,
+                name_encoded: "%out",
+                region: "OUTPUT",
+                formatted: None,
+            },
+        ),
+    };
+    g.output_layout(output);
+    let x = g.input_blocks(d, 2 * rows, input)?;
+    let px = (0, 2 * rows);
+    let out = g.output();
+    let (g2, u2) = if stop == GateUp { (out.slice(0, 2 * a), out.slice(2 * a, 2 * a)) } else { (g.alloc_f32(2 * a)?, g.alloc_f32(2 * a)?) };
+    let zero13 = vec![0.0; 2 * f];
+    let b13 = m.b13.unwrap_or(&zero13);
+    g.linear_rows(x, px, (&m.q13[..f * d], &m.s13[..f], &b13[..f]), g2)?;
+    g.linear_rows(x, px, (&m.q13[f * d..], &m.s13[f..], &b13[f..]), u2)?;
+    if stop == GateUp {
+        return g.finish();
+    }
+    let p = if stop == Product { out } else { g.alloc_f32(a)? };
+    let r = g.alloc_f32(a)?;
+    // chunk temporaries, reused by every chunk (commands run in order)
+    let c = ELEMENTWISE_CHUNK.min(a);
+    let (t1, t2, t3, h) = (g.alloc_f32(c)?, g.alloc_f32(c)?, g.alloc_f32(c)?, g.alloc_i8(c)?);
+    let inv_k = 1.0 / m.k;
+    for (from, ch) in chunks(a) {
+        let (t1, t2, t3, h) = (t1.slice(0, ch), t2.slice(0, ch), t3.slice(0, ch), h.slice(0, ch));
+        let pc = p.slice(from, ch);
+        g.scale(g2.slice(a + from, ch), inv_k, t1)?;
+        g.binary(Binary::Add, g2.slice(from, ch), t1, t2)?;
+        g.scale(u2.slice(a + from, ch), inv_k, t1)?;
+        g.binary(Binary::Add, u2.slice(from, ch), t1, t3)?;
+        g.act(t2, m.silu, t1)?;
+        g.binary(Binary::Mul, t1, t3, pc)?;
+        if stop != Product {
+            for (at, n) in chunks_of(ch, QUANT_CHUNK) {
+                g.quant_act(pc.slice(at, n), &Pwl::linear(1.0), h.slice(0, n), None)?;
+                g.dequant(h.slice(0, n), -1.0, 0.0, t2.slice(at, n))?;
+            }
+            g.binary(Binary::Add, pc, t2, r.slice(from, ch))?;
+        }
+    }
+    if stop == Product {
+        return g.finish();
+    }
+    let q = g.alloc_blocks(f, 2 * rows)?;
+    g.convert_rows(p, rows, (1.0, 0.0), q, 0)?;
+    g.convert_rows(r, rows, (m.k, 0.0), q, rows)?;
+    let n = rows * d;
+    let y2 = if stop == Down { out } else { g.alloc_f32(2 * n)? };
+    let zero2 = vec![0.0; d];
+    g.linear_rows(q, px, (m.q2, m.s2, m.b2.unwrap_or(&zero2)), y2)?;
+    if stop == Down {
+        return g.finish();
+    }
+    let t1 = g.alloc_f32(ELEMENTWISE_CHUNK.min(n))?;
+    for (from, ch) in chunks(n) {
+        let t1 = t1.slice(0, ch);
+        g.scale(y2.slice(n + from, ch), inv_k, t1)?;
+        g.binary(Binary::Add, y2.slice(from, ch), t1, out.slice(from, ch))?;
+    }
     g.finish()
 }
 

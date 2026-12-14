@@ -127,16 +127,23 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
         } else if b0 != NONE4 || b1 != NONE4 {
             k.fail("stores and prefetches name no SRAM banks (words 120, 205 = 0x3F3F3F3F)".into());
         }
-        // loads: PE0 at 134, PE1 at 219 (INPUT region for the FP32 graph input, else OUTPUT)
+        // loads: PE0 at 134, PE1 at 219 (INPUT region for the graph input, else OUTPUT); a load of
+        // several segments (blocked INT8 inputs) reads `count` segments `stride` units apart
         for (base, banks, pe) in [(134, b0, 0), (219, b1, 1)] {
             let h = c.high(base);
             if h == 0 {
                 continue;
             }
-            let units = u64::from(c.get(base + 1));
+            let count = u64::from(h & 0x3FFF);
+            let (extent, sram_units) = if count > 1 {
+                let seg = u64::from(c.low(base));
+                ((count - 1) * u64::from(c.get(base + 1)) + seg, count * seg)
+            } else {
+                (u64::from(c.get(base + 1)), u64::from(c.get(base + 1)))
+            };
             let region = if h & 0x8000 != 0 { Region::Output } else { Region::Input };
-            k.dram(&format!("PE{pe} load"), region, c.get(base + 2), units);
-            k.sram(&format!("PE{pe} load"), c.get(base + 4), units);
+            k.dram(&format!("PE{pe} load"), region, c.get(base + 2), extent);
+            k.sram(&format!("PE{pe} load"), c.get(base + 4), sram_units);
             let bank = Checker::bank_of(c.get(base + 4));
             if compute && !named(banks).any(|b| b == bank) && !named(b0).any(|b| b == bank) {
                 k.fail(format!("PE{pe} load lands in bank {bank}, which the command does not name"));
@@ -221,6 +228,40 @@ mod tests {
         let cmds = crate::m1a::commands(&p, 1.0, 0.0);
         let r = Regions { weight: p.weight_bytes() as u64, input: p.input_bytes() as u64, output: p.output_arena_bytes() as u64 };
         assert_eq!(check(&cmds, &r), Vec::<String>::new());
+    }
+
+    #[test]
+    fn many_row_graph_passes() {
+        use crate::m1a_graph::{FfnStage, RowsIo, two_plane_ffn_rows};
+        let (d, f, rows) = (256, 640, 128);
+        let (q13, q2) = (vec![1i8; 2 * f * d], vec![1i8; d * f]);
+        let silu = Pwl::linear(1.0);
+        let m = TwoPlaneFfn {
+            d,
+            f,
+            k: 256.0,
+            inv_x: 10.0,
+            q13: &q13,
+            s13: &vec![0.01; 2 * f],
+            q2: &q2,
+            s2: &vec![0.01; d],
+            b13: None,
+            b2: None,
+            silu: &silu,
+            device_split: false,
+            down_split: 1,
+        };
+        for stop in [FfnStage::GateUp, FfnStage::Product, FfnStage::Down, FfnStage::Out] {
+            let g = two_plane_ffn_rows(&m, rows, stop, RowsIo::Formatted).unwrap();
+            let size = |n: &str| g.memory.iter().find(|m| m.name == n).unwrap().size as u64;
+            let r = Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
+            assert_eq!((g.input.size, g.input.formatted.is_some()), (2 * rows * d, true));
+            assert_eq!(check(&dxcc_command::decode(&g.rmap).unwrap(), &r), Vec::<String>::new(), "{stop:?}");
+        }
+        // a blocked load reaching past its region is caught
+        let g = two_plane_ffn_rows(&m, rows, FfnStage::Out, RowsIo::Raw).unwrap();
+        let r = Regions { weight: u64::MAX, input: (2 * rows * d - 64) as u64, output: u64::MAX };
+        assert!(!check(&dxcc_command::decode(&g.rmap).unwrap(), &r).is_empty());
     }
 
     #[test]

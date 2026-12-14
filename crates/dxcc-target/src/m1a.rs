@@ -214,7 +214,7 @@ pub struct ScaleLoad {
 /// Schedule the scale/bias loads the way our reference compiles do. `pe1` holds the channels the
 /// prefix really has (a partial last group counts its valid channels); `own` marks tiles that need
 /// a load of their own (tiles with a prefetch command).
-fn schedule_scales(nq: usize, pe0: &[usize], pe1: &[usize], own: &[bool]) -> (Vec<ScaleLoad>, Vec<(usize, usize)>) {
+pub(crate) fn schedule_scales(nq: usize, pe0: &[usize], pe1: &[usize], own: &[bool]) -> (Vec<ScaleLoad>, Vec<(usize, usize)>) {
     let t = pe0.len();
     let p0: usize = pe0.iter().sum();
     let before = |v: &[usize], i: usize| v[..i].iter().sum::<usize>();
@@ -505,8 +505,13 @@ fn store_tile(c: &mut Command, p: &Plan, t: usize, pe: usize) {
 }
 
 fn scale_load(c: &mut Command, p: &Plan, count: u32, seg: u32, stride: u32, src: u32, dst: u32) {
-    // FP32 scale and bias, 16 channels per 64-byte unit; bit 15 marks an odd unit count.
     let (scales, biases, _) = p.weight_srcs();
+    scale_load_at(c, (scales, biases), count, seg, stride, src, dst);
+}
+
+/// Scale and bias load from the given weight-section positions (64-byte units).
+pub(crate) fn scale_load_at(c: &mut Command, (scales, biases): (u32, u32), count: u32, seg: u32, stride: u32, src: u32, dst: u32) {
+    // FP32 scale and bias, 16 channels per 64-byte unit; bit 15 marks an odd unit count.
     c.set_halves(144, 0x2000 | (seg / 2), 0x4000 | ((seg & 1) << 15) | seg);
     c.set(145, ((count * 0x11) << 24) | (stride << 12) | stride);
     c.set(146, scales + src);
@@ -816,11 +821,16 @@ pub const PAD_BIAS: f32 = -2147483648.0;
 /// padding channels get scale 0 and bias -2^31), then INT8 weights in groups of 64 output channels, each group stored
 /// input-row-major. A partial last group stores only its channels (16, 32 or 48) per row.
 pub fn pack_weights(p: &Plan, q: &[i8], s: &[f32], b: &[f32]) -> Result<Vec<u8>, TargetError> {
-    let (n, k, kw, nq) = (p.n, p.k, p.kw, p.nq());
+    pack_kn(p.n, p.k, p.kw, q, s, b)
+}
+
+/// [`pack_weights`] for n outputs over k inputs stored with kw rows per output channel.
+pub(crate) fn pack_kn(n: usize, k: usize, kw: usize, q: &[i8], s: &[f32], b: &[f32]) -> Result<Vec<u8>, TargetError> {
+    let nq = ceil_div(n, 16) * 16;
     if q.len() != n * k || s.len() != n || b.len() != n {
         return Err(TargetError::Invalid(format!("expected q {n}x{k}, scale and bias of {n}")));
     }
-    let mut out = Vec::with_capacity(p.weight_bytes());
+    let mut out = Vec::with_capacity(8 * nq + nq * kw);
     for v in s.iter().copied().chain(std::iter::repeat_n(0.0, nq - n)) {
         out.extend_from_slice(&v.to_le_bytes());
     }
@@ -911,6 +921,7 @@ impl Target for M1a {
                 size: p.input_bytes(),
                 name_encoded: "%arg0",
                 region: "INPUT",
+                formatted: None,
             },
             output: TensorLayout {
                 shape_encoded: out_shape,
@@ -919,6 +930,7 @@ impl Target for M1a {
                 size: p.out_fp32_bytes(),
                 name_encoded: out_name,
                 region: "OUTPUT",
+                formatted: None,
             },
             rmap,
             weight,
