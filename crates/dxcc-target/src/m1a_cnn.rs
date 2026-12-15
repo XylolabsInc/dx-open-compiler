@@ -3121,7 +3121,7 @@ mod tests {
         // later passes read the resident input and write the resident result at an offset
         let passes: Vec<&Command> = cmds.iter().filter(|c| c.get(0) == CLS_CONV_INT8 && matches!(layer(c), 4 | 5)).collect();
         assert!(passes[2].get(103) > 0 && passes[2].get(188) > 0 && passes[3].get(104) > 0 && passes[3].get(189) > 0);
-        let x: Vec<f32> = (0..64 * 112 * 112).map(|i| ((i * 7919) % 255) as f32 / 255.0 - 0.5).collect();
+        let x: Vec<f32> = (0..64 * 112 * 112usize).map(|i| ((i * 7919) % 255) as f32 / 255.0 - 0.5).collect();
         let mut gp = g.clone();
         gp.resident = false;
         assert_eq!(emulate(&g, &x).unwrap(), emulate(&gp, &x).unwrap());
