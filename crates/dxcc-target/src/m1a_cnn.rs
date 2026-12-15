@@ -15,8 +15,10 @@
 //! operand descriptor and adds the residual codes times word 21.
 
 use crate::m1a::{LANES, SRAM_BANKS, ceil_div, sram, units};
+use crate::m1a_conv::conv_steps_gap;
 use crate::m1a_conv::{
-    self, CLS_CONV_INT8, ConvAct, ConvIo, ConvPlan, conv_command, conv_plan_with, input_convert, store_f32, store_input_at, store_int8,
+    self, CLS_CONV_INT8, ConvAct, ConvIo, ConvPlan, conv_command, input_convert, input_convert_pass, input_passes, pack_rows,
+    prefetch_command, q_row, store_f32, store_input_at, store_input_rows, store_int8,
 };
 use crate::m1a_graph::Pwl;
 use crate::{ConvSpec, MemRegion, NpuGraph, TargetError, TensorLayout};
@@ -91,6 +93,19 @@ pub struct Conv {
     /// residual image and its multiplier (word 21)
     pub residual: Option<(usize, f32)>,
     pub int8_out: bool,
+    /// a global average pool fused after the convolution: the result is one pixel, the mean
+    /// of the codes of every output pixel, in the convolution's own quantization [R]
+    pub gap: bool,
+}
+
+/// INT8 to INT8 requantization of a one-pixel image: `code' = r(code x scale + off)` (class
+/// `0x808`, word 13 `0x88`), as DEEPX's compiler requantizes a fused average to its own range [R].
+#[derive(Clone, Debug)]
+pub struct Requant {
+    pub x: usize,
+    pub y: usize,
+    pub scale: f32,
+    pub off: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +122,7 @@ pub struct Pool {
 pub enum Op {
     Conv(Box<Conv>),
     Pool(Pool),
+    Requant(Requant),
 }
 
 impl Op {
@@ -114,12 +130,14 @@ impl Op {
         match self {
             Op::Conv(c) => c.y,
             Op::Pool(p) => p.y,
+            Op::Requant(r) => r.y,
         }
     }
     fn inputs(&self) -> Vec<usize> {
         match self {
             Op::Conv(c) => std::iter::once(c.x).chain(c.residual.map(|r| r.0)).collect(),
             Op::Pool(p) => vec![p.x],
+            Op::Requant(r) => vec![r.x],
         }
     }
 }
@@ -141,7 +159,7 @@ impl CnnGraph {
         let Some(Op::Conv(last)) = self.ops.last() else {
             return unsupported("graphs that do not end with a convolution");
         };
-        if last.int8_out || last.spec.n % LANES != 0 {
+        if last.int8_out || last.spec.n < LANES {
             return unsupported("a last convolution with an INT8 result or fewer than 64 outputs");
         }
         let mut written = vec![false; self.images.len()];
@@ -292,6 +310,71 @@ fn pool_store(pp: &PoolPlan, layer: u32, out_at: u32) -> Command {
     x
 }
 
+/// The requantization of a one-pixel INT8 image of `cp` stored channels [R].
+pub fn requant_command(cp: usize, layer: u32, in_at: u32, scale: f32, off: f32) -> Command {
+    let (c, u) = (cp as u32, (cp / LANES) as u32);
+    let mut x = Command::default();
+    x.set(0, CLS_CONV_INT8);
+    x.set(1, 0x2040_2000);
+    x.set_halves(2, layer, 0);
+    x.set(13, 0x88);
+    x.set(14, 0x7F);
+    x.set(15, 0xFFFF_FF80);
+    x.set_f32(17, scale);
+    x.set_f32(18, off);
+    for (i, v) in [
+        (83, 0x40),
+        (85, u << 16),
+        (92, 0x8001_0004),
+        (94, (c << 16) | c),
+        (95, 0x1_0001),
+        (96, 1),
+        (97, (c << 16) | 1),
+        (98, 0x1_0000),
+        (101, 0x21),
+        (102, 0x41_0000),
+        (113, 0x2000_0000),
+        (116, u),
+        (118, 0x1E00),
+        (119, 0x4000_0001),
+        (120, 0x3F01_3F00),
+        (125, 1),
+        (134, 0xC001_0000 | u),
+        (135, u),
+        (136, in_at),
+        (137, u),
+        (138, sram(0)),
+        (177, 0x8001_0000),
+        (179, 0x40_0000),
+        (187, 0x41_0000),
+        (205, 0x3F3F_3F3F),
+    ] {
+        x.set(i, v);
+    }
+    x
+}
+
+fn requant_store(cp: usize, layer: u32, out_at: u32) -> Command {
+    let u = (cp / LANES) as u32;
+    let mut x = Command::default();
+    x.set(0, crate::m1a::CLS_STORE_INPUT);
+    x.set_halves(2, layer, 0);
+    for (i, v) in [
+        (94, (cp as u32) << 16),
+        (120, 0x3F3F_3F3F),
+        (125, 2),
+        (139, 0x4001_0000 | u),
+        (140, u),
+        (141, out_at),
+        (142, u),
+        (143, sram(1)),
+        (205, 0x3F3F_3F3F),
+    ] {
+        x.set(i, v);
+    }
+    x
+}
+
 /// First-fit allocation of the OUTPUT region in 64-byte units.
 struct Arena {
     free: Vec<(u32, u32)>,
@@ -327,40 +410,45 @@ impl Arena {
     }
 }
 
-/// Weights of one convolution as the device reads them: per group of 64 outputs, the K rows
-/// (taps outer, input channels inner) of 64 bytes (only the valid lanes in a partial group).
-fn pack_rows(p: &ConvPlan, q: &[i8]) -> Vec<u8> {
-    let (n, kk) = (p.spec.n, p.k_bytes());
-    let mut out = Vec::with_capacity(n * kk);
-    for g in 0..ceil_div(n, LANES) {
-        let lanes = (n - g * LANES).min(LANES);
-        for r in 0..kk {
-            for lane in 0..lanes {
-                out.push(q[(g * LANES + lane) * kk + r] as u8);
-            }
-        }
-    }
-    out
-}
-
 /// The command stream, weight section and memory map of a graph.
 pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
     g.check()?;
+    let out_c = g.output().c;
+    // an FP32 result whose last 64-channel group is partial computes whole groups (zero weights,
+    // scale and bias); the output keeps its channel count with rows of whole groups
+    let padded;
+    let g = match g.ops.last() {
+        Some(Op::Conv(c)) if !c.int8_out && c.spec.n % LANES != 0 => {
+            let mut p = g.clone();
+            let np = c.spec.n.next_multiple_of(LANES);
+            let row = c.q.len() / c.spec.n;
+            if let Some(Op::Conv(pc)) = p.ops.last_mut() {
+                pc.spec.n = np;
+                pc.q.resize(np * row, 0);
+                pc.scale.resize(np, 0.0);
+                pc.bias.resize(np, 0.0);
+            }
+            p.images[c.y].c = np;
+            padded = p;
+            &padded
+        }
+        _ => g,
+    };
     let x0 = &g.images[0];
     let first = match &g.ops[0] {
         Op::Conv(c) => c.spec,
-        Op::Pool(_) => return unsupported("graphs that start with pooling"),
+        _ => return unsupported("graphs that start with pooling"),
     };
     if first.c != x0.c || first.h != x0.h || first.w != x0.w {
         return Err(TargetError::Invalid("the first convolution must read the input image".into()));
     }
     let in_plan = m1a_conv::input_plan(x0.c, x0.h, x0.w)?;
-    let plans: Vec<Option<ConvPlan>> = g
+    let plans: Vec<Option<Vec<ConvPlan>>> = g
         .ops
         .iter()
         .map(|op| match op {
-            Op::Conv(c) => conv_plan_with(c.spec, c.residual.is_some(), c.int8_out).map(Some),
-            Op::Pool(_) => Ok(None),
+            Op::Conv(c) => conv_steps_gap(c.spec, c.residual.is_some(), c.int8_out, c.gap).map(Some),
+            Op::Pool(_) | Op::Requant(_) => Ok(None),
         })
         .collect::<Result<_, _>>()?;
     // last use of every image
@@ -395,15 +483,29 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
         }
     }
     let mut weight_src = Vec::new();
-    for (c, p) in convs.iter().zip(plans.iter().flatten()) {
-        if c.q.len() != c.spec.n * p.k_bytes() || c.scale.len() != c.spec.n || c.bias.len() != c.spec.n {
+    for (c, p) in convs.iter().zip(plans.iter().flatten().map(|v| &v[0])) {
+        if c.q.len() != c.spec.n * q_row(p) || c.scale.len() != c.spec.n || c.bias.len() != c.spec.n {
             return Err(TargetError::Invalid(format!("convolution {:?}: weights, scales or biases of the wrong size", c.spec)));
         }
         weight_src.push(units(wsec.len()));
         wsec.extend(pack_rows(p, &c.q));
         wsec.resize(wsec.len().next_multiple_of(64), 0);
     }
-    let mut cmds = vec![input_convert(&in_plan, g.inv, g.off), store_input_at(&in_plan, at[0])];
+    let mut cmds = Vec::new();
+    let passes = input_passes(x0.c, x0.h, x0.w);
+    if passes.len() == 1 {
+        cmds.push(input_convert(&in_plan, g.inv, g.off));
+        cmds.push(store_input_at(&in_plan, at[0]));
+    } else {
+        // passes of rows, double-buffered: each conversion stores the previous one's rows [R]
+        let row_at = |r: (usize, usize)| at[0] + (r.0 * x0.w) as u32;
+        for (i, &r) in passes.iter().enumerate() {
+            let prev = if i > 0 { Some((passes[i - 1], row_at(passes[i - 1]))) } else { None };
+            cmds.push(input_convert_pass(&in_plan, g.inv, g.off, r, i % 2, prev));
+        }
+        let last = *passes.last().unwrap();
+        cmds.push(store_input_rows(&in_plan, last, (passes.len() - 1) % 2, row_at(last)));
+    }
     let mut layer = 3u32;
     let mut ci = 0;
     for (i, op) in g.ops.iter().enumerate() {
@@ -413,9 +515,11 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
         at[y] = if is_last { 0 } else { arena.alloc(img.units()) };
         match op {
             Op::Conv(c) => {
-                let p = plans[i].as_ref().unwrap();
+                let steps = plans[i].as_ref().unwrap();
+                let p = &steps[0];
                 let (sx, sy) = (&g.images[c.x], img);
-                if (sx.c, sx.h, sx.w) != (c.spec.c, c.spec.h, c.spec.w) || (sy.c, sy.h, sy.w) != (c.spec.n, p.ho, p.wo) {
+                let (oh, ow) = if c.gap { (1, 1) } else { (p.ho, p.wo) };
+                if (sx.c, sx.h, sx.w) != (c.spec.c, c.spec.h, c.spec.w) || (sy.c, sy.h, sy.w) != (c.spec.n, oh, ow) {
                     return Err(TargetError::Invalid(format!("convolution {:?} on images {sx:?} -> {sy:?}", c.spec)));
                 }
                 let io = ConvIo {
@@ -433,8 +537,16 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
                 if let ConvAct::Table(t) = &c.act {
                     t.check()?;
                 }
-                cmds.push(conv_command(p, &io));
-                cmds.push(if c.int8_out { store_int8(p, layer, at[y]) } else { store_f32(p, layer, at[y]) });
+                let mut prev: Option<&ConvPlan> = None;
+                for st in steps {
+                    if st.prefetch {
+                        cmds.push(prefetch_command(st, &io));
+                    }
+                    cmds.push(conv_command(st, &io, prev.map(|q| (q, at[y]))));
+                    prev = Some(st);
+                }
+                let last = steps.last().unwrap();
+                cmds.push(if c.int8_out { store_int8(last, layer, at[y]) } else { store_f32(last, layer, at[y]) });
                 ci += 1;
             }
             Op::Pool(pl) => {
@@ -446,6 +558,14 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
                 let pad = if pl.kind == PoolKind::Max { -128 } else { sx.pad_code() };
                 cmds.push(pool_command(&pp, pl, layer, at[pl.x], pad));
                 cmds.push(pool_store(&pp, layer, at[y]));
+            }
+            Op::Requant(r) => {
+                let sx = &g.images[r.x];
+                if (sx.h, sx.w) != (1, 1) || (img.c, img.h, img.w) != (sx.c, 1, 1) {
+                    return unsupported("requantizing images of more than one pixel");
+                }
+                cmds.push(requant_command(sx.cp(), layer, at[r.x], r.scale, r.off));
+                cmds.push(requant_store(sx.cp(), layer, at[y]));
             }
         }
         layer += 1;
@@ -483,8 +603,8 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
             formatted: None,
         },
         output: TensorLayout {
-            shape_encoded: vec![1, out.h, out.w, out.c],
-            align_unit: if out.c <= LANES { 16 } else { 64 },
+            shape_encoded: vec![1, out.h, out.w, out_c],
+            align_unit: if out_c <= LANES { 16 } else { 64 },
             transpose: Some("CHANNEL_LAST_TO_FIRST"),
             size: out_units as usize * 64,
             name_encoded: "%9",
@@ -562,7 +682,36 @@ pub fn conv_host(c: &Conv, x: &Codes, pad: i8, residual: Option<&Codes>) -> (Opt
             }
         }
     }
-    if c.int8_out { (Some(Codes { h: ho, w: wo, c: n, v: codes }), f) } else { (None, f) }
+    if !c.int8_out {
+        return (None, f);
+    }
+    let out = Codes { h: ho, w: wo, c: n, v: codes };
+    if c.gap {
+        // the fused average of every pixel's code, as a pooling window over the whole image
+        let avg = Pool { x: 0, y: 0, kind: PoolKind::Avg, k: 0, s: 1, p: 0 };
+        return (Some(average(&avg, &out)), f);
+    }
+    (Some(out), f)
+}
+
+/// The mean of every pixel's code per channel: the sum times the Q24 reciprocal of the pixel
+/// count, rounded half away from zero (as average pooling).
+fn average(_p: &Pool, x: &Codes) -> Codes {
+    let px = x.h * x.w;
+    let recip = ((1u64 << 24) as f64 / px as f64).round() / (1u64 << 24) as f64;
+    let v = (0..x.c)
+        .map(|ch| {
+            let sum: i32 = (0..px).map(|p| x.v[p * x.c + ch] as i32).sum();
+            (sum as f64 * recip).round().clamp(-128.0, 127.0) as i8
+        })
+        .collect();
+    Codes { h: 1, w: 1, c: x.c, v }
+}
+
+/// The device's requantization of codes: `r15(r15(code x scale) + off)` rounded half to even.
+pub fn requant_host(r: &Requant, x: &Codes) -> Codes {
+    let v = x.v.iter().map(|&c| r15(r15(c as f32 * t15(r.scale)) + t15(r.off)).round_ties_even().clamp(-128.0, 127.0) as i8).collect();
+    Codes { v, ..x.clone() }
 }
 
 pub fn pool_host(p: &Pool, x: &Codes, pad: i8) -> Codes {
@@ -629,6 +778,9 @@ pub fn emulate(g: &CnnGraph, x: &[f32]) -> Result<Vec<f32>, TargetError> {
                 let pad = if p.kind == PoolKind::Max { -128 } else { g.images[p.x].pad_code() };
                 codes[p.y] = Some(pool_host(p, xin, pad));
             }
+            Op::Requant(r) => {
+                codes[r.y] = Some(requant_host(r, codes[r.x].as_ref().unwrap()));
+            }
         }
     }
     // [h][w][n] -> NCHW
@@ -680,6 +832,7 @@ mod tests {
             act: ConvAct::Relu { floor: -8.0 },
             residual: None,
             int8_out: true,
+            gap: false,
         };
         let x = codes(2, 2, 16, (0..64).map(|i| (i % 16) as i8 - 4).collect());
         let (y, _) = conv_host(&c, &x, 0, None);

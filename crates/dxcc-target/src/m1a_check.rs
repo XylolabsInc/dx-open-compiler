@@ -154,8 +154,9 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             }
         }
         // second operand of an elementwise command or quantizer; a convolution with a fused
-        // addition reads its own input (with the rows around it) through this descriptor
-        let conv_add = c.get(130) != 0;
+        // addition reads its own input (with the rows around it) through this descriptor (word
+        // 99 holds its kernel; passes after the first fetch no weights)
+        let conv_add = c.get(130) != 0 || c.get(99) != 0;
         for (base, pe) in [(126, 0), (211, 1)] {
             if c.high(base) == 0 {
                 continue;
