@@ -104,7 +104,7 @@ The packer in `dxcc-target::m1a_pack` reimplements our own earlier Python packer
 
 ### Our command forms
 
-Most commands `dxcc cnn` writes have a twin (the same words, DRAM positions and float constants aside) in a DX-COM compile of the same model or block [R]. Three forms are ours and were checked on our own DX-M1 instead [S]: the residual convolution that writes its result over its residual's banks (S29); the second graph of a cut network reading its byte input through the byte conversion of section 4d in rows of 64 pixels (S26); and, in YOLO11n's second graph, stores of concatenation parts that give the whole image's channel count in word 94, where DEEPX's compile of that sub-model, whose concatenation partners are graph inputs, writes each part on its own and copies it (DEEPX's compiler itself uses the whole-image form for concatenations inside a graph, S26).
+Most commands `dxcc cnn` writes have a twin (the same words, DRAM positions and float constants aside) in a DX-COM compile of the same model or block [R]. Three forms are ours; each runs bit-exactly on our own DX-M1 [S]: the residual convolution that writes its result over its residual's banks (S29); the second graph of a cut network reading its byte input through the byte conversion of section 4d in rows of 64 pixels (S26); and, in YOLO11n's second graph, stores of concatenation parts that give the whole image's channel count in word 94, where DEEPX's compile of that sub-model, whose concatenation partners are graph inputs, writes each part on its own and copies it (DEEPX's compiler itself uses the whole-image form for concatenations inside a graph, S26).
 
 ### Other public sources
 
