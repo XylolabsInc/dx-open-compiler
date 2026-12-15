@@ -200,9 +200,12 @@ enum Cmd {
         #[arg(long)]
         rgb_formatter: bool,
         /// Keep images in SRAM between the one-command convolutions that write and read them
-        /// (no store and load in between)
-        #[arg(long)]
+        /// (no store and load in between); the default with --rgb
+        #[arg(long, conflicts_with = "no_resident")]
         resident: bool,
+        /// Store and load every image between layers, also with --rgb
+        #[arg(long)]
+        no_resident: bool,
         /// With --emulate: also run the float model on the same images and write its outputs here
         #[arg(long)]
         float_out: Option<PathBuf>,
@@ -381,6 +384,12 @@ fn rmap_of(d: &Dxnn) -> Vec<(String, Vec<u8>)> {
             (p.join("/"), d.section(&path).unwrap().to_vec())
         })
         .collect()
+}
+
+/// `dxcc cnn` keeps images in SRAM between layers with an RGB input or `--resident`, never with
+/// `--no-resident`.
+fn resident_images(rgb: bool, resident: bool, no_resident: bool) -> bool {
+    !no_resident && (rgb || resident)
 }
 
 fn main() -> Result<()> {
@@ -685,6 +694,7 @@ fn main() -> Result<()> {
             rgb,
             rgb_formatter,
             resident,
+            no_resident,
             float_out,
             probe,
             calib_method,
@@ -717,6 +727,7 @@ fn main() -> Result<()> {
             let samples: Vec<Vec<f32>> = cal.data.chunks(per).map(<[f32]>::to_vec).collect();
             let cut = dxcc::cnn::Cut { outputs, host_in, host_out };
             let mut c = dxcc::cnn::lower_with(&model, &samples, rgb, method, &mut ropts, &cut)?;
+            let resident = resident_images(rgb.is_some(), resident, no_resident);
             c.graph.resident = resident;
             for part in c.parts.iter_mut() {
                 part.graph.resident = resident;
@@ -1101,4 +1112,29 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The images of an RGB graph stay in SRAM unless --no-resident; other graphs only with
+    /// --resident; the two flags exclude each other.
+    #[test]
+    fn resident_is_the_default_with_rgb() {
+        let parse = |extra: &[&str]| -> Option<bool> {
+            let base = ["dxcc", "cnn", "m.onnx", "--calib", "c.npy", "-o", "g.dxnn"];
+            let cli = Cli::try_parse_from(base.iter().chain(extra)).ok()?;
+            match cli.cmd {
+                Cmd::Cnn { rgb, resident, no_resident, .. } => Some(resident_images(rgb.is_some(), resident, no_resident)),
+                _ => None,
+            }
+        };
+        let rgb = ["--rgb", "0.485,0.456,0.406:0.229,0.224,0.225"];
+        assert_eq!(parse(&rgb), Some(true));
+        assert_eq!(parse(&[&rgb[..], &["--no-resident"]].concat()), Some(false));
+        assert_eq!(parse(&[]), Some(false));
+        assert_eq!(parse(&["--resident"]), Some(true));
+        assert_eq!(parse(&["--resident", "--no-resident"]), None);
+    }
 }
