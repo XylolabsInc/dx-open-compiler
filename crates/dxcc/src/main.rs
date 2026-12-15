@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! `dxcc`: compile ONNX models for DEEPX NPUs and inspect DXNN files.
 
+mod probe;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use dxcc::{decode_linear, npy};
@@ -361,6 +363,40 @@ enum Cmd {
         /// Verify every section's CRC-32 and SHA-256 digest
         #[arg(long)]
         verify: bool,
+    },
+    /// Generate or verify the DX-M1 Phase-2 Wave-1 ISA micro-probe suite (off-device)
+    ProbeP2 {
+        #[command(subcommand)]
+        action: ProbeP2Action,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProbeP2Action {
+    /// Emit Wave-1 .dxnn probes, x_0.bin inputs, golden expected.bin outputs, and manifest.json
+    Generate {
+        /// Output directory for the probe pack
+        out_dir: PathBuf,
+        /// Identity strings in the DXNN container: own or dxcom
+        #[arg(long, default_value = "own")]
+        profile: String,
+        /// Optional comma-separated filter substrings (matched against probe name, probe_id, batch, or risk)
+        #[arg(long)]
+        only: Option<String>,
+    },
+    /// Verify device outputs (or --self-test golden outputs) against exact FP24/INT8 expectations
+    Verify {
+        /// Probe pack directory containing manifest.json and <name>.out/y_0.bin
+        probe_dir: PathBuf,
+        /// Optional comma-separated filter substrings
+        #[arg(long)]
+        only: Option<String>,
+        /// Compare against <name>.expected.bin instead of <name>.out/y_0.bin (offline self-test)
+        #[arg(long)]
+        self_test: bool,
+        /// Write a machine-readable JSON report to this path
+        #[arg(long)]
+        json: Option<PathBuf>,
     },
 }
 
@@ -1392,6 +1428,14 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::ProbeP2 { action } => match action {
+            ProbeP2Action::Generate { out_dir, profile, only } => {
+                probe::generate(&out_dir, &profile, only.as_deref())?;
+            }
+            ProbeP2Action::Verify { probe_dir, only, self_test, json } => {
+                probe::verify(&probe_dir, only.as_deref(), self_test, json.as_deref())?;
+            }
+        },
     }
     Ok(())
 }
@@ -1447,5 +1491,7 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["dxcc", "convert-dir", "model_dir", "-o", "m.dxpack", "--compress", "lz4"]).is_ok());
         assert!(Cli::try_parse_from(["dxcc", "inspect-bundle", "m.dxpack", "--verify"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "probe-p2", "generate", "out_dir", "--profile", "own", "--only", "A"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "probe-p2", "verify", "out_dir", "--self-test", "--json", "rep.json"]).is_ok());
     }
 }
