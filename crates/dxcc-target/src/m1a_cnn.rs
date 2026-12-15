@@ -871,11 +871,36 @@ fn u8_conversion(inv: f32, off: f32) -> (f32, f32) {
 }
 
 /// SRAM banks of a streamed stem: the formatter's input and patch banks of each PE (PE0 input,
-/// PE0 patches, PE1 input, PE1 patches) and the stem convolution's two output sets.
+/// PE0 patches, PE1 input, PE1 patches) and the stem convolution's two output sets; with `conv`
+/// the converted rows stay in the input banks (each PE's rows and own rows).
 #[derive(Clone, Copy, Debug)]
 struct StemStream {
     fmt: [u32; 4],
     out: [[u32; 2]; 2],
+    conv: Option<(PeRows, PeRows)>,
+}
+
+/// Rows [start, end) of each PE.
+type PeRows = [(usize, usize); 2];
+
+/// The converted RGB rows each PE's formatter commands read when they stay in SRAM, one bank per
+/// PE, as DEEPX's compiler keeps them at its default level [R]: each PE converts its half of the
+/// rows into its bank, below the rows its formatter reads from the other half (copied from the
+/// other PE's bank); returns each PE's rows and own rows.
+fn converted_parts(ic: &Im2col) -> Option<(PeRows, PeRows)> {
+    let half_out = ic.ho() / 2;
+    let hi0 = ((half_out - 1) * ic.s + ic.k).saturating_sub(ic.pad).min(ic.h);
+    let lo1 = (half_out * ic.s).saturating_sub(ic.pad);
+    let (rows, own) = ([(0, hi0), (lo1, ic.h)], [(0, ic.h / 2), (ic.h / 2, ic.h)]);
+    let fits = rows.iter().all(|r| (r.1 - r.0) * ic.pitch() <= crate::m1a::BANK_BYTES);
+    (fits && hi0 >= ic.h / 2 && lo1 <= ic.h / 2).then_some((rows, own))
+}
+
+/// Banks per PE of a streamed stem's formatter input and patches.
+fn stem_fmt_banks(ic: &Im2col) -> Option<(usize, usize)> {
+    let runs = formatter_rows(ic).ok()?;
+    let fi = if converted_parts(ic).is_some() { 1 } else { crate::m1a::banks(((runs[0] - 1) * ic.s + ic.k) * ic.pitch()) };
+    Some((fi, crate::m1a::banks(runs[0] * ic.wo() * ic.lanes())))
 }
 
 /// Whether the stem streams (resident images on, the stem's passes the formatter's commands, its
@@ -898,12 +923,11 @@ fn stem_stream(
     if !stem_passes_match(g, ic, plans) {
         return None;
     }
-    let runs = formatter_rows(ic).ok()?;
     let banks = crate::m1a::banks;
     let p = &steps[0];
     let wb = banks(p.w_bytes(p.n16())) as u32;
-    let fi = banks(((runs[0] - 1) * ic.s + ic.k) * ic.pitch()) as u32;
-    let fo = banks(runs[0] * ic.wo() * ic.lanes()) as u32;
+    let (fi, fo) = stem_fmt_banks(ic)?;
+    let (fi, fo) = (fi as u32, fo as u32);
     let ob = banks(p.pixels(0) * p.pe_lanes(0) * if c.int8_out { 1 } else { 4 }) as u32;
     let base = wb + 2 * (fi + fo);
     // a resident result takes its own banks (from the top); else two output sets follow
@@ -915,7 +939,9 @@ fn stem_stream(
     if base > top {
         return None;
     }
-    Some(StemStream { fmt: [wb, wb + fi, wb + fi + fo, wb + 2 * fi + fo], out: [[base, base + ob], [base + 2 * ob, base + 3 * ob]] })
+    // the conversion loads each PE's own rows into its patch banks
+    let conv = converted_parts(ic).filter(|(_, own)| own.iter().all(|r| banks((r.1 - r.0) * ic.pitch()) as u32 <= fo));
+    Some(StemStream { fmt: [wb, wb + fi, wb + fi + fo, wb + 2 * fi + fo], out: [[base, base + ob], [base + 2 * ob, base + 3 * ob]], conv })
 }
 
 /// The stem convolution runs in passes of the formatter's rows (both PEs, one formatter command
@@ -1011,6 +1037,60 @@ fn byte_convert_rows(cmds: &mut Vec<Command>, ic: &Im2col, dst: u32, inv: f32, o
     cmds.push(st);
 }
 
+/// The conversion of a streamed stem whose converted rows stay in SRAM: one command, each PE
+/// converting its own rows (loaded into its patch banks) into its formatter input bank below the
+/// rows it takes from the other PE [R].
+fn byte_convert_resident(cmds: &mut Vec<Command>, ic: &Im2col, inv: f32, off: f32, sb: &StemStream) {
+    let Some((rows, own)) = sb.conv else { return };
+    let (w, pu) = (ic.w, (ic.pitch() / LANES) as u32);
+    let mut x = Command::default();
+    x.set(0, CLS_CONV_INT8);
+    x.set(1, 0x0040_2000);
+    x.set(13, 0x188);
+    x.set(14, 0x7F);
+    x.set(15, 0xFFFF_FF80);
+    x.set_f32(16, off);
+    x.set_f32(17, inv);
+    x.set_f32(18, off);
+    x.set_f32(21, inv);
+    for pe in 0..2 {
+        let o = 85 * pe;
+        let r = own[pe].1 - own[pe].0;
+        let (px, u) = ((r * w) as u32, r as u32 * pu);
+        let (ib, ob) = (sb.fmt[2 * pe + 1], sb.fmt[2 * pe]);
+        for (k, v) in [
+            (83, px * 64),
+            (85, u << 16),
+            (92, 0x8001_0004),
+            (94, 0x40_0040),
+            (95, ((r as u32) << 16) | w as u32),
+            (96, px),
+            (97, (3 << 16) | r as u32),
+            (98, (w as u32) << 16),
+            (101, 0x21),
+            (102, 0x41_0000),
+            (113, 0x2000_0000),
+            (116, u),
+            (118, 0x1E00),
+            (119, (1u32 << 30) / w as u32 + 1),
+            (125, 5),
+            (134, 0x4001_0000 | u),
+            (135, u),
+            (136, own[pe].0 as u32 * pu),
+            (137, u),
+            (138, sram(ib)),
+        ] {
+            x.set(k + o, v);
+        }
+        x.set(120 + o, 0x3F00_3F00 | (ob << 16) | ib);
+        let at = (own[pe].0 - rows[pe].0) as u32 * pu;
+        if at > 0 {
+            x.set(104 + o, at);
+        }
+    }
+    cmds.push(x);
+}
+
 fn converted_rows_store(x: &mut Command, o: usize, u: u32, at: u32, bank: u32) {
     x.set(139 + o, 0x4001_0000 | u);
     x.set(140 + o, u);
@@ -1023,12 +1103,14 @@ fn converted_rows_store(x: &mut Command, o: usize, u: u32, at: u32, bank: u32) {
 /// (class `0x8`, then `0x808` with the store of the previous command, layer 1): each PE forms half
 /// of the output rows, double-buffered, the patch pixels `lanes` bytes wide in blocks of 64 [R].
 fn im2col_format(cmds: &mut Vec<Command>, ic: &Im2col, src: u32, img_at: u32, pad_code: i8) -> Result<(), TargetError> {
-    im2col_commands(cmds, ic, src, img_at, pad_code, None)
+    im2col_commands(cmds, ic, src, img_at, pad_code, None, None)
 }
 
 /// The formatter's commands; with `stream` (each PE's input and patch banks) every command
 /// leaves its patches in SRAM for the stem convolution that follows it (class `0x8`, no store,
-/// word 125 bit 2), as DEEPX's compiler does at its default level [R].
+/// word 125 bit 2), as DEEPX's compiler does at its default level [R]. With `rows_in` (the rows of
+/// each PE's input bank) the converted rows are already there: no load, the first row at an offset
+/// (words 103, 188) [R].
 fn im2col_commands(
     cmds: &mut Vec<Command>,
     ic: &Im2col,
@@ -1036,6 +1118,7 @@ fn im2col_commands(
     img_at: u32,
     pad_code: i8,
     stream: Option<[u32; 4]>,
+    rows_in: Option<[(usize, usize); 2]>,
 ) -> Result<(), TargetError> {
     let runs = formatter_rows(ic)?;
     let (ho, wo, k, s, pad) = (ic.ho(), ic.wo(), ic.k, ic.s, ic.pad);
@@ -1105,6 +1188,15 @@ fn im2col_commands(
             }
             let bo = stream.map_or(bi + ib, |b| b[2 * pe + 1]);
             x.set(120 + o, 0x3F00_3F00 | (bo << 16) | bi);
+            if let Some(rin) = rows_in {
+                for j in 134..139 {
+                    x.set(j + o, 0);
+                }
+                let at = (r0 - rin[pe].0) as u32 * pu;
+                if at > 0 {
+                    x.set(103 + o, at);
+                }
+            }
             if let Some((pa, pr)) = prev.filter(|_| stores) {
                 store(&mut x, o, pe * half + pa, pr, bank_of((i + 1) % 2, pe) + ib);
             }
@@ -1762,10 +1854,7 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
         })
         .collect();
     // a streamed stem convolution reads its patches from the formatter's banks
-    let stem_banks = g.im2col.filter(|ic| stem_passes_match(g, ic, &plans)).and_then(|ic| {
-        let runs = formatter_rows(&ic).ok()?;
-        Some(crate::m1a::banks(((runs[0] - 1) * ic.s + ic.k) * ic.pitch()) + crate::m1a::banks(runs[0] * ic.wo() * ic.lanes()))
-    });
+    let stem_banks = g.im2col.filter(|ic| stem_passes_match(g, ic, &plans)).and_then(|ic| stem_fmt_banks(&ic)).map(|(fi, fo)| fi + fo);
     let mut fused: Vec<Option<Fused>> = vec![None; g.ops.len()];
     let (mut resident, mut op_banks) = if g.resident && !keep {
         plan_resident(g, &rw, &roots, &outputs, stem_banks, &fused)
@@ -1851,17 +1940,31 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
         // the bytes as rows of 64 three-byte pixels, converted in place
         byte_convert(&mut cmds, x0.w / 3, 64, at[0], g.inv, g.off)?;
     } else if let Some(ic) = g.im2col {
-        let packed = (ic.h * ic.pitch() / LANES) as u32;
-        let packed_at = arena.alloc(packed);
         let (inv, off) = u8_conversion(g.inv, g.off);
-        byte_convert_rows(&mut cmds, &ic, packed_at, inv, off);
         match stem_stream(g, &ic, &plans, &op_banks, &resident) {
-            Some(sb) => {
+            Some(sb) if sb.conv.is_some() => {
+                // the converted rows stay in SRAM; each PE copies the rows it reads from the other
+                let (rows, own) = sb.conv.unwrap();
+                byte_convert_resident(&mut cmds, &ic, inv, off, &sb);
+                let r = Resident { rows, own, bank: [sb.fmt[0] as usize, sb.fmt[2] as usize], nb: [1, 1] };
+                let im = Image { c: LANES, h: ic.h, w: ic.pitch() / LANES, ..Default::default() };
+                cmds.extend(halo_copies(&r, &im, 1));
                 let mut f = Vec::new();
-                im2col_commands(&mut f, &ic, packed_at, at[0], x0.pad_code(), Some(sb.fmt))?;
+                im2col_commands(&mut f, &ic, 0, at[0], x0.pad_code(), Some(sb.fmt), Some(rows))?;
+                stem = Some((f, sb, 0, 0));
+            }
+            Some(sb) => {
+                let packed = (ic.h * ic.pitch() / LANES) as u32;
+                let packed_at = arena.alloc(packed);
+                byte_convert_rows(&mut cmds, &ic, packed_at, inv, off);
+                let mut f = Vec::new();
+                im2col_commands(&mut f, &ic, packed_at, at[0], x0.pad_code(), Some(sb.fmt), None)?;
                 stem = Some((f, sb, packed_at, packed));
             }
             None => {
+                let packed = (ic.h * ic.pitch() / LANES) as u32;
+                let packed_at = arena.alloc(packed);
+                byte_convert_rows(&mut cmds, &ic, packed_at, inv, off);
                 im2col_format(&mut cmds, &ic, packed_at, at[0], x0.pad_code())?;
                 arena.release(packed_at, packed);
             }
@@ -2096,7 +2199,9 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                         let last = prev.unwrap();
                         cmds.push(if c.int8_out { store_int8(&last, layer, at[y]) } else { store_f32(&last, layer, at[y]) });
                     }
-                    arena.release(packed_at, packed);
+                    if packed > 0 {
+                        arena.release(packed_at, packed);
+                    }
                     ci += 1;
                 } else if let Some(ob) = op_banks[i] {
                     // a one-command convolution around SRAM-resident images [R]
