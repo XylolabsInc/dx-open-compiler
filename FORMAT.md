@@ -313,6 +313,16 @@ Concatenation along the channels is placement: each part is written into its own
 
 Nearest upsampling by two is a class `0x808` command (word 1 `0x2040_2080`, word 13 `0x188`) that requantizes with words 17 and 21 (scale) and 16 and 18 (offset); words 95-99 describe the output rows with a 2x2 window (`cp << 16 | 2 << 11 | 2 << 6`) and stride 2 (word 101 `0x42`), and each PE loads half of the input rows like a pooling [R] [S]. When a PE's input and output need more than four banks, the upsampling runs in passes over each PE's input rows with two alternating bank sets, each pass storing the previous one's rows, as pooling passes do (YOLO11n's 40 x 40 to 80 x 80 upsampling: two passes of 10 input rows per PE) [R].
 
+For a 1x1 convolution over a two-part concatenation followed by a channel Split, a reference
+compile can split the convolution by input channels when one part is available before a Resize.
+Each output part first gets an INT8 partial from that earlier input, with its own calibration
+range and the convolution bias; after the Resize the other contribution adds the partial in real
+units before the table activation. The convolution input uses the secondary load descriptor, and
+the partial uses the residual descriptor (word 13 `0x17289` for the 128-to-32, 80x80 case) [R].
+The partial is not an ONNX value: `dxcc` computes its range from float calibration activations,
+weights and bias. This decomposition adds an INT8 rounding step, so its accuracy must be checked
+separately from a convolution over the whole concatenation.
+
 A table activation followed by an addition fuses into the convolution with word 13 `0x4000` instead of `0x6000`: the residual times word 21 is added after the table, whose intercepts carry the residual's zero point [R].
 
 An odd number of output rows with 64 dense outputs over an input of fewer than 64 channels splits the rows ceil / floor between the PEs (4 and 3 of 7). PE1 then fetches its own copy of the weights (words 215-218, its weight bank in word 205, word 210 `0x41`), both copies go first when they are no larger than a PE's input, and word 1 is `0x2000_2000` with the 1x1 pixel batch (at least 4) in bits 20-23 [R]. Inputs of 64 channels or more stay on one PE here, as in most of our references.

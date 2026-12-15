@@ -3,9 +3,8 @@
 //! `.dxpack` (`DXPK` v1) builder, reader, and integrity validator.
 
 use crate::format::{
-    Compression, DXPK_VERSION, DxPackHeader, FLAG_HAS_COMPRESSION, FLAG_HAS_SHA256, FLAG_HAS_SHARED_WEIGHT_POOL, HEADER_SIZE,
-    PAGE_ALIGN, SectionKind, TOC_ENTRY_SIZE, TOC_FLAG_PAGE_ALIGNED, TocEntry, align_up, compress_bytes, decompress_bytes,
-    sha256_bytes,
+    Compression, DXPK_VERSION, DxPackHeader, FLAG_HAS_COMPRESSION, FLAG_HAS_SHA256, FLAG_HAS_SHARED_WEIGHT_POOL, HEADER_SIZE, PAGE_ALIGN,
+    SectionKind, TOC_ENTRY_SIZE, TOC_FLAG_PAGE_ALIGNED, TocEntry, align_up, compress_bytes, decompress_bytes, sha256_bytes,
 };
 use crate::pool::{SharedWeightPool, reconstruct_weight_blob};
 use crate::schema::{
@@ -227,15 +226,7 @@ impl DxPackBuilder {
         }
         let byte_len = bytes.len() as u64;
         let section_id = self.push_section(SectionKind::HostTensor, compression, bytes);
-        self.host_tensors.push(HostTensorEntry {
-            name,
-            dtype,
-            shape,
-            role,
-            section_id,
-            offset_in_section: 0,
-            byte_len,
-        });
+        self.host_tensors.push(HostTensorEntry { name, dtype, shape, role, section_id, offset_in_section: 0, byte_len });
         Ok(self)
     }
 
@@ -417,15 +408,10 @@ impl DxPackReader {
     pub fn from_bytes(raw: Vec<u8>) -> Result<Self> {
         let header = DxPackHeader::decode(&raw)?;
         if header.total_size != raw.len() as u64 {
-            return Err(Error::Format(format!(
-                "DXPK total_size {} does not match file length {}",
-                header.total_size,
-                raw.len()
-            )));
+            return Err(Error::Format(format!("DXPK total_size {} does not match file length {}", header.total_size, raw.len())));
         }
-        let toc_bytes = (header.toc_count as u64)
-            .checked_mul(TOC_ENTRY_SIZE as u64)
-            .ok_or_else(|| Error::Format("TOC size overflow".into()))?;
+        let toc_bytes =
+            (header.toc_count as u64).checked_mul(TOC_ENTRY_SIZE as u64).ok_or_else(|| Error::Format("TOC size overflow".into()))?;
         let toc_end = header
             .toc_offset
             .checked_add(toc_bytes)
@@ -480,25 +466,20 @@ impl DxPackReader {
 
     /// Borrow stored bytes directly from the archive (zero-copy).
     pub fn raw_section_bytes(&self, section_id: u32) -> Result<&[u8]> {
-        let entry = self
-            .toc
-            .get(section_id as usize)
-            .ok_or_else(|| Error::Format(format!("unknown section_id {section_id}")))?;
+        let entry = self.toc.get(section_id as usize).ok_or_else(|| Error::Format(format!("unknown section_id {section_id}")))?;
         let start = usize::try_from(entry.file_offset).map_err(|_| Error::Format("section offset overflow".into()))?;
         let len = usize::try_from(entry.stored_size).map_err(|_| Error::Format("section size overflow".into()))?;
-        let end = start.checked_add(len).filter(|&e| e <= self.raw.len()).ok_or_else(|| {
-            Error::Format(format!("section {section_id} extends past end of file"))
-        })?;
+        let end = start
+            .checked_add(len)
+            .filter(|&e| e <= self.raw.len())
+            .ok_or_else(|| Error::Format(format!("section {section_id} extends past end of file")))?;
         Ok(&self.raw[start..end])
     }
 
     /// Read a logical section, zero-copy when uncompressed and transparently decompressed when
     /// compressed. Always verifies CRC-32.
     pub fn read_section(&self, section_id: u32) -> Result<Cow<'_, [u8]>> {
-        let entry = self
-            .toc
-            .get(section_id as usize)
-            .ok_or_else(|| Error::Format(format!("unknown section_id {section_id}")))?;
+        let entry = self.toc.get(section_id as usize).ok_or_else(|| Error::Format(format!("unknown section_id {section_id}")))?;
         let stored = self.raw_section_bytes(section_id)?;
         let stored_crc = crc32fast::hash(stored);
         if stored_crc != entry.stored_crc32 {
@@ -564,9 +545,11 @@ impl DxPackReader {
         if g.weight_bytes == 0 {
             return Ok(Vec::new());
         }
-        let pool_id = g.weight_refs.first().map(|r| r.pool_id).ok_or_else(|| {
-            Error::Format(format!("graph '{graph_name}' has weight_bytes={} but no weight_refs", g.weight_bytes))
-        })?;
+        let pool_id = g
+            .weight_refs
+            .first()
+            .map(|r| r.pool_id)
+            .ok_or_else(|| Error::Format(format!("graph '{graph_name}' has weight_bytes={} but no weight_refs", g.weight_bytes)))?;
         let pool_desc = self
             .manifest
             .weight_pools
@@ -727,12 +710,7 @@ impl DxPackValidator {
             issues.push(format!("manifest exec_chain invalid: {e}"));
         }
 
-        ValidationReport {
-            ok: issues.is_empty(),
-            sections_checked: reader.toc().len(),
-            sha256_verified: verify_sha256,
-            issues,
-        }
+        ValidationReport { ok: issues.is_empty(), sections_checked: reader.toc().len(), sha256_verified: verify_sha256, issues }
     }
 }
 
@@ -775,11 +753,7 @@ fn extract_dxnn_parts(dxnn: &Dxnn) -> Result<ExtractedDxnn> {
     let compile_config = dxnn.section_json(&["compile_config"]);
     let hw_config = dxnn.header.get("hw_config").cloned().unwrap_or(serde_json::Value::Null);
 
-    let commands = rmap_info
-        .get("counts")
-        .and_then(|c| c.get("cmd"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or((rmap.len() / 960) as u64) as u32;
+    let commands = rmap_info.get("counts").and_then(|c| c.get("cmd")).and_then(|v| v.as_u64()).unwrap_or((rmap.len() / 960) as u64) as u32;
 
     let mem_size = |name: &str| -> u32 {
         rmap_info
@@ -808,18 +782,10 @@ fn extract_dxnn_parts(dxnn: &Dxnn) -> Result<ExtractedDxnn> {
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect())
                     .unwrap_or_default();
-                let offset = t
-                    .get("memory")
-                    .and_then(|m| m.get("offset"))
-                    .or_else(|| t.get("offset"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
-                let bytes = t
-                    .get("memory")
-                    .and_then(|m| m.get("size"))
-                    .or_else(|| t.get("size"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
+                let offset =
+                    t.get("memory").and_then(|m| m.get("offset")).or_else(|| t.get("offset")).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let bytes =
+                    t.get("memory").and_then(|m| m.get("size")).or_else(|| t.get("size")).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 GraphTensorDesc { name, dtype, shape, offset, bytes }
             })
             .collect()
@@ -860,10 +826,7 @@ fn infer_bitwidths(compile_config: &Option<serde_json::Value>, ext: Option<&Xylo
         }
     }
     if bits.is_empty()
-        && let Some(w) = compile_config
-            .as_ref()
-            .and_then(|c| c.get("weight_bit").or_else(|| c.get("wbit")))
-            .and_then(|v| v.as_u64())
+        && let Some(w) = compile_config.as_ref().and_then(|c| c.get("weight_bit").or_else(|| c.get("wbit"))).and_then(|v| v.as_u64())
     {
         bits.insert(w as u8);
     }

@@ -69,6 +69,14 @@ cargo build --release
 | `dxcc ext-attach` / `ext-inspect` | Attach or inspect optional `xylo_ext` metadata inside `.dxnn` v9 files |
 | `dxcc bundle` / `convert-dir` / `inspect-bundle` | Build, convert (`pack/` + `graphs/`), and verify `.dxpack` (`DXPK` v1) shared-weight bundles |
 
+For a standalone CNN with multiple float ONNX inputs, pass its first `[N,C,H,W]` calibration
+array with `--calib` and the remaining arrays in ONNX input order with repeated `--calib-extra`.
+The compiler writes `g0.dxnn` and `map.json` in the output directory; its one device input is a
+packed byte region. `--packed-inputs DIR` writes the calibration samples as `DIR/x_0.bin`, etc.,
+and `--check` compares each output of the host emulator with the float model. A synthetic
+input-channel partial has the range name `<split output>__dxcc_partial` in `--ranges-in` and
+`--ranges-out`.
+
 ## Sources and License
 
 Format documented from DX-COM outputs on our own test ONNX models, DX-M1 hardware runs, and public DEEPX GitHub sources/headers ([FORMAT.md](FORMAT.md), [ORIGINS.md](ORIGINS.md)). No DEEPX binary disassembled; no DEEPX code included.

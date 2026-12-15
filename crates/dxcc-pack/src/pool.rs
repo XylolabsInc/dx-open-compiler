@@ -92,13 +92,7 @@ impl SharedWeightPool {
             self.dedup_saved_bytes += len;
             self.direct_alias_saved_bytes += len;
             self.reused_chunks += weight.len().div_ceil(self.chunk_size);
-            return vec![WeightSliceRef {
-                pool_id: self.pool_id,
-                pool_offset,
-                graph_weight_offset: 0,
-                byte_len: len,
-                direct_alias: true,
-            }];
+            return vec![WeightSliceRef { pool_id: self.pool_id, pool_offset, graph_weight_offset: 0, byte_len: len, direct_alias: true }];
         }
 
         // Check whether any tile/chunk already exists in the pool.
