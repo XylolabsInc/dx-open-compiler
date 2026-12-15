@@ -15,6 +15,7 @@ use crate::m1a::{
     self, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, DMA_INT8_IN, LANES, NO_EVENT, NONE4, Placement, sram,
     store, units, unsupported,
 };
+use crate::m1a_pack::{self, Width, Widths};
 use crate::m1a_rows;
 use crate::{LinearSpec, MemRegion, NpuGraph, TargetError, TensorLayout};
 use dxcc_command::{Command, encode};
@@ -116,6 +117,9 @@ pub struct GraphBuilder {
     /// Descriptions of the graph input and output when they are not rank-2 FP32 vectors.
     input_layout: Option<TensorLayout>,
     output_layout: Option<TensorLayout>,
+    /// Weight width of the linear layers added next, and the (layer, width) of every packed one.
+    bits: u8,
+    packed: Vec<(u32, u8)>,
 }
 
 /// An INT8 tensor over `pixels` pixels stored in blocks of 64 channels, `[K / 64][pixels][64]`,
@@ -159,8 +163,30 @@ impl GraphBuilder {
             output,
             input_layout: None,
             output_layout: None,
+            bits: 8,
+            packed: Vec::new(),
         }
     }
+
+    /// Weight width of the linear layers added from now on: 8 stores INT8, 6, 4 and 2 store
+    /// packed weights (see [`m1a_pack`]), whose values must lie on that width's grid.
+    pub fn weight_bits(&mut self, bits: u8) -> Result<(), TargetError> {
+        if !m1a_pack::WIDTHS.contains(&bits) {
+            return Err(TargetError::Invalid(format!("weight width {bits} (2, 4, 6 or 8)")));
+        }
+        self.bits = bits;
+        Ok(())
+    }
+
+    /// A new linear layer's id; it is packed at finish when the current width is below 8.
+    fn linear_layer(&mut self) -> u32 {
+        let l = self.next_layer();
+        if self.bits != 8 {
+            self.packed.push((l, self.bits));
+        }
+        l
+    }
+
     pub fn output(&self) -> Tensor {
         self.output
     }
@@ -296,7 +322,7 @@ impl GraphBuilder {
         let (k, n) = (x.ch / pixels, out.ch / pixels);
         let base = units(self.weight.len());
         let nq = m1a::ceil_div(n, 16) * 16;
-        let layer = self.next_layer();
+        let layer = self.linear_layer();
         let place = Placement {
             layer: Some(layer),
             dram_in: Some(x.at),
@@ -380,7 +406,7 @@ impl GraphBuilder {
         };
         let base = units(self.weight.len());
         p.place = m1a_rows::RowPlace {
-            layer: self.next_layer(),
+            layer: self.linear_layer(),
             input: (x.at, x.pixels, first, x.input),
             output: (out.at, units(4 * n)),
             split,
@@ -783,10 +809,16 @@ impl GraphBuilder {
         Ok(())
     }
 
-    /// The finished graph: commands sealed, memory regions sized, a rank-2 input and output
-    /// unless [`Self::input_blocks`] or [`Self::output_layout`] described them.
+    /// The finished graph: packed layers rewritten (see [`Self::weight_bits`]), commands sealed,
+    /// memory regions sized, a rank-2 input and output unless [`Self::input_blocks`] or
+    /// [`Self::output_layout`] described them.
     pub fn finish(mut self) -> Result<NpuGraph, TargetError> {
         let (k, input_bytes) = self.input.ok_or_else(|| TargetError::Invalid("graph without an input conversion".into()))?;
+        if !self.packed.is_empty() {
+            let widths = Widths { layers: self.packed.iter().map(|&(l, b)| (l, Width::Bits(b))).collect(), ..Widths::default() };
+            let (weight, _) = m1a_pack::pack(&mut self.cmds, &self.weight, &widths, true)?;
+            self.weight = weight;
+        }
         for c in &mut self.cmds {
             c.seal();
         }
@@ -854,6 +886,9 @@ pub struct TwoPlaneFfn<'a> {
     /// Cut the down projection's input into this many slices (see [`GraphBuilder::linear_split`]);
     /// 0 or 1 keeps one linear layer.
     pub down_split: usize,
+    /// Weight widths of the gate/up and down projections: 8 for INT8, or 6, 4, 2 for packed
+    /// weights (q13 and q2 must then lie on that width's grid).
+    pub wbits: [u8; 2],
 }
 
 /// Where [`two_plane_ffn_until`] stops: the graph then outputs that intermediate as FP32 (for
@@ -907,7 +942,9 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
     }
     let gu2 = dst(&mut g, GateUp, 4 * f)?;
     let zero13 = vec![0.0; 2 * f];
+    g.weight_bits(m.wbits[0])?;
     g.linear(xin, 2, m.q13, m.s13, m.b13.unwrap_or(&zero13), gu2)?;
+    g.weight_bits(8)?;
     if stop == GateUp {
         return g.finish();
     }
@@ -939,7 +976,9 @@ pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, 
     }
     let y2 = dst(&mut g, Down, 2 * d)?;
     let zero2 = vec![0.0; d];
+    g.weight_bits(m.wbits[1])?;
     g.linear_split(planes, 2, (m.q2, m.s2, m.b2.unwrap_or(&zero2)), y2, m.down_split)?;
+    g.weight_bits(8)?;
     if stop == Down {
         return g.finish();
     }
@@ -1087,8 +1126,10 @@ pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, chunk: usize, stop: FfnS
         let (t1, t2, t3, h) =
             (carve(&mut off, cc, false), carve(&mut off, cc, false), carve(&mut off, cc, false), carve(&mut off, cc, true));
         let (w1, w3) = (&m.q13[c0 * d..(c0 + c) * d], &m.q13[(f + c0) * d..(f + c0 + c) * d]);
+        g.weight_bits(m.wbits[0])?;
         g.linear_rows(x, px, (w1, &m.s13[c0..c0 + c], &b13[c0..c0 + c]), g2)?;
         g.linear_rows(x, px, (w3, &m.s13[f + c0..f + c0 + c], &b13[f + c0..f + c0 + c]), u2)?;
+        g.weight_bits(8)?;
         if stop == GateUp {
             return g.finish();
         }
@@ -1122,6 +1163,7 @@ pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, chunk: usize, stop: FfnS
     let mut off = 0;
     let lo = if stop == Down { out.slice(n, n) } else { carve(&mut off, n, false) };
     let hi = if stop == Down { out.slice(0, n) } else { out };
+    g.weight_bits(m.wbits[1])?;
     if g.linear_rows_split(q, px, w2, (hi, Some((rows, lo)))).is_err() {
         // the planes do not meet at a pixel-group boundary: two layers (the weights stored twice)
         g.linear_rows(q, (0, rows), w2, hi)?;
@@ -1197,6 +1239,8 @@ pub struct TwoPlaneShortConv<'a> {
     pub s_out: &'a [f32],
     /// [T x d], tap-major; tap T-1 multiplies the current B*x
     pub taps: &'a [f32],
+    /// Weight widths of in_proj and out_proj: 8 for INT8, or 6, 4, 2 for packed weights.
+    pub wbits: [u8; 2],
 }
 
 /// Where [`two_plane_short_conv_until`] stops; the graph then outputs that intermediate as FP32.
@@ -1243,7 +1287,9 @@ pub fn two_plane_short_conv_until(m: &TwoPlaneShortConv, stop: ConvStage) -> Res
     g.scale(x, m.inv_x, xs)?;
     split_planes(&mut g, xs, m.k, xin)?;
     let bcx2 = dst(&mut g, InProj, 6 * d)?;
+    g.weight_bits(m.wbits[0])?;
     g.linear(xin, 2, m.q_in, m.s_in, &vec![0.0; 3 * d], bcx2)?;
+    g.weight_bits(8)?;
     if stop == InProj {
         return g.finish();
     }
@@ -1295,6 +1341,7 @@ pub fn two_plane_short_conv_until(m: &TwoPlaneShortConv, stop: ConvStage) -> Res
         return g.finish();
     }
     let y2 = g.alloc_f32(2 * d)?;
+    g.weight_bits(m.wbits[1])?;
     g.linear(planes, 2, m.q_out, m.s_out, &vec![0.0; d], y2)?;
     let y = g.output().slice(0, d);
     combine_planes(&mut g, y2, m.k, y)?;
@@ -1583,6 +1630,7 @@ mod tests {
             silu: &silu,
             device_split: false,
             down_split: 1,
+            wbits: [8, 8],
         };
         let g = two_plane_ffn(&m).unwrap();
         for (i, c) in dxcc_command::decode(&g.rmap).unwrap().iter().enumerate() {
@@ -1708,6 +1756,7 @@ mod tests {
             silu: &silu,
             device_split: false,
             down_split: 1,
+            wbits: [8, 8],
         };
         let g = two_plane_ffn(&m).unwrap();
         assert_eq!(g.rmap.len(), g.commands * 960);
@@ -1808,6 +1857,7 @@ mod tests {
             q_out: &qo,
             s_out: &vec![0.01; d],
             taps: &taps,
+            wbits: [8, 8],
         };
         for stop in [ConvStage::InProj, ConvStage::Combined, ConvStage::Conv, ConvStage::Product, ConvStage::Planes, ConvStage::Out] {
             let g = two_plane_short_conv_until(&m, stop).unwrap();
@@ -1847,6 +1897,7 @@ mod tests {
             silu: &silu,
             device_split: true,
             down_split: 2,
+            wbits: [8, 8],
         };
         let g = two_plane_ffn(&m).unwrap();
         let one = two_plane_ffn(&TwoPlaneFfn { down_split: 1, ..m }).unwrap();
@@ -1856,5 +1907,52 @@ mod tests {
         let r = crate::m1a_check::Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
         assert_eq!(crate::m1a_check::check(&dxcc_command::decode(&g.rmap).unwrap(), &r), Vec::<String>::new());
         assert!(two_plane_ffn(&TwoPlaneFfn { down_split: 3, ..m }).is_err());
+    }
+
+    #[test]
+    fn packed_widths_build_what_the_packer_writes() {
+        use crate::m1a_pack::{Width, Widths, pack};
+        let (d, f) = (128, 512);
+        // gate/up rows on the 4-bit grid, down rows on the 6-bit grid
+        let q13: Vec<i8> = (0..2 * f * d).map(|i| (i * 7 % 16) as i8 - 8).collect();
+        let q2: Vec<i8> = (0..d * f).map(|i| (i * 5 % 64) as i8 - 32).collect();
+        let silu = Pwl::linear(1.0);
+        let m = TwoPlaneFfn {
+            d,
+            f,
+            k: 256.0,
+            inv_x: 10.0,
+            q13: &q13,
+            s13: &vec![0.01; 2 * f],
+            q2: &q2,
+            s2: &vec![0.01; d],
+            b13: None,
+            b2: None,
+            silu: &silu,
+            device_split: true,
+            down_split: 2,
+            wbits: [8, 8],
+        };
+        let check = |g: &NpuGraph| {
+            let size = |n: &str| g.memory.iter().find(|r| r.name == n).unwrap().size as u64;
+            assert_eq!(size("WEIGHT"), g.weight.len() as u64);
+            let r = crate::m1a_check::Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
+            assert_eq!(crate::m1a_check::check(&dxcc_command::decode(&g.rmap).unwrap(), &r), Vec::<String>::new());
+        };
+        let int8 = two_plane_ffn(&m).unwrap();
+        let mut cmds = dxcc_command::decode(&int8.rmap).unwrap();
+        let (weight, rep) = pack(&mut cmds, &int8.weight, &Widths::all(Width::Auto), true).unwrap();
+        assert!(rep.compacted && rep.moved_blocks == 2);
+        let packed = two_plane_ffn(&TwoPlaneFfn { wbits: [4, 6], ..m }).unwrap();
+        check(&packed);
+        assert_eq!((packed.rmap, packed.weight.len()), (encode(&mut cmds, true), weight.len()));
+        assert_eq!(packed.weight, weight);
+        assert_eq!(weight.len(), int8.weight.len() - (2 * f * d) / 2 - (d * f) / 4);
+        // the many-row block takes the same widths
+        let rows = two_plane_ffn_rows(&TwoPlaneFfn { wbits: [4, 6], ..m }, 128, 256, FfnStage::Out, RowsIo::Formatted).unwrap();
+        check(&rows);
+        // values off the grid or an unknown width are refused
+        assert!(two_plane_ffn(&TwoPlaneFfn { wbits: [2, 6], ..m }).is_err());
+        assert!(two_plane_ffn(&TwoPlaneFfn { wbits: [4, 5], ..m }).is_err());
     }
 }
