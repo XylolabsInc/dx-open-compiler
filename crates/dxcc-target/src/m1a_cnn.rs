@@ -359,7 +359,7 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
         .ops
         .iter()
         .map(|op| match op {
-            Op::Conv(c) => conv_plan_with(c.spec, c.residual.is_some()).map(Some),
+            Op::Conv(c) => conv_plan_with(c.spec, c.residual.is_some(), c.int8_out).map(Some),
             Op::Pool(_) => Ok(None),
         })
         .collect::<Result<_, _>>()?;
@@ -587,7 +587,8 @@ pub fn pool_host(p: &Pool, x: &Codes, pad: i8) -> Codes {
                 }
                 v[(oy * wo + ox) * x.c + ch] = match p.kind {
                     PoolKind::Max => m as i8,
-                    PoolKind::Avg => r15(sum as f32 * recip).round_ties_even().clamp(-128.0, 127.0) as i8,
+                    // sum times the Q24 reciprocal, rounded half away from zero (fit to silicon)
+                    PoolKind::Avg => (sum as f64 * recip as f64).round().clamp(-128.0, 127.0) as i8,
                 };
             }
         }
