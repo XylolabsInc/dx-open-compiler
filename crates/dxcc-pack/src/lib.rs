@@ -14,20 +14,20 @@ pub mod xylo_ext;
 pub use bundle::{BuildReport, DxPackBuilder, DxPackReader, DxPackValidator, GraphMetaPayload, ValidationReport};
 pub use convert::{ConvertOptions, convert_dir_to_dxpack, infer_graph_role};
 pub use format::{
-    Compression, DXPK_MAGIC, DXPK_VERSION, DxPackHeader, FLAG_HAS_COMPRESSION, FLAG_HAS_SHA256, FLAG_HAS_SHARED_WEIGHT_POOL,
-    HEADER_SIZE, PAGE_ALIGN, SectionKind, TOC_ENTRY_SIZE, TOC_FLAG_PAGE_ALIGNED, TocEntry, hex_digest, sha256_bytes,
+    Compression, DXPK_MAGIC, DXPK_VERSION, DxPackHeader, FLAG_HAS_COMPRESSION, FLAG_HAS_SHA256, FLAG_HAS_SHARED_WEIGHT_POOL, HEADER_SIZE,
+    PAGE_ALIGN, SectionKind, TOC_ENTRY_SIZE, TOC_FLAG_PAGE_ALIGNED, TocEntry, hex_digest, sha256_bytes,
 };
 pub use pool::{DEFAULT_CHUNK_SIZE, SharedWeightPool, WEIGHT_ALIGN, reconstruct_weight_blob};
 pub use schema::{
-    ActivationKind, ArchFamily, ArchSpec, AsyncPipelineSpec, AudioMelHint, BufferAlias, BundledGraphDesc, ChainStep,
-    ClassificationHint, CoreSchedule, DXPACK_MANIFEST_VERSION, DagNode, DagOp, DagTensorSpec, DxPackManifest, EncoderLink,
-    ExecChainSpec, GraphRole, GraphTensorDesc, GroupQuantSpec, HostDType, HostTensorEntry, HostTensorRole, HybridDag, IoHints,
-    LayerKind, LetterboxHint, NormKind, OutlierChannelSpec, QuantBlock, QuantExt, RgbNormalizeHint, RopeScaling, TensorLayout,
-    WeightBits, WeightPoolDesc, WeightSliceRef, XYLO_EXT_VERSION, XyloExt, YoloHint,
+    ActivationKind, ArchFamily, ArchSpec, AsyncPipelineSpec, AudioMelHint, BufferAlias, BundledGraphDesc, ChainStep, ClassificationHint,
+    CoreSchedule, DXPACK_MANIFEST_VERSION, DagNode, DagOp, DagTensorSpec, DxPackManifest, EncoderLink, ExecChainSpec, GraphRole,
+    GraphTensorDesc, GroupQuantSpec, HostDType, HostTensorEntry, HostTensorRole, HybridDag, IoHints, LayerKind, LetterboxHint, NormKind,
+    OutlierChannelSpec, QuantBlock, QuantExt, RgbNormalizeHint, RopeScaling, TensorLayout, WeightBits, WeightPoolDesc, WeightSliceRef,
+    XYLO_EXT_VERSION, XyloExt, YoloHint,
 };
 pub use xylo_ext::{
-    XYLO_EXT_SECTION, attach_xylo_ext, attach_xylo_ext_bytes, read_xylo_ext, read_xylo_ext_from_bytes, strip_xylo_ext,
-    validate_exec_chain, validate_hybrid_dag, validate_xylo_ext,
+    XYLO_EXT_SECTION, attach_xylo_ext, attach_xylo_ext_bytes, read_xylo_ext, read_xylo_ext_from_bytes, strip_xylo_ext, validate_exec_chain,
+    validate_hybrid_dag, validate_xylo_ext,
 };
 
 #[derive(Debug, thiserror::Error)]

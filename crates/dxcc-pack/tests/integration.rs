@@ -162,12 +162,7 @@ fn sample_full_xylo_ext() -> XyloExt {
                 byte_len: 4096,
                 zero_copy: true,
             }],
-            async_pipeline: Some(AsyncPipelineSpec {
-                stages: 2,
-                num_cores: 3,
-                use_exec_submit: true,
-                use_exec_chain: true,
-            }),
+            async_pipeline: Some(AsyncPipelineSpec { stages: 2, num_cores: 3, use_exec_submit: true, use_exec_chain: true }),
         }),
         metadata: Default::default(),
     }
@@ -309,8 +304,7 @@ fn shared_weight_pool_deduplicates_prefill_and_decode_graphs() {
     b.add_dxnn_graph("prefill_8", GraphRole::Prefill { seq_len: 8 }, &g_prefill8).unwrap();
     b.add_dxnn_graph("decode_1", GraphRole::Decode, &g_decode1).unwrap();
     b.add_dxnn_graph("lm_head_0", GraphRole::LmHead { shard: 0 }, &g_head).unwrap();
-    b.add_host_tensor("embed.bf16", HostDType::Bf16, vec![16, 64], HostTensorRole::Embedding, vec![0x3c; 16 * 64 * 2])
-        .unwrap();
+    b.add_host_tensor("embed.bf16", HostDType::Bf16, vec![16, 64], HostTensorRole::Embedding, vec![0x3c; 16 * 64 * 2]).unwrap();
     b.set_tokenizer(br#"{"version":"1.0"}"#.to_vec());
     b.set_chat_template(b"{% for m in messages %}{{ m.content }}{% endfor %}".to_vec());
 
@@ -431,8 +425,7 @@ fn convert_dir_roundtrip_lfm3_and_dims_zoo() {
     std::fs::write(lfm3_dir.join("graphs/head00.dxnn"), &g_bytes).unwrap();
 
     let out_lfm3 = base.join("lfm3.dxpack");
-    let rep = convert_dir_to_dxpack(&lfm3_dir, &out_lfm3, &ConvertOptions { compression: Compression::Lz4, ..Default::default() })
-        .unwrap();
+    let rep = convert_dir_to_dxpack(&lfm3_dir, &out_lfm3, &ConvertOptions { compression: Compression::Lz4, ..Default::default() }).unwrap();
     assert_eq!(rep.graph_count, 3);
     assert!(rep.direct_alias_saved_bytes > 0);
 

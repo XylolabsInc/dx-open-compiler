@@ -64,14 +64,7 @@ fn default_xylo_ext_version() -> u32 {
 
 impl Default for XyloExt {
     fn default() -> Self {
-        Self {
-            version: XYLO_EXT_VERSION,
-            quant: None,
-            io_hints: None,
-            hybrid_dag: None,
-            exec_chain: None,
-            metadata: BTreeMap::new(),
-        }
+        Self { version: XYLO_EXT_VERSION, quant: None, io_hints: None, hybrid_dag: None, exec_chain: None, metadata: BTreeMap::new() }
     }
 }
 

@@ -13,17 +13,25 @@ use tract_onnx::prelude::*;
 /// A float model ready to run, with extra outputs for the activations to capture.
 pub struct FloatModel {
     plan: std::sync::Arc<TypedRunnableModel>,
-    input_shape: Vec<usize>,
+    input_shapes: Vec<Vec<usize>>,
     outputs: Vec<String>,
 }
 
 impl FloatModel {
     /// `capture` lists value names to return besides the model outputs (for example a layer input).
     pub fn load(path: impl AsRef<Path>, input_shape: &[usize], capture: &[String]) -> Result<FloatModel> {
-        let mut model = tract_onnx::onnx()
-            .model_for_path(path.as_ref())
-            .with_context(|| format!("loading {}", path.as_ref().display()))?
-            .with_input_fact(0, f32::fact(input_shape).into())?;
+        Self::load_multi(path, &[input_shape.to_vec()], capture)
+    }
+
+    /// Load a model with one shape per input, in ONNX input order.
+    pub fn load_multi(path: impl AsRef<Path>, input_shapes: &[Vec<usize>], capture: &[String]) -> Result<FloatModel> {
+        let mut model = tract_onnx::onnx().model_for_path(path.as_ref()).with_context(|| format!("loading {}", path.as_ref().display()))?;
+        if model.input_outlets()?.len() != input_shapes.len() {
+            bail!("model has {} inputs, got {} input shapes", model.input_outlets()?.len(), input_shapes.len());
+        }
+        for (i, shape) in input_shapes.iter().enumerate() {
+            model = model.with_input_fact(i, f32::fact(shape).into())?;
+        }
         let mut outputs: Vec<String> = model
             .output_outlets()?
             .iter()
@@ -36,7 +44,7 @@ impl FloatModel {
             outputs = names;
         }
         let plan = model.into_optimized()?.into_runnable()?;
-        Ok(FloatModel { plan, input_shape: input_shape.to_vec(), outputs })
+        Ok(FloatModel { plan, input_shapes: input_shapes.to_vec(), outputs })
     }
 
     pub fn output_names(&self) -> &[String] {
@@ -45,12 +53,23 @@ impl FloatModel {
 
     /// Run one sample; returns every output (model outputs, then captures) flattened.
     pub fn run(&self, x: &[f32]) -> Result<Vec<Vec<f32>>> {
-        let want: usize = self.input_shape.iter().product();
-        if x.len() != want {
-            bail!("sample has {} values, the model input {}", x.len(), want);
+        self.run_multi(&[x])
+    }
+
+    /// Run one sample with all inputs, in ONNX input order.
+    pub fn run_multi(&self, xs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
+        if xs.len() != self.input_shapes.len() {
+            bail!("sample has {} inputs, the model expects {}", xs.len(), self.input_shapes.len());
         }
-        let t = Tensor::from_shape(&self.input_shape, x)?;
-        let out = self.plan.run(tvec!(t.into()))?;
+        let mut inputs = tvec!();
+        for (x, shape) in xs.iter().zip(&self.input_shapes) {
+            let want: usize = shape.iter().product();
+            if x.len() != want {
+                bail!("sample has {} values, the model input {}", x.len(), want);
+            }
+            inputs.push(Tensor::from_shape(shape, x)?.into());
+        }
+        let out = self.plan.run(inputs)?;
         out.iter().map(|v| Ok(v.to_plain_array_view::<f32>()?.iter().copied().collect())).collect()
     }
 }

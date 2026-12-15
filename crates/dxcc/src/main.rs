@@ -178,6 +178,9 @@ enum Cmd {
         /// calibration images, float32 [N, C, H, W]
         #[arg(long)]
         calib: PathBuf,
+        /// Additional ONNX inputs' calibration arrays, in model input order (repeat for each input)
+        #[arg(long)]
+        calib_extra: Vec<PathBuf>,
         #[arg(short, long)]
         output: PathBuf,
         /// Identity strings in the output: own or dxcom
@@ -191,6 +194,12 @@ enum Cmd {
         /// Compare the host model with the float model on the calibration images
         #[arg(long)]
         check: bool,
+        /// Maximum calibration samples to compare with --check
+        #[arg(long, default_value_t = 8)]
+        check_count: usize,
+        /// For a multi-input model, write packed calibration inputs as DIR/x_<sample>.bin
+        #[arg(long)]
+        packed_inputs: Option<PathBuf>,
         /// The graph reads packed uint8 RGB images [H, W, 3] normalized as (u / 255 - MEAN) / STD:
         /// `m0,m1,m2:s0,s1,s2` (calibration stays normalized NCHW; --emulate takes the bytes [N, H, W, 3])
         #[arg(long)]
@@ -748,11 +757,14 @@ fn main() -> Result<()> {
         Cmd::Cnn {
             model,
             calib,
+            calib_extra,
             output,
             profile,
             emulate,
             emu_out,
             check,
+            check_count,
+            packed_inputs,
             rgb,
             rgb_formatter,
             resident,
@@ -768,6 +780,9 @@ fn main() -> Result<()> {
             emu_part,
         } => {
             let method = dxcc::cnn::Calib::parse(&calib_method)?;
+            if check && check_count == 0 {
+                bail!("--check-count must be positive with --check");
+            }
             let mut ropts = dxcc::cnn::RangeOpts::default();
             if let Some(p) = &ranges_in {
                 let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p)?)?;
@@ -781,14 +796,24 @@ fn main() -> Result<()> {
                 ropts.table = Some(Default::default());
             }
             let rgb = rgb.as_deref().map(dxcc::cnn::Rgb::parse).transpose()?.map(|r| dxcc::cnn::Rgb { im2col: !rgb_formatter, ..r });
-            let cal = npy::read(&calib)?;
-            if cal.shape.len() != 4 {
-                bail!("calibration images must be [N, C, H, W], got {:?}", cal.shape);
+            let mut arrays = Vec::new();
+            for path in std::iter::once(&calib).chain(&calib_extra) {
+                let cal = npy::read(path)?;
+                if cal.shape.len() != 4 || cal.shape[0] == 0 {
+                    bail!("calibration images must be nonempty [N, C, H, W], got {:?}", cal.shape);
+                }
+                let per: usize = cal.shape[1..].iter().product();
+                arrays.push(cal.data.chunks(per).map(<[f32]>::to_vec).collect::<Vec<_>>());
             }
-            let per: usize = cal.shape[1..].iter().product();
-            let samples: Vec<Vec<f32>> = cal.data.chunks(per).map(<[f32]>::to_vec).collect();
+            if arrays.iter().any(|a| a.len() != arrays[0].len()) {
+                bail!("calibration arrays must have the same sample count");
+            }
+            let samples: Vec<Vec<Vec<f32>>> = (0..arrays[0].len()).map(|i| arrays.iter().map(|a| a[i].clone()).collect()).collect();
             let cut = dxcc::cnn::Cut { outputs, host_in, host_out };
-            let mut c = dxcc::cnn::lower_with(&model, &samples, rgb, method, &mut ropts, &cut)?;
+            if packed_inputs.is_some() && calib_extra.is_empty() {
+                bail!("--packed-inputs requires a multi-input model with --calib-extra");
+            }
+            let mut c = dxcc::cnn::lower_with_inputs(&model, &samples, rgb, method, &mut ropts, &cut)?;
             let resident = resident_images(rgb.is_some(), resident, no_resident);
             c.graph.resident = resident;
             for part in c.parts.iter_mut() {
@@ -797,7 +822,7 @@ fn main() -> Result<()> {
             if let (Some(p), Some(t)) = (&ranges_out, &ropts.table) {
                 std::fs::write(p, serde_json::to_string(t)?)?;
             }
-            if !cut.is_empty() {
+            if !cut.is_empty() || !calib_extra.is_empty() {
                 std::fs::create_dir_all(&output)?;
                 let mut placed = Vec::new();
                 for (k, part) in c.parts.iter().enumerate() {
@@ -823,6 +848,55 @@ fn main() -> Result<()> {
                     placed.push(at);
                 }
                 std::fs::write(output.join("map.json"), dxcc::cnn::parts_map(&c.parts, &placed).to_string())?;
+                if let Some(dir) = &packed_inputs {
+                    let model_graph = dxcc_onnx::load(&model)?;
+                    let names: Vec<_> =
+                        model_graph.inputs.iter().filter(|v| model_graph.konst(&v.name).is_none()).map(|v| v.name.clone()).collect();
+                    std::fs::create_dir_all(dir)?;
+                    for (i, sample) in samples.iter().enumerate() {
+                        let packed = dxcc::cnn::pack_multi_input(&c.parts[0], &names, sample)?;
+                        let bytes: Vec<u8> = packed.into_iter().map(|v| v as u8).collect();
+                        std::fs::write(dir.join(format!("x_{i}.bin")), bytes)?;
+                    }
+                }
+                if check && !calib_extra.is_empty() {
+                    let model_graph = dxcc_onnx::load(&model)?;
+                    let inputs: Vec<_> = model_graph.inputs.iter().filter(|v| model_graph.konst(&v.name).is_none()).collect();
+                    let names: Vec<_> = inputs.iter().map(|v| v.name.clone()).collect();
+                    let shapes: Vec<_> = inputs.iter().map(|v| v.shape.clone()).collect();
+                    let fm = dxcc_calib::FloatModel::load_multi(&model, &shapes, &[])?;
+                    let part = &c.parts[0];
+                    for (sample_index, sample) in samples.iter().enumerate().take(check_count) {
+                        let float = fm.run_multi(&sample.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+                        let packed = dxcc::cnn::pack_multi_input(part, &names, sample)?;
+                        let trace = dxcc_target::m1a_cnn::emulate_trace(&part.graph, &packed)?;
+                        for (output_index, output_value) in model_graph.outputs.iter().enumerate() {
+                            let (_, id, lanes) = part
+                                .values
+                                .iter()
+                                .find(|(name, _, _)| name == &output_value.name)
+                                .with_context(|| format!("missing output {}", output_value.name))?;
+                            let im = &part.graph.images[*id];
+                            let hwc = trace.fp32[*id].as_ref().with_context(|| format!("missing FP32 output {}", output_value.name))?;
+                            let mut nchw = vec![0.0; im.pixels() * lanes.len()];
+                            for (ch, &lane) in lanes.iter().enumerate() {
+                                for p in 0..im.pixels() {
+                                    nchw[ch * im.pixels() + p] = hwc[p * im.c + lane];
+                                }
+                            }
+                            let expected = &float[output_index];
+                            if expected.len() != nchw.len() {
+                                bail!("{}: output size differs from float model", output_value.name);
+                            }
+                            println!(
+                                "sample {sample_index} output {}: cosine to float {:.6}, rel rms {:.5}",
+                                output_value.name,
+                                dxcc::cosine(&nchw, expected),
+                                dxcc::rel_rms(&nchw, expected)
+                            );
+                        }
+                    }
+                }
                 if let Some(inp) = emulate {
                     use rayon::prelude::*;
                     let part = c.parts.get(emu_part).context("--emu-part: no such graph")?;
@@ -876,7 +950,8 @@ fn main() -> Result<()> {
             };
             if check {
                 let fm = dxcc_calib::FloatModel::load(&model, &c.input_shape, &[])?;
-                for (i, x) in samples.iter().enumerate().take(8) {
+                for (i, xs) in samples.iter().enumerate().take(check_count) {
+                    let x = &xs[0];
                     let f = &fm.run(x)?[0];
                     let xe = match rgb {
                         Some(r) => r.bytes(x, c.input_shape[2], c.input_shape[3]),
@@ -1173,18 +1248,14 @@ fn main() -> Result<()> {
             }
         }
         Cmd::ExtAttach { input, ext, output } => {
-            let ext_spec: dxcc_pack::XyloExt = serde_json::from_slice(&std::fs::read(&ext).with_context(|| format!("reading {}", ext.display()))?)
-                .with_context(|| format!("parsing {}", ext.display()))?;
+            let ext_spec: dxcc_pack::XyloExt =
+                serde_json::from_slice(&std::fs::read(&ext).with_context(|| format!("reading {}", ext.display()))?)
+                    .with_context(|| format!("parsing {}", ext.display()))?;
             let mut d = Dxnn::read(&input).with_context(|| format!("reading {}", input.display()))?;
             dxcc_pack::attach_xylo_ext(&mut d, &ext_spec)?;
             let out_bytes = d.to_bytes();
             std::fs::write(&output, &out_bytes)?;
-            println!(
-                "{}: attached xylo_ext v{} ({} B total)",
-                output.display(),
-                ext_spec.version,
-                out_bytes.len()
-            );
+            println!("{}: attached xylo_ext v{} ({} B total)", output.display(), ext_spec.version, out_bytes.len());
         }
         Cmd::ExtInspect { file } => {
             let d = Dxnn::read(&file).with_context(|| format!("reading {}", file.display()))?;
@@ -1193,21 +1264,11 @@ fn main() -> Result<()> {
                 None => println!("{}: no xylo_ext section", file.display()),
             }
         }
-        Cmd::Bundle {
-            out,
-            arch,
-            graphs,
-            host_tensors,
-            tokenizer,
-            chat_template,
-            hybrid_dag,
-            exec_chain,
-            name,
-            compress,
-        } => {
+        Cmd::Bundle { out, arch, graphs, host_tensors, tokenizer, chat_template, hybrid_dag, exec_chain, name, compress } => {
             let codec = dxcc_pack::Compression::parse(&compress)?;
-            let arch_spec: dxcc_pack::ArchSpec = serde_json::from_slice(&std::fs::read(&arch).with_context(|| format!("reading {}", arch.display()))?)
-                .with_context(|| format!("parsing {}", arch.display()))?;
+            let arch_spec: dxcc_pack::ArchSpec =
+                serde_json::from_slice(&std::fs::read(&arch).with_context(|| format!("reading {}", arch.display()))?)
+                    .with_context(|| format!("parsing {}", arch.display()))?;
             let bundle_name = name.unwrap_or_else(|| {
                 out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| arch_spec.model_name.clone())
             });
@@ -1221,8 +1282,7 @@ fn main() -> Result<()> {
                 builder.add_dxnn_file(gname, role, gpath)?;
             }
             for item in &host_tensors {
-                let (tname, tpath) =
-                    item.split_once('=').with_context(|| format!("expected --host-tensor name=file.bin, got '{item}'"))?;
+                let (tname, tpath) = item.split_once('=').with_context(|| format!("expected --host-tensor name=file.bin, got '{item}'"))?;
                 let bytes = std::fs::read(tpath).with_context(|| format!("reading {tpath}"))?;
                 let dtype = if tpath.ends_with(".f32") {
                     dxcc_pack::HostDType::F32

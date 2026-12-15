@@ -58,6 +58,7 @@ impl Act {
 }
 
 /// A convolution with what follows it, before quantization.
+#[derive(Clone)]
 struct ConvNode {
     x: String,
     /// value after the convolution (pre-activation)
@@ -76,6 +77,8 @@ struct ConvNode {
     identity: bool,
     /// the residual adds after a table activation (SiLU then Add) [R]
     post_add: bool,
+    /// Synthetic convolution whose output is calibrated from its float input and weights.
+    partial: bool,
 }
 
 enum Layer {
@@ -189,6 +192,13 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
     shape.insert(input.name.clone(), input.shape[1..].to_vec());
     let mut done: Vec<bool> = selected(g, cut)?.iter().map(|k| !k).collect();
     let mut out = Vec::new();
+    for v in g.inputs.iter().filter(|v| g.konst(&v.name).is_none() && v.name != input.name) {
+        if v.shape.len() != 4 || v.shape[0] != 1 {
+            bail!("input {} of shape {:?}: one NCHW image expected", v.name, v.shape);
+        }
+        shape.insert(v.name.clone(), v.shape[1..].to_vec());
+        out.push(Layer::External { name: v.name.clone(), shape: v.shape[1..].to_vec() });
+    }
     for v in &cut.host_out {
         let sh = g.shape_of(v).with_context(|| format!("no shape for {v} (run shape inference on the model)"))?;
         if sh.len() != 4 || sh[0] != 1 {
@@ -365,6 +375,103 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                         },
                     };
                     if sizes.iter().sum::<usize>() == nout && sizes.len() == sn.outputs.len() {
+                        // A 1x1 convolution is linear in its input channels. If one concat
+                        // input is ready before a Resize, compute that input's contribution
+                        // first, then add its requantized image before the activation.
+                        let needs_passes = sizes.iter().all(|&n| {
+                            dxcc_target::m1a_conv::conv_steps(ConvSpec { n, ..spec }, false, true).is_ok_and(|steps| steps.len() > 1)
+                        });
+                        let split_input = if needs_passes
+                            && k == 1
+                            && s == 1
+                            && !depthwise
+                            && g.users(&x) == vec![i]
+                            && !g.is_output(&x)
+                            && !cut.outputs.contains(&x)
+                            && !cut.host_in.contains(&x)
+                            && !cut.outputs.contains(&pre)
+                            && !cut.host_in.contains(&pre)
+                            && !cut.outputs.contains(&v)
+                            && !cut.host_in.contains(&v)
+                            && sn.outputs.iter().all(|o| !g.is_output(o) && !cut.outputs.contains(o) && !cut.host_in.contains(o))
+                        {
+                            out.iter().enumerate().find_map(|(ci, l)| {
+                                let Layer::Concat { parts, out: name } = l else { return None };
+                                if name != &x || parts.len() != 2 {
+                                    return None;
+                                }
+                                (0..2).find_map(|up| {
+                                    let ri = out.iter().position(|l| matches!(l, Layer::Resize { out, .. } if out == &parts[up]))?;
+                                    if ri >= ci {
+                                        return None;
+                                    }
+                                    let early = &parts[1 - up];
+                                    let available = early == &input.name
+                                        || out[..ri].iter().any(|l| match l {
+                                            Layer::Conv(c) => c.out == *early || c.gap.as_ref() == Some(early),
+                                            Layer::Pool { out, .. } | Layer::Concat { out, .. } | Layer::Resize { out, .. } => out == early,
+                                            Layer::Split { outs, .. } => outs.iter().any(|(o, _, _)| o == early),
+                                            Layer::External { name, .. } => name == early,
+                                        });
+                                    let early_c = shape.get(early)?[0];
+                                    let up_c = shape.get(&parts[up])?[0];
+                                    (available && early_c > 0 && up_c > 0 && early_c + up_c == c)
+                                        .then(|| (ci, ri, up, parts.clone(), early_c, up_c))
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some((ci, ri, up, parts, early_c, up_c)) = split_input {
+                            let mut first = Vec::new();
+                            let mut second = Vec::new();
+                            let (early_at, up_at) = if up == 0 { (up_c, 0) } else { (0, early_c) };
+                            let mut a = 0;
+                            for (o, &cnt) in sn.outputs.iter().zip(&sizes) {
+                                shape.insert(o.clone(), vec![cnt, ho, wo]);
+                                let temp = format!("{o}__dxcc_partial");
+                                if g.shape_of(&temp).is_some() || g.producer(&temp).is_some() || g.konst(&temp).is_some() {
+                                    bail!("synthetic value name {temp} is already in use");
+                                }
+                                let slice = |at: usize, len: usize| -> Vec<f32> {
+                                    (a..a + cnt).flat_map(|j| w[j * c + at..j * c + at + len].iter().copied()).collect()
+                                };
+                                first.push(Layer::Conv(ConvNode {
+                                    x: parts[1 - up].clone(),
+                                    pre: temp.clone(),
+                                    out: temp.clone(),
+                                    spec: ConvSpec { c: early_c, n: cnt, ..spec },
+                                    w: slice(early_at, early_c),
+                                    b: b[a..a + cnt].to_vec(),
+                                    act: Act::None,
+                                    residual: None,
+                                    gap: None,
+                                    identity: false,
+                                    post_add: false,
+                                    partial: true,
+                                }));
+                                second.push(Layer::Conv(ConvNode {
+                                    x: parts[up].clone(),
+                                    pre: pre.clone(),
+                                    out: o.clone(),
+                                    spec: ConvSpec { c: up_c, n: cnt, ..spec },
+                                    w: slice(up_at, up_c),
+                                    b: vec![0.0; cnt],
+                                    act,
+                                    residual: Some(temp),
+                                    gap: None,
+                                    identity: false,
+                                    post_add: false,
+                                    partial: false,
+                                }));
+                                a += cnt;
+                            }
+                            done[si] = true;
+                            out.remove(ci);
+                            out.splice(ri..ri, first);
+                            out.extend(second);
+                            continue;
+                        }
                         done[si] = true;
                         let kk = w.len() / nout;
                         let mut a = 0;
@@ -382,6 +489,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                                 gap: None,
                                 identity: false,
                                 post_add: false,
+                                partial: false,
                             }));
                             a += cnt;
                         }
@@ -398,7 +506,20 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     shape.insert(go.clone(), vec![nout, 1, 1]);
                     gap = Some(go);
                 }
-                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual, gap, identity: false, post_add }));
+                out.push(Layer::Conv(ConvNode {
+                    x,
+                    pre,
+                    out: v,
+                    spec,
+                    w,
+                    b,
+                    act,
+                    residual,
+                    gap,
+                    identity: false,
+                    post_add,
+                    partial: false,
+                }));
             }
             "Gemm" => {
                 // a fully connected layer on a one-pixel image: a 1x1 convolution
@@ -442,6 +563,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     gap: None,
                     identity: false,
                     post_add: false,
+                    partial: false,
                 }));
             }
             "MaxPool" | "AveragePool" => {
@@ -572,6 +694,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     gap: None,
                     identity: true,
                     post_add: false,
+                    partial: false,
                 }));
             }
             other => bail!("{}: {other} is not lowered to the NPU yet", n.name),
@@ -696,9 +819,9 @@ const TABLE_METHODS: [(&str, Calib); 5] = [
 /// min / max, such as the inputs of activation tables; `opts.fixed` names keep their given range).
 fn ranges(
     model: &Path,
-    input_shape: &[usize],
+    input_shapes: &[Vec<usize>],
     names: &[String],
-    samples: &[Vec<f32>],
+    samples: &[Vec<Vec<f32>>],
     method: Calib,
     exact: &[String],
     opts: &mut RangeOpts,
@@ -710,12 +833,16 @@ fn ranges(
     if todo.is_empty() {
         return Ok(out);
     }
-    let fm = FloatModel::load(model, input_shape, &todo)?;
+    let fm = FloatModel::load_multi(model, input_shapes, &todo)?;
     let outs = fm.output_names().to_vec();
     let mm: Vec<(f32, f32)> = samples
         .par_iter()
         .map(|s| -> Result<Vec<(f32, f32)>> {
-            Ok(fm.run(s)?.iter().map(|v| v.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x)))).collect())
+            Ok(fm
+                .run_multi(&s.iter().map(Vec::as_slice).collect::<Vec<_>>())?
+                .iter()
+                .map(|v| v.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x))))
+                .collect())
         })
         .try_reduce(
             || vec![(f32::INFINITY, f32::NEG_INFINITY); outs.len()],
@@ -732,7 +859,7 @@ fn ranges(
         .par_iter()
         .map(|s| -> Result<Vec<Vec<u64>>> {
             Ok(fm
-                .run(s)?
+                .run_multi(&s.iter().map(Vec::as_slice).collect::<Vec<_>>())?
                 .iter()
                 .zip(&mm)
                 .map(|(v, &(lo, hi))| {
@@ -760,6 +887,88 @@ fn ranges(
         out.entry(n).or_insert(r);
     }
     Ok(out)
+}
+
+/// Evaluate a synthetic 1x1 partial in NCHW order, including its share of the bias.
+fn partial_values(c: &ConvNode, x: &[f32]) -> Result<Vec<f32>> {
+    let pixels = c.spec.h * c.spec.w;
+    if x.len() != c.spec.c * pixels || c.w.len() != c.spec.n * c.spec.c || c.b.len() != c.spec.n {
+        bail!("{}: invalid partial-convolution dimensions", c.out);
+    }
+    let mut y = vec![0.0; c.spec.n * pixels];
+    for (o, row) in y.chunks_mut(pixels).enumerate() {
+        row.fill(c.b[o]);
+        for (ch, &weight) in c.w[o * c.spec.c..(o + 1) * c.spec.c].iter().enumerate() {
+            for (v, &xi) in row.iter_mut().zip(&x[ch * pixels..(ch + 1) * pixels]) {
+                *v += weight * xi;
+            }
+        }
+    }
+    Ok(y)
+}
+
+/// Calibrate partial sums that do not exist as values of the original ONNX model.
+fn partial_ranges(
+    model: &Path,
+    inputs: &[dxcc_ir::Value],
+    samples: &[Vec<Vec<f32>>],
+    partials: &[&ConvNode],
+    method: Calib,
+    opts: &mut RangeOpts,
+) -> Result<BTreeMap<String, (f32, f32)>> {
+    use rayon::prelude::*;
+    let todo: Vec<_> = partials.iter().copied().filter(|c| opts.table.is_some() || !opts.fixed.contains_key(&c.out)).collect();
+    let mut result: BTreeMap<_, _> = partials.iter().filter_map(|c| opts.fixed.get(&c.out).map(|&r| (c.out.clone(), r))).collect();
+    if todo.is_empty() {
+        return Ok(result);
+    }
+    let mut captures: Vec<_> = todo.iter().filter(|c| !inputs.iter().any(|v| v.name == c.x)).map(|c| c.x.clone()).collect();
+    captures.sort();
+    captures.dedup();
+    let fm = if captures.is_empty() {
+        None
+    } else {
+        Some(FloatModel::load_multi(model, &inputs.iter().map(|v| v.shape.clone()).collect::<Vec<_>>(), &captures)?)
+    };
+    let values: Vec<Vec<Vec<f32>>> = samples
+        .par_iter()
+        .map(|sample| -> Result<_> {
+            let captured = fm.as_ref().map(|m| m.run_multi(&sample.iter().map(Vec::as_slice).collect::<Vec<_>>())).transpose()?;
+            let base = captured.as_ref().map_or(0, |v| v.len() - captures.len());
+            todo.iter()
+                .map(|c| {
+                    let x = match inputs.iter().position(|v| v.name == c.x) {
+                        Some(i) => &sample[i],
+                        None => &captured.as_ref().unwrap()[base + captures.binary_search(&c.x).unwrap()],
+                    };
+                    partial_values(c, x)
+                })
+                .collect()
+        })
+        .collect::<Result<_>>()?;
+    for (i, c) in todo.iter().enumerate() {
+        let (lo, hi) = values.iter().flat_map(|s| &s[i]).try_fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &x| {
+            if !x.is_finite() {
+                bail!("{}: non-finite partial sum", c.out);
+            }
+            Ok((lo.min(x), hi.max(x)))
+        })?;
+        let mut hist = vec![0u64; BINS];
+        if method != Calib::MinMax || opts.table.is_some() {
+            let k = BINS as f32 / (hi - lo).max(f32::MIN_POSITIVE);
+            for &x in values.iter().flat_map(|s| &s[i]) {
+                hist[(((x - lo) * k) as usize).min(BINS - 1)] += 1;
+            }
+        }
+        if let Some(t) = opts.table.as_mut() {
+            let e = t.entry(c.out.clone()).or_default();
+            for (name, m) in TABLE_METHODS {
+                e.insert(name.to_string(), pick_range(&hist, lo, hi, m));
+            }
+        }
+        result.entry(c.out.clone()).or_insert_with(|| pick_range(&hist, lo, hi, method));
+    }
+    Ok(result)
 }
 
 /// Step and zero point of a range, as the reference compiles compute them (FORMAT.md section 5).
@@ -864,6 +1073,41 @@ pub enum Import {
     Host(String),
 }
 
+/// Pack the float inputs of a standalone multi-input model into its byte-input region.
+pub fn pack_multi_input(part: &Part, input_names: &[String], sample: &[Vec<f32>]) -> Result<Vec<f32>> {
+    if !part.graph.bytes_in || input_names.len() != sample.len() {
+        bail!("expected a byte-input graph and one tensor per input name");
+    }
+    let g = &part.graph;
+    let mut bytes = vec![128.0; g.images[0].w * LANES];
+    for (img, import) in &part.imports {
+        let Import::Host(name) = import else { bail!("multi-input graph has a non-host import") };
+        let index = input_names.iter().position(|n| n == name).with_context(|| format!("missing input {name}"))?;
+        let im = &g.images[*img];
+        let x = &sample[index];
+        if x.len() != im.c * im.pixels() {
+            bail!("{name}: input has {} values, expected {}", x.len(), im.c * im.pixels());
+        }
+        let mut current = *img;
+        let mut offset = 0usize;
+        while let Some((parent, units)) = g.images[current].parent {
+            offset += units as usize * LANES;
+            current = parent;
+        }
+        if current != 0 {
+            bail!("{name}: input image is not part of the byte region");
+        }
+        for ch in 0..im.c {
+            for p in 0..im.pixels() {
+                let pos = offset + (ch / LANES * im.pixels() + p) * LANES + ch % LANES;
+                let q = (x[ch * im.pixels() + p] / im.scale + im.zp).round_ties_even().clamp(-128.0, 127.0);
+                *bytes.get_mut(pos).context("input image exceeds byte region")? = q + 128.0;
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 /// Lower an ONNX CNN with calibration samples (NCHW FP32, one per entry).
 /// Normalization of an RGB image input: the model reads `(u / 255 - mean) / std` per channel for
 /// the image's bytes u.
@@ -923,14 +1167,43 @@ pub fn lower_with(
     opts: &mut RangeOpts,
     cut: &Cut,
 ) -> Result<Compiled> {
+    let samples: Vec<_> = samples.iter().map(|s| vec![s.clone()]).collect();
+    lower_with_inputs(model, &samples, rgb, method, opts, cut)
+}
+
+/// Lower samples with one NCHW tensor for each ONNX input, in model input order.
+pub fn lower_with_inputs(
+    model: &Path,
+    samples: &[Vec<Vec<f32>>],
+    rgb: Option<Rgb>,
+    method: Calib,
+    opts: &mut RangeOpts,
+    cut: &Cut,
+) -> Result<Compiled> {
     let g = dxcc_onnx::load(model)?;
+    let inputs: Vec<_> = g.inputs.iter().filter(|v| g.konst(&v.name).is_none()).cloned().collect();
+    if samples.is_empty()
+        || samples
+            .iter()
+            .any(|s| s.len() != inputs.len() || s.iter().zip(&inputs).any(|(x, v)| x.len() != v.shape.iter().product::<usize>()))
+    {
+        bail!("calibration samples must supply every ONNX input with the declared shape");
+    }
+    let multi = inputs.len() > 1;
+    if multi && (!cut.is_empty() || rgb.is_some()) {
+        bail!("multiple ONNX inputs cannot be combined with graph cuts or RGB input");
+    }
+    let multi_cut = Cut { outputs: g.outputs.iter().map(|v| v.name.clone()).collect(), ..Cut::default() };
+    let cut = if multi { &multi_cut } else { cut };
     let (input, ishape, ls) = layers(&g, cut)?;
     let mut names: Vec<String> = Vec::new();
     let mut exact: Vec<String> = Vec::new();
     for l in &ls {
         match l {
             Layer::Conv(c) => {
-                names.push(c.out.clone());
+                if !c.partial {
+                    names.push(c.out.clone());
+                }
                 if c.act.table() {
                     names.push(c.pre.clone());
                     exact.push(c.pre.clone());
@@ -944,11 +1217,19 @@ pub fn lower_with(
     }
     names.sort();
     names.dedup();
-    let r = ranges(model, &ishape, &names, samples, method, &exact, opts)?;
+    let mut r = ranges(model, &inputs.iter().map(|v| v.shape.clone()).collect::<Vec<_>>(), &names, samples, method, &exact, opts)?;
+    let partials: Vec<_> = ls
+        .iter()
+        .filter_map(|l| match l {
+            Layer::Conv(c) if c.partial => Some(c),
+            _ => None,
+        })
+        .collect();
+    r.extend(partial_ranges(model, &inputs, samples, &partials, method, opts)?);
     let mut lo_in = f32::INFINITY;
     let mut hi_in = f32::NEG_INFINITY;
     for s in samples {
-        for &v in s {
+        for &v in &s[0] {
             lo_in = lo_in.min(v);
             hi_in = hi_in.max(v);
         }
@@ -970,10 +1251,11 @@ pub fn lower_with(
     // the quantization (scale, zero point) of every lane of every image
     let mut lq: Vec<Vec<(f32, f32)>> = vec![vec![(images[0].scale, images[0].zp); ishape[1]]];
     let mut slot: BTreeMap<String, Slot> = BTreeMap::new();
-    slot.insert(input, Slot { img: 0, lanes: (0..ishape[1]).collect() });
+    slot.insert(input.clone(), Slot { img: 0, lanes: (0..ishape[1]).collect() });
     let get = |slot: &BTreeMap<String, Slot>, v: &str| slot.get(v).cloned().with_context(|| format!("{v} is not an image"));
     let mut ops = Vec::new();
-    let mut externals = Vec::new();
+    let mut partial_images = Vec::new();
+    let mut externals = if multi { vec![(0, input)] } else { Vec::new() };
     let n_layers = ls.len();
     for (li, l) in ls.into_iter().enumerate() {
         match l {
@@ -1012,7 +1294,7 @@ pub fn lower_with(
                     bail!("{}: a depthwise convolution of part of an image", c.out);
                 }
                 let res = rs.as_ref().map(|r| r.img);
-                let m = res.map(|ri| r15(images[ri].scale / s_out));
+                let m = res.map(|ri| r15(if table && !c.post_add { images[ri].scale } else { images[ri].scale / s_out }));
                 // the RGB normalization folds into the convolution that reads the image: with
                 // x' = code - pad, x_c = a_c x' + a_c (pad + 128) - mean_c / std_c, a_c = 1 / (255 std_c)
                 let mut cw = c.w.clone();
@@ -1058,7 +1340,7 @@ pub fn lower_with(
                 let mut scale = Vec::with_capacity(n_l);
                 let mut bias = Vec::with_capacity(n_l);
                 for o in 0..n_l {
-                    let (sr, br);
+                    let (sr, mut br);
                     if uniform {
                         let (xs_, xz) = qin[0];
                         let rw = &wl[o * row..(o + 1) * row];
@@ -1088,6 +1370,9 @@ pub fn lower_with(
                         br = bl[o] as f64 - ws * zsum;
                     }
                     if real {
+                        if let (Some(ri), Some(mm), true, false) = (res, m, table, c.post_add) {
+                            br -= mm as f64 * images[ri].zp as f64;
+                        }
                         scale.push(r15(sr as f32));
                         bias.push(r15(br as f32));
                     } else {
@@ -1143,6 +1428,9 @@ pub fn lower_with(
                 });
                 lq.push(vec![(s_out, zp_out); n_l]);
                 slot.insert(c.out.clone(), Slot { img: y, lanes: out_map });
+                if c.partial {
+                    partial_images.push(y);
+                }
                 let gap = c.gap.is_some();
                 ops.push(Op::Conv(Box::new(Conv {
                     x: xi,
@@ -1281,7 +1569,10 @@ pub fn lower_with(
     if rgb.is_some_and(|r| r.im2col) {
         dxcc_target::m1a_cnn::im2col_stem(&mut full);
     }
-    let parts = partition(&full, &slot, &outs, &host_in, &externals)?;
+    let mut parts = partition(&full, &slot, &outs, &host_in, &externals, &partial_images)?;
+    if multi {
+        parts.remove(0);
+    }
     let graph = parts[0].graph.clone();
     Ok(Compiled { graph, input_shape: ishape, output_shape: Vec::new(), output_name, parts })
 }
@@ -1295,6 +1586,7 @@ fn partition(
     outs: &[usize],
     host_in: &[usize],
     externals: &[(usize, String)],
+    partial_images: &[usize],
 ) -> Result<Vec<Part>> {
     let n = full.images.len();
     let leaves = |i: usize| -> Vec<usize> {
@@ -1321,6 +1613,29 @@ fn partition(
             tainted[op.output()] = true;
         }
     }
+    // A synthetic partial must stay with the convolution that consumes it. Otherwise a cut
+    // could move the partial into the preceding graph merely because its input is available
+    // there, changing both the graph's interface and the intended command schedule.
+    let mut forced = vec![false; full.ops.len()];
+    for (k, op) in full.ops.iter().enumerate() {
+        if partial_images.contains(&op.output())
+            && full.ops.iter().enumerate().any(|(j, user)| in_b[j] && user.inputs().contains(&op.output()))
+        {
+            forced[k] = true;
+        }
+    }
+    if forced.iter().any(|&v| v) {
+        tainted.fill(false);
+        for (e, _) in externals {
+            tainted[*e] = true;
+        }
+        for (k, op) in full.ops.iter().enumerate() {
+            in_b[k] = forced[k] || op.inputs().iter().any(|&x| leaves(x).iter().any(|&l| tainted[l]));
+            if in_b[k] {
+                tainted[op.output()] = true;
+            }
+        }
+    }
     let producer: BTreeMap<usize, usize> = full.ops.iter().enumerate().map(|(k, o)| (o.output(), k)).collect();
     let made_in = |i: usize, b: bool| producer.get(&i).is_some_and(|&k| in_b[k] == b);
     // images each graph reads (whole images: the groups and their parts)
@@ -1338,6 +1653,12 @@ fn partition(
                 exports.push(l);
             }
         }
+    }
+    // A partial moved ahead of a Resize changes the order in which the second graph
+    // first reads exports. Visit exports in reverse producer order, as concat leaves
+    // were visited before the decomposition, to keep their output region stable.
+    if forced.iter().any(|&v| v) {
+        exports.sort_unstable_by(|a, b| b.cmp(a));
     }
     for &h in host_in {
         if !made_in(h, false) {
@@ -1533,4 +1854,178 @@ pub fn parts_map(parts: &[Part], placed: &[Vec<u32>]) -> serde_json::Value {
         })
         .collect();
     json!({ "graphs": graphs })
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+    use dxcc_ir::{Attr, Node, Tensor, Value};
+
+    fn example(up_first: bool) -> Graph {
+        let mut g = Graph {
+            inputs: vec![
+                Value { name: "small".into(), shape: vec![1, 128, 40, 40] },
+                Value { name: "skip".into(), shape: vec![1, 128, 80, 80] },
+            ],
+            outputs: vec![Value { name: "z0".into(), shape: vec![1, 64, 80, 80] }, Value { name: "z1".into(), shape: vec![1, 64, 80, 80] }],
+            ..Graph::default()
+        };
+        g.consts.insert("scales".into(), Tensor::f32(vec![4], vec![1.0, 1.0, 2.0, 2.0]));
+        g.consts.insert("w".into(), Tensor::f32(vec![64, 256, 1, 1], (0..64 * 256).map(|i| i as f32).collect()));
+        g.consts.insert("b".into(), Tensor::f32(vec![64], (0..64).map(|i| i as f32 + 0.5).collect()));
+        g.consts.insert("tail".into(), Tensor::f32(vec![64, 32, 1, 1], vec![0.0; 64 * 32]));
+        let parts = if up_first { ["up", "skip"] } else { ["skip", "up"] };
+        g.nodes = vec![
+            Node::new("resize", "Resize", &["small", "", "scales"], &["up"]).with("mode", Attr::Str("nearest".into())),
+            Node::new("concat", "Concat", &parts, &["cat"]).with("axis", Attr::Int(1)),
+            Node::new("conv", "Conv", &["cat", "w", "b"], &["pre"]),
+            Node::new("sigmoid", "Sigmoid", &["pre"], &["sig"]),
+            Node::new("silu", "Mul", &["pre", "sig"], &["active"]),
+            Node::new("split", "Split", &["active"], &["p0", "p1"]).with("axis", Attr::Int(1)).with("split", Attr::Ints(vec![32, 32])),
+            Node::new("tail0", "Conv", &["p0", "tail"], &["z0"]),
+            Node::new("tail1", "Conv", &["p1", "tail"], &["z1"]),
+        ];
+        g
+    }
+
+    #[test]
+    fn split_slices_both_input_orders_and_schedules_partial_before_resize() {
+        for up_first in [true, false] {
+            let (_, _, ls) = layers(&example(up_first), &Cut::default()).unwrap();
+            let resize = ls.iter().position(|l| matches!(l, Layer::Resize { .. })).unwrap();
+            let partials: Vec<_> = ls
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| match l {
+                    Layer::Conv(c) if c.partial => Some((i, c)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(partials.len(), 2);
+            assert!(partials.iter().all(|(i, c)| *i < resize && c.x == "skip" && c.spec.c == 128));
+            for (part, (_, c)) in partials.iter().enumerate() {
+                let expected_offset = part * 32 * 256 + if up_first { 128 } else { 0 };
+                assert_eq!(c.w[0], expected_offset as f32);
+                assert_eq!(c.b[0], (part * 32) as f32 + 0.5);
+                let main = ls
+                    .iter()
+                    .find_map(|l| match l {
+                        Layer::Conv(m) if m.residual.as_ref() == Some(&c.out) => Some(m),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(main.x, "up");
+                assert_eq!(main.act, Act::Silu);
+                assert_eq!(main.w[0], (part * 32 * 256 + if up_first { 0 } else { 128 }) as f32);
+                assert!(main.b.iter().all(|&b| b == 0.0));
+            }
+            assert!(!ls.iter().any(|l| matches!(l, Layer::Concat { out, .. } if out == "cat")));
+        }
+    }
+
+    #[test]
+    fn split_does_not_remove_a_concat_that_is_an_output() {
+        let mut g = example(true);
+        g.outputs.push(Value { name: "cat".into(), shape: vec![1, 256, 80, 80] });
+        let (_, _, ls) = layers(&g, &Cut::default()).unwrap();
+        assert!(ls.iter().any(|l| matches!(l, Layer::Concat { out, .. } if out == "cat")));
+        assert!(!ls.iter().any(|l| matches!(l, Layer::Conv(c) if c.partial)));
+    }
+
+    #[test]
+    fn partial_ranges_use_all_samples_and_bias_and_honour_overrides() {
+        let c = ConvNode {
+            x: "x".into(),
+            pre: "partial".into(),
+            out: "partial".into(),
+            spec: ConvSpec { c: 2, n: 2, h: 1, w: 2, k: 1, s: 1, depthwise: false },
+            w: vec![2.0, -1.0, -2.0, 3.0],
+            b: vec![0.5, -1.0],
+            act: Act::None,
+            residual: None,
+            gap: None,
+            identity: false,
+            post_add: false,
+            partial: true,
+        };
+        let inputs = vec![Value { name: "x".into(), shape: vec![1, 2, 1, 2] }];
+        let samples = vec![vec![vec![1.0, 2.0, 3.0, 4.0]], vec![vec![-1.0, -2.0, 2.0, 1.0]]];
+        assert_eq!(partial_values(&c, &samples[0][0]).unwrap(), vec![-0.5, 0.5, 6.0, 7.0]);
+        assert!(partial_values(&c, &[1.0]).is_err());
+        let mut opts = RangeOpts { fixed: BTreeMap::new(), table: Some(Default::default()) };
+        let r = partial_ranges(Path::new("unused"), &inputs, &samples, &[&c], Calib::MinMax, &mut opts).unwrap();
+        assert_eq!(r["partial"], (-4.5, 7.0));
+        assert_eq!(opts.table.as_ref().unwrap()["partial"]["minmax"], (-4.5, 7.0));
+        opts.fixed.insert("partial".into(), (-2.0, 3.0));
+        let r = partial_ranges(Path::new("unused"), &inputs, &samples, &[&c], Calib::MinMax, &mut opts).unwrap();
+        assert_eq!(r["partial"], (-2.0, 3.0));
+    }
+
+    #[test]
+    fn cut_keeps_a_partial_with_its_fused_consumer() {
+        let im = Image { c: 64, h: 2, w: 2, scale: 1.0, ..Default::default() };
+        let spec = ConvSpec { c: 64, n: 64, h: 2, w: 2, k: 1, s: 1, depthwise: false };
+        let conv = |x, y, residual: Option<usize>| {
+            Op::Conv(Box::new(Conv {
+                x,
+                y,
+                spec,
+                q: vec![],
+                scale: vec![],
+                bias: vec![],
+                act: ConvAct::None,
+                residual: residual.map(|r| (r, 1.0)),
+                post_add: false,
+                int8_out: true,
+                gap: false,
+            }))
+        };
+        let g = CnnGraph {
+            images: vec![im; 8],
+            ops: vec![conv(0, 2, None), conv(0, 5, None), conv(2, 3, None), conv(1, 4, Some(3)), conv(5, 7, Some(4))],
+            inv: 1.0,
+            off: 0.0,
+            rgb: false,
+            bytes_in: false,
+            im2col: None,
+            resident: false,
+            outputs: vec![7],
+        };
+        let parts = partition(&g, &BTreeMap::new(), &[7], &[], &[(1, "host".into())], &[3]).unwrap();
+        assert_eq!(parts[0].graph.ops.len(), 2);
+        assert_eq!(parts[0].graph.outputs, vec![2, 1]);
+        assert_eq!(parts[1].graph.ops.len(), 3);
+        assert!(parts[1].imports.iter().any(|(_, i)| matches!(i, Import::Image(_))));
+        assert!(parts[1].imports.iter().any(|(_, i)| matches!(i, Import::Host(n) if n == "host")));
+    }
+
+    #[test]
+    fn multi_input_packing_respects_channel_blocks_and_nested_offsets() {
+        let root = Image { c: 64, h: 1, w: 8, scale: 1.0, ..Default::default() };
+        let parent = Image { c: 128, h: 1, w: 2, scale: 1.0, parent: Some((0, 2)), ..Default::default() };
+        let child = Image { c: 65, h: 1, w: 2, scale: 0.5, zp: -1.0, parent: Some((1, 0)), ..Default::default() };
+        let part = Part {
+            graph: CnnGraph {
+                images: vec![root, parent, child],
+                ops: vec![],
+                inv: 1.0,
+                off: -128.0,
+                rgb: false,
+                bytes_in: true,
+                im2col: None,
+                resident: false,
+                outputs: vec![],
+            },
+            values: vec![],
+            imports: vec![(2, Import::Host("x".into()))],
+        };
+        let mut input = vec![0.0; 130];
+        input[0] = 1.0;
+        input[1] = -1.0;
+        input[128] = 2.0;
+        let packed = pack_multi_input(&part, &["x".into()], &[input]).unwrap();
+        assert_eq!(packed[2 * LANES], 129.0);
+        assert_eq!(packed[3 * LANES], 125.0);
+        assert_eq!(packed[4 * LANES], 131.0);
+    }
 }

@@ -293,8 +293,8 @@ pub fn decompress_bytes(stored: &[u8], codec: Compression, uncompressed_size: us
             Ok(stored.to_vec())
         }
         Compression::Lz4 => {
-            let out = lz4_flex::block::decompress(stored, uncompressed_size)
-                .map_err(|e| Error::Compression(format!("lz4 decompress: {e}")))?;
+            let out =
+                lz4_flex::block::decompress(stored, uncompressed_size).map_err(|e| Error::Compression(format!("lz4 decompress: {e}")))?;
             if out.len() != uncompressed_size {
                 return Err(Error::Compression(format!("lz4 size mismatch: {} vs {uncompressed_size}", out.len())));
             }

@@ -27,9 +27,10 @@ pub fn convert_dir_to_dxpack(dir: impl AsRef<Path>, output: impl AsRef<Path>, op
     let pack_dir = find_pack_dir(dir);
     let graphs_dir = find_graphs_dir(dir);
 
-    let bundle_name = opts.bundle_name.clone().unwrap_or_else(|| {
-        dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".to_string())
-    });
+    let bundle_name = opts
+        .bundle_name
+        .clone()
+        .unwrap_or_else(|| dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".to_string()));
 
     let arch = match &opts.arch_override {
         Some(a) => a.clone(),
@@ -55,10 +56,8 @@ pub fn convert_dir_to_dxpack(dir: impl AsRef<Path>, output: impl AsRef<Path>, op
     }
 
     // 2. Collect host tensors, tokenizer, and chat template from pack_dir.
-    let mut pack_entries: Vec<PathBuf> = std::fs::read_dir(&pack_dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
-        .collect();
+    let mut pack_entries: Vec<PathBuf> =
+        std::fs::read_dir(&pack_dir)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
     pack_entries.sort();
 
     for path in pack_entries {
@@ -128,11 +127,7 @@ pub fn infer_graph_role(stem: &str) -> GraphRole {
         return GraphRole::LmHead { shard };
     }
     if lower.starts_with("lm_head") {
-        let shard = lower
-            .rsplit('_')
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
+        let shard = lower.rsplit('_').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         return GraphRole::LmHead { shard };
     }
     if let Some(rest) = lower.strip_prefix("prefill_") {
@@ -258,9 +253,7 @@ fn parse_dims_txt(dims_path: &Path, zoo_path: &Path, model_name: &str) -> Result
         return Err(Error::Invalid(format!("invalid dims.txt at {}", dims_path.display())));
     }
     let u = |i: usize| -> Result<u32> {
-        w.get(i)
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or_else(|| Error::Invalid(format!("dims.txt field {i} invalid")))
+        w.get(i).and_then(|s| s.parse::<u32>().ok()).ok_or_else(|| Error::Invalid(format!("dims.txt field {i} invalid")))
     };
     let num_layers = u(0)?;
     let hidden_size = u(1)?;
