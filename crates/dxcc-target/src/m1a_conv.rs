@@ -76,6 +76,9 @@ pub struct ConvPlan {
     /// a global average pool fused after the convolution: one PE computes every row of its
     /// channels and the result is one pixel [R]
     pub gap: bool,
+    /// An odd row count split ceil / floor between the PEs (4 and 3 of 7), each PE with its own
+    /// copy of the weights (PE1 fetches through words 215-218) [R].
+    pub own_weights: bool,
 }
 
 /// Largest weight section of one output-channel tile, both PEs together: a quarter of the 18
@@ -240,6 +243,7 @@ fn blank(spec: ConvSpec) -> ConvPlan {
         mem_n: [0; 2],
         first: true,
         gap: false,
+        own_weights: false,
     }
 }
 
@@ -254,10 +258,10 @@ fn base_plan(spec: ConvSpec, int8_out: bool, gap: bool) -> Result<ConvPlan, Targ
     if !(k == 1 || k == 3 || stem && (k == 5 || k == 7)) || !(s == 1 || s == 2) {
         return unsupported(format!("{k}x{k} kernels with stride {s}"));
     }
-    if (c < 16 && !stem) || !(c.is_multiple_of(8) || stem) {
+    if (c < 8 && !stem) || !(c.is_multiple_of(8) || stem) {
         return unsupported(format!("{c} input channels"));
     }
-    if n < 16 || !n.is_multiple_of(8) || (!int8_out && !n.is_multiple_of(LANES) && !(n.is_multiple_of(16) && n < LANES)) {
+    if n < 8 || !n.is_multiple_of(8) || (!int8_out && !n.is_multiple_of(LANES) && !(n.is_multiple_of(16) && n < LANES)) {
         return unsupported(format!("{n} output channels (an FP32 result takes 16, 32, 48 or multiples of 64)"));
     }
     if depthwise && n < LANES && !n.is_multiple_of(16) {
@@ -299,6 +303,10 @@ pub fn conv_plan_with(spec: ConvSpec, residual: bool, int8_out: bool) -> Result<
 
 /// [`conv_plan_with`] with a global average pool fused after the convolution (`gap`).
 pub fn conv_plan_gap(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool) -> Result<ConvPlan, TargetError> {
+    conv_plan_rows(spec, residual, int8_out, gap, true)
+}
+
+fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, allow43: bool) -> Result<ConvPlan, TargetError> {
     let mut p = base_plan(spec, int8_out, gap)?;
     let ConvSpec { n, depthwise, .. } = spec;
     let (ho, n16) = (p.ho, p.n16());
@@ -307,12 +315,45 @@ pub fn conv_plan_gap(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool) 
     // PEs, fewer run on PE0
     let whole = ho % 2 != 0 || gap;
     let chan_split = whole && units >= 2;
-    let single = whole && !chan_split;
+    // one full group of 64 dense outputs over an odd row count: rows ceil / floor [R]
+    // (inputs of fewer than 64 channels in our references; wider ones mostly stay on one PE)
+    let rows43 = allow43 && whole && !gap && !depthwise && !residual && n == LANES && ho >= 3 && p.ce < LANES;
+    let single = whole && !chan_split && !rows43;
     if (single && n > LANES) || (chan_split && residual && depthwise) {
         return unsupported(format!("{ho} output rows with {n} outputs and a {k}x{k} kernel", k = spec.k));
     }
 
     p.chan_split = chan_split;
+    if rows43 {
+        let top = ho.div_ceil(2);
+        p.chans = [n16, n16];
+        p.mem_n = p.chans;
+        p.out_rows = [(0, top), (top, ho)];
+        p.in_rows = [rows_for(&p, p.out_rows[0]), rows_for(&p, p.out_rows[1])];
+        p.own_weights = true;
+        // both weight copies first when they are no larger than a PE's input, then each PE's
+        // input and output; else both inputs, then PE0's output and weights, PE1's output and
+        // weights [R]
+        let insz = (0..2).map(|i| p.in_bytes(i)).max().unwrap();
+        let ib = banks(insz);
+        let ob = (0..2).map(|i| banks(p.out_bytes(i, int8_out))).max().unwrap();
+        let wb = banks(p.w_bytes(n16));
+        if p.k_bytes() * p.lanes() <= insz {
+            p.weight_bank = 0;
+            p.weight_bank1 = wb;
+            p.in_bank = [2 * wb, 2 * wb + ib + ob];
+            p.out_bank = [2 * wb + ib, 2 * wb + 2 * ib + ob];
+        } else {
+            p.in_bank = [0, ib];
+            p.out_bank = [2 * ib, 2 * ib + ob + wb];
+            p.weight_bank = 2 * ib + ob;
+            p.weight_bank1 = 2 * ib + 2 * ob + wb;
+        }
+        if ib + ob > 4 || 2 * (ib + ob + wb) > SRAM_BANKS || p.w_bytes(n16) > TILE_WEIGHT_BYTES {
+            return conv_plan_rows(spec, residual, int8_out, gap, false);
+        }
+        return Ok(p);
+    }
     let u0 = units.div_ceil(2) * LANES;
     p.chans = if chan_split {
         [u0, n16 - u0]
@@ -768,6 +809,11 @@ fn pow2_at_least(x: f64) -> usize {
 /// A fused addition into more than 64 outputs batches by 4 as well (a DX-M1 stalled on such a
 /// layer without batching, S23).
 fn mode_for(p: &ConvPlan, int8_out: bool, residual: bool) -> u32 {
+    if p.own_weights {
+        // rows split 4 / 3: batch pixels as a 1x1 kernel does, no row-split bit [R]
+        let f = batch_1x1(p).max(4);
+        return 0x2000_2000 | ((f as u32) << 20);
+    }
     if p.gap {
         // a fused global average: 0x100, with 0x800 for one PE over an odd row count or a
         // channel split, else 0x200 [R]
@@ -808,7 +854,7 @@ fn mode_for(p: &ConvPlan, int8_out: bool, residual: bool) -> u32 {
         return 0x2000_0800;
     }
     let mut m = 0x2000_0200;
-    if p.ce < 16 {
+    if p.ce < 8 {
         // a 3-channel stem batches by 4 [R]
         return m | 0x0040_2000;
     }
@@ -865,6 +911,8 @@ pub struct ConvIo {
     pub act: ConvAct,
     /// INT8 tensor added to the result (same layout as an INT8 output) and its multiplier (word 21)
     pub residual: Option<(u32, f32)>,
+    /// the residual adds after the activation (a table), word 13 `0x4000` [R]
+    pub post_add: bool,
 }
 
 impl ConvIo {
@@ -882,6 +930,7 @@ impl ConvIo {
             bias_src: (n / 16) as u32,
             act: ConvAct::None,
             residual: None,
+            post_add: false,
         }
     }
 }
@@ -896,7 +945,7 @@ fn conv_op_bits(p: &ConvPlan, io: &ConvIo) -> u32 {
         ConvAct::Table(_) => 0x1000,
     };
     if io.residual.is_some() {
-        v |= 0x6000;
+        v |= if io.post_add { 0x4000 } else { 0x6000 };
     }
     if io.int8_out {
         v |= if io.residual.is_some() || p.single() { 0x8 } else { 0x10E };
@@ -1114,8 +1163,8 @@ pub fn conv_command(p: &ConvPlan, io: &ConvIo, prev: Option<(&ConvPlan, u32)>) -
             x.set(132, io.weight_src + group(p.ch0[0]));
             x.set(133, sram(p.weight_bank));
         }
-        if p.chan_split {
-            // PE1 fetches the weights of its own output channels
+        if p.chan_split || p.own_weights {
+            // PE1 fetches the weights of its own output channels (its own copy under a 4 / 3 row split)
             let kq1 = kk * fetched(p, p.chans[1]) as u32 / LANES as u32;
             x.set(215, 0x4001);
             x.set(216, (kq1 << 16) | kq1);
@@ -1167,6 +1216,9 @@ pub fn conv_command(p: &ConvPlan, io: &ConvIo, prev: Option<(&ConvPlan, u32)>) -
         x.set(205, (res_bank(1) << 24) | ((p.out_bank[1] as u32) << 16) | ((p.weight_bank1 as u32) << 8) | in1);
         let part1 = if !fetched(p, p.chans[1]).is_multiple_of(LANES) { p.chans[1] % LANES } else { 0 };
         x.set(210, if p.fetch { 0x41 | ((part1 as u32 / 16) << 11) } else { 1 });
+    } else if p.own_weights {
+        x.set(205, (res_bank(1) << 24) | ((p.out_bank[1] as u32) << 16) | ((p.weight_bank1 as u32) << 8) | p.in_bank[1] as u32);
+        x.set(210, if p.fetch { 0x41 } else { 1 });
     } else {
         x.set(205, (res_bank(1) << 24) | ((p.out_bank[1] as u32) << 16) | (0x3F << 8) | p.in_bank[1] as u32);
         x.set(210, 1);
@@ -1562,6 +1614,17 @@ mod tests {
         // 96 outputs: a prefetch command fetches the full group, the convolution the partial one
         let p = conv_steps(ConvSpec { c: 64, n: 96, h: 14, w: 14, k: 3, s: 1, depthwise: false }, false, true).unwrap();
         assert!(p.len() == 1 && p[0].prefetch);
+    }
+
+    /// An odd row count with one group of 64 outputs and a narrow input: rows 4 / 3, PE1 with
+    /// its own weights (as DEEPX's compiler plans it); a 64-channel input stays on one PE.
+    #[test]
+    fn odd_rows_split_four_three() {
+        let p = conv_plan_with(ConvSpec { c: 32, n: 64, h: 14, w: 14, k: 3, s: 2, depthwise: false }, false, true).unwrap();
+        assert!(p.own_weights && !p.single() && p.out_rows == [(0, 4), (4, 7)]);
+        assert_eq!(mode_for(&p, true, false), 0x20e0_2000);
+        let q = conv_plan_with(ConvSpec { c: 64, n: 64, h: 7, w: 7, k: 1, s: 1, depthwise: false }, false, false).unwrap();
+        assert!(q.single() && !q.own_weights);
     }
 
     #[test]

@@ -116,6 +116,8 @@ pub struct Conv {
     pub act: ConvAct,
     /// residual image and its multiplier (word 21)
     pub residual: Option<(usize, f32)>,
+    /// the residual adds after the activation (word 13 `0x4000`; else before it, `0x6000`) [R]
+    pub post_add: bool,
     pub int8_out: bool,
     /// a global average pool fused after the convolution: the result is one pixel, the mean
     /// of the codes of every output pixel, in the convolution's own quantization [R]
@@ -959,6 +961,7 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
         let y = op.output();
         let img = &g.images[y];
         let ry = roots[y];
+        let first_cmd = cmds.len();
         if !placed[ry] {
             at[ry] = arena.alloc(g.images[ry].units());
             placed[ry] = true;
@@ -984,6 +987,7 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                     bias_src: bias_src[ci],
                     act: c.act.clone(),
                     residual: c.residual.map(|(r, m)| (at[r], m)),
+                    post_add: c.post_add,
                 };
                 if let ConvAct::Table(t) = &c.act {
                     t.check()?;
@@ -1035,17 +1039,20 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                 cmds.push(pool_store(&rp, layer, at[y]));
             }
         }
-        // a part of a concatenation: its store gives the channels from the part's first one to
-        // the end of the whole image (word 94, PE1 179) [R]
-        if let Some((pi, u)) = img.parent
+        // a part of a concatenation that only the whole image is read through: the stores of a
+        // convolution or upsampling (the layer's last command and the stores inside its passes)
+        // give the whole image's channels in word 94 (PE1 179); a pooling's keep its own [R]
+        if let Some((pi, _)) = img.parent
             && !(g.bytes_in && pi == 0)
-            && let Some(st) = cmds.last_mut()
+            && !matches!(op, Op::Pool(_))
+            && !g.ops.iter().any(|o| o.inputs().contains(&y))
         {
-            let first = u as usize / img.pixels().max(1) * LANES;
-            let cp = ((g.images[pi].cp() - first) as u32) << 16;
-            for w in [94, 179] {
-                if st.get(w) != 0 {
-                    st.set(w, cp);
+            let cp = (g.images[pi].cp() as u32) << 16;
+            for st in cmds[first_cmd..].iter_mut() {
+                for (w, st_w) in [(94, 139), (179, 224)] {
+                    if st.get(st_w) != 0 && st.get(w) != 0 {
+                        st.set(w, cp | (st.get(w) & 0xFFFF));
+                    }
                 }
             }
         }
@@ -1172,9 +1179,12 @@ pub fn conv_host(c: &Conv, x: &Codes, pad: i8, residual: Option<&Codes>) -> (Opt
                     }
                 }
                 let mut y = add24(mul24(t15(c.scale[o]), r24(acc as f64)), t15(c.bias[o]));
-                if let (Some(r), Some((_, m))) = (residual, c.residual) {
-                    let rv = r.v[(oy * wo + ox) * n + o] as f32;
-                    y = add24(y, mul24(t15(m), rv));
+                let res_add = |y: f32| match (residual, c.residual) {
+                    (Some(r), Some((_, m))) => add24(y, mul24(t15(m), r.v[(oy * wo + ox) * n + o] as f32)),
+                    _ => y,
+                };
+                if !c.post_add {
+                    y = res_add(y);
                 }
                 y = match &c.act {
                     ConvAct::None => y,
@@ -1182,6 +1192,9 @@ pub fn conv_host(c: &Conv, x: &Codes, pad: i8, residual: Option<&Codes>) -> (Opt
                     ConvAct::Relu6 { floor, ceil } => y.max(*floor).min(*ceil),
                     ConvAct::Table(t) => pwl(t, y),
                 };
+                if c.post_add {
+                    y = res_add(y);
+                }
                 let i = (oy * wo + ox) * n + o;
                 f[i] = y;
                 codes[i] = y.round_ties_even().clamp(-128.0, 127.0) as i8;
@@ -1436,6 +1449,55 @@ mod tests {
         assert_eq!(requant_host(&r, &codes(1, 1, 3, vec![10, 100, -128])).v, vec![10, 127, -128]);
     }
 
+    /// Nearest upsampling repeats each pixel 2x2; a concatenation reads its parts at their
+    /// 64-channel blocks.
+    #[test]
+    fn upsampling_and_concatenation_parts() {
+        let r = resize_host(&codes(1, 2, 1, vec![3, -4]));
+        assert_eq!((r.h, r.w, r.v.clone()), (2, 4, vec![3, 3, -4, -4, 3, 3, -4, -4]));
+        let im = |c: usize, parent: Option<(usize, u32)>| Image { c, h: 1, w: 2, scale: 1.0, zp: 0.0, parent, fp32: false };
+        let g = CnnGraph {
+            images: vec![im(16, None), im(80, None), im(16, Some((1, 0))), im(16, Some((1, 2)))],
+            inv: 1.0,
+            off: 0.0,
+            ops: Vec::new(),
+            rgb: false,
+            bytes_in: false,
+            outputs: Vec::new(),
+        };
+        let mut k: Vec<Option<Codes>> = vec![None; 4];
+        k[2] = Some(codes(1, 2, 16, (0..32).map(|i| i as i8).collect()));
+        k[3] = Some(codes(1, 2, 16, (0..32).map(|i| -(i as i8)).collect()));
+        let c = gather(&g, &k, 1);
+        assert_eq!((c.c, c.v[5], c.v[64 + 5], c.v[20], c.v[80 + 64 + 3]), (80, 5, -5, 0, -19));
+    }
+
+    /// A residual after a table activation adds to the table's output (word 13 0x4000).
+    #[test]
+    fn residual_after_the_activation() {
+        let spec = ConvSpec { c: 16, n: 16, h: 1, w: 1, k: 1, s: 1, depthwise: false };
+        let t = Pwl { breaks: [100.0; 15], slope: [0.5; 16], icpt: [0.0; 16] };
+        let mut c = Conv {
+            x: 0,
+            y: 1,
+            spec,
+            q: vec![0; 256],
+            scale: vec![1.0; 16],
+            bias: vec![-8.0; 16],
+            act: ConvAct::Table(t),
+            residual: Some((2, 1.0)),
+            post_add: true,
+            int8_out: true,
+            gap: false,
+        };
+        let r = codes(1, 1, 16, vec![6; 16]);
+        let (y, _) = conv_host(&c, &codes(1, 1, 16, vec![0; 16]), 0, Some(&r));
+        assert_eq!(y.unwrap().v[0], 2); // 0.5 * -8 + 6
+        c.post_add = false;
+        let (y, _) = conv_host(&c, &codes(1, 1, 16, vec![0; 16]), 0, Some(&r));
+        assert_eq!(y.unwrap().v[0], -1); // 0.5 * (-8 + 6)
+    }
+
     /// A 1x1 convolution with an INT8 result: scale, bias, ReLU floor and rounding as on the device.
     #[test]
     fn int8_convolution_clamps_in_the_code_domain() {
@@ -1453,6 +1515,7 @@ mod tests {
             bias: vec![-10.0; 16],
             act: ConvAct::Relu { floor: -8.0 },
             residual: None,
+            post_add: false,
             int8_out: true,
             gap: false,
         };
