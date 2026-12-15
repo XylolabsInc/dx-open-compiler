@@ -870,6 +870,72 @@ fn u8_conversion(inv: f32, off: f32) -> (f32, f32) {
     (inv, off)
 }
 
+/// SRAM banks of a streamed stem: the formatter's input and patch banks of each PE (PE0 input,
+/// PE0 patches, PE1 input, PE1 patches) and the stem convolution's two output sets.
+#[derive(Clone, Copy, Debug)]
+struct StemStream {
+    fmt: [u32; 4],
+    out: [[u32; 2]; 2],
+}
+
+/// Whether the stem streams (resident images on, the stem's passes the formatter's commands, its
+/// result not resident itself) and its banks: weights from bank 0, then each PE's formatter
+/// banks, then the convolution's two output sets.
+fn stem_stream(
+    g: &CnnGraph,
+    ic: &Im2col,
+    plans: &[Option<Vec<ConvPlan>>],
+    op_banks: &[Option<OpBanks>],
+    resident: &[Option<Resident>],
+) -> Option<StemStream> {
+    if !g.resident {
+        return None;
+    }
+    let (Some(Op::Conv(c)), Some(Some(steps))) = (g.ops.first(), plans.first()) else { return None };
+    if c.x != 0 || c.residual.is_some() || c.gap {
+        return None;
+    }
+    if !stem_passes_match(g, ic, plans) {
+        return None;
+    }
+    let runs = formatter_rows(ic).ok()?;
+    let banks = crate::m1a::banks;
+    let p = &steps[0];
+    let wb = banks(p.w_bytes(p.n16())) as u32;
+    let fi = banks(((runs[0] - 1) * ic.s + ic.k) * ic.pitch()) as u32;
+    let fo = banks(runs[0] * ic.wo() * ic.lanes()) as u32;
+    let ob = banks(p.pixels(0) * p.pe_lanes(0) * if c.int8_out { 1 } else { 4 }) as u32;
+    let base = wb + 2 * (fi + fo);
+    // a resident result takes its own banks (from the top); else two output sets follow
+    let top = match (op_banks.first().copied().flatten(), resident.get(c.y).and_then(Option::as_ref)) {
+        (Some(_), Some(r)) => r.bank.iter().copied().min().unwrap_or(0) as u32,
+        (None, None) => SRAM_BANKS as u32 - 4 * ob,
+        _ => return None,
+    };
+    if base > top {
+        return None;
+    }
+    Some(StemStream { fmt: [wb, wb + fi, wb + fi + fo, wb + 2 * fi + fo], out: [[base, base + ob], [base + 2 * ob, base + 3 * ob]] })
+}
+
+/// The stem convolution runs in passes of the formatter's rows (both PEs, one formatter command
+/// per pass).
+fn stem_passes_match(g: &CnnGraph, ic: &Im2col, plans: &[Option<Vec<ConvPlan>>]) -> bool {
+    let (Some(Op::Conv(c)), Some(Some(steps)), Ok(runs)) = (g.ops.first(), plans.first(), formatter_rows(ic)) else { return false };
+    if c.x != 0 || c.residual.is_some() || c.gap || steps.len() != runs.len() {
+        return false;
+    }
+    let half = ic.ho() / 2;
+    let mut a = 0;
+    for (st, &r) in steps.iter().zip(&runs) {
+        if st.out_rows != [(a, a + r), (half + a, half + a + r)] || st.single() || st.chan_split || st.prefetch || st.own_weights {
+            return false;
+        }
+        a += r;
+    }
+    true
+}
+
 /// The host-padded RGB bytes converted to codes in the OUTPUT region at `dst` (rows of
 /// `pitch` bytes): class `0x808`, word 13 `0x188`, each PE converting half of the rows in
 /// double-buffered passes of at most two banks [R].
@@ -957,6 +1023,20 @@ fn converted_rows_store(x: &mut Command, o: usize, u: u32, at: u32, bank: u32) {
 /// (class `0x8`, then `0x808` with the store of the previous command, layer 1): each PE forms half
 /// of the output rows, double-buffered, the patch pixels `lanes` bytes wide in blocks of 64 [R].
 fn im2col_format(cmds: &mut Vec<Command>, ic: &Im2col, src: u32, img_at: u32, pad_code: i8) -> Result<(), TargetError> {
+    im2col_commands(cmds, ic, src, img_at, pad_code, None)
+}
+
+/// The formatter's commands; with `stream` (each PE's input and patch banks) every command
+/// leaves its patches in SRAM for the stem convolution that follows it (class `0x8`, no store,
+/// word 125 bit 2), as DEEPX's compiler does at its default level [R].
+fn im2col_commands(
+    cmds: &mut Vec<Command>,
+    ic: &Im2col,
+    src: u32,
+    img_at: u32,
+    pad_code: i8,
+    stream: Option<[u32; 4]>,
+) -> Result<(), TargetError> {
     let runs = formatter_rows(ic)?;
     let (ho, wo, k, s, pad) = (ic.ho(), ic.wo(), ic.k, ic.s, ic.pad);
     let (pu, lanes) = ((ic.pitch() / LANES) as u32, ic.lanes() as u32);
@@ -988,7 +1068,8 @@ fn im2col_format(cmds: &mut Vec<Command>, ic: &Im2col, src: u32, img_at: u32, pa
     for (i, &r) in runs.iter().enumerate() {
         let px = (r * wo) as u32;
         let mut x = Command::default();
-        x.set(0, if prev.is_some() { CLS_CONV_INT8 } else { 0x8 });
+        let stores = prev.is_some() && stream.is_none();
+        x.set(0, if stores { CLS_CONV_INT8 } else { 0x8 });
         x.set(1, 0x2000_0000);
         x.set_halves(2, 1, 0);
         for pe in 0..2 {
@@ -996,13 +1077,13 @@ fn im2col_format(cmds: &mut Vec<Command>, ic: &Im2col, src: u32, img_at: u32, pa
             let oa = pe * half + a;
             let (r0, nr, top, bottom) = in_rows(oa, oa + r);
             let u = nr as u32 * pu;
-            let bi = bank_of(i % 2, pe);
+            let bi = stream.map_or(bank_of(i % 2, pe), |b| b[2 * pe]);
             for (j, v) in [
                 (77, w77),
                 (79, (px << 16) | (2 * px)),
                 (80, ((wo as u32) << 16) | r as u32),
                 (92, 0x8001_0007),
-                (94, (if prev.is_some() { lanes } else { 3 * (k * k) as u32 } << 16) | lanes),
+                (94, (if stores { lanes } else { 3 * (k * k) as u32 } << 16) | lanes),
                 (95, ((r as u32) << 16) | wo as u32),
                 (96, px),
                 (97, (3 << 16) | nr as u32),
@@ -1022,14 +1103,25 @@ fn im2col_format(cmds: &mut Vec<Command>, ic: &Im2col, src: u32, img_at: u32, pa
             ] {
                 x.set(j + o, v);
             }
-            x.set(120 + o, 0x3F00_3F00 | ((bi + ib) << 16) | bi);
-            if let Some((pa, pr)) = prev {
+            let bo = stream.map_or(bi + ib, |b| b[2 * pe + 1]);
+            x.set(120 + o, 0x3F00_3F00 | (bo << 16) | bi);
+            if let Some((pa, pr)) = prev.filter(|_| stores) {
                 store(&mut x, o, pe * half + pa, pr, bank_of((i + 1) % 2, pe) + ib);
+            }
+            if stream.is_some() {
+                // patches of several 64-lane blocks give their width in word 98 here [R]
+                if segs > 1 {
+                    x.set(98 + o, ((ic.w as u32) << 16) | lanes);
+                }
+                x.set(125 + o, 5);
             }
         }
         cmds.push(x);
         prev = Some((a, r));
         a += r;
+    }
+    if stream.is_some() {
+        return Ok(());
     }
     let (pa, pr) = prev.unwrap();
     let mut st = Command::default();
@@ -1104,7 +1196,6 @@ struct OpBanks {
 fn resident_form(p: &ConvPlan) -> bool {
     p.fetch
         && p.load
-        && !p.prefetch
         && !p.chan_split
         && !p.own_weights
         && !p.gap
@@ -1123,26 +1214,69 @@ fn free_run(used: &[bool; SRAM_BANKS], n: usize, top: bool, floor: usize) -> Opt
     if top { (floor..=SRAM_BANKS.saturating_sub(n)).rev().find(|&a| fits(a)) } else { (floor..SRAM_BANKS).find(|&a| fits(a)) }
 }
 
-/// Which images stay in SRAM and the banks of the convolutions around them: every image a
-/// one-command convolution writes and only one-command convolutions read (as input or residual)
-/// with a layout all its readers share, while the banks fit; an image that does not fit is
-/// dropped and the plan repeated.
+/// Rows and SRAM needs of one operation that can read or write resident images: a one-command
+/// convolution, or a pooling in one command (both PEs, half of the rows each).
+#[derive(Clone, Debug)]
+struct Rw {
+    out_rows: [(usize, usize); 2],
+    in_rows: [(usize, usize); 2],
+    /// weight banks (from bank 0)
+    wb: usize,
+    in_bytes: [usize; 2],
+    out_bytes: [usize; 2],
+    res_bytes: [usize; 2],
+}
+
+impl Rw {
+    fn conv(p: &ConvPlan, int8_out: bool) -> Rw {
+        let f = |pe: usize| p.pixels(pe) * p.pe_lanes(pe);
+        Rw {
+            out_rows: p.out_rows,
+            in_rows: p.in_rows,
+            wb: crate::m1a::banks(p.w_bytes(p.n16())),
+            in_bytes: [0, 1].map(|pe| p.in_pixels(pe) * p.cp),
+            out_bytes: [0, 1].map(|pe| f(pe) * if int8_out { 1 } else { 4 }),
+            res_bytes: [0, 1].map(f),
+        }
+    }
+    fn pool(pp: &PoolPlan) -> Rw {
+        Rw {
+            out_rows: pp.out_rows,
+            in_rows: pp.in_rows,
+            wb: 0,
+            in_bytes: [0, 1].map(|pe| (pp.in_rows[pe].1 - pp.in_rows[pe].0) * pp.w * pp.cp),
+            out_bytes: [0, 1].map(|pe| (pp.out_rows[pe].1 - pp.out_rows[pe].0) * pp.wo * pp.cp),
+            res_bytes: [0; 2],
+        }
+    }
+}
+
+/// Which images stay in SRAM and the banks of the operations around them: every image a
+/// one-command convolution or pooling writes and only such operations read (a convolution as
+/// input or residual) with a layout all its readers share, while the banks fit; an image that
+/// does not fit is dropped and the plan repeated. `stem_banks`: the banks per PE a streamed stem
+/// convolution reads its patches from (instead of a loaded input).
 fn plan_resident(
     g: &CnnGraph,
-    single: &[Option<ConvPlan>],
+    rw: &[Option<Rw>],
     roots: &[usize],
     outputs: &[usize],
+    stem_banks: Option<usize>,
 ) -> (Vec<Option<Resident>>, Vec<Option<OpBanks>>) {
     let n_img = g.images.len();
     let n_ops = g.ops.len();
-    let simple = |i: usize| -> Option<&ConvPlan> { single[i].as_ref() };
+    let simple = |i: usize| -> Option<&Rw> { rw[i].as_ref() };
     let mut banned = vec![false; n_img];
     'again: loop {
         let mut res: Vec<Option<Resident>> = vec![None; n_img];
         for (i, op) in g.ops.iter().enumerate() {
-            let Op::Conv(c) = op else { continue };
-            let y = c.y;
-            if banned[y] || !c.int8_out || y == 0 || roots[y] != y || !g.children(y).is_empty() || outputs.contains(&y) {
+            let y = op.output();
+            let int8 = match op {
+                Op::Conv(c) => c.int8_out,
+                Op::Pool(_) => true,
+                _ => false,
+            };
+            if banned[y] || !int8 || y == 0 || roots[y] != y || !g.children(y).is_empty() || outputs.contains(&y) {
                 continue;
             }
             let Some(p) = simple(i) else { continue };
@@ -1154,11 +1288,14 @@ fn plan_resident(
                 if !oj.inputs().contains(&y) {
                     continue;
                 }
-                let (Op::Conv(cj), Some(q)) = (oj, simple(j)) else {
+                let Some(q) = simple(j) else {
                     ok = false;
                     break;
                 };
-                let (as_x, as_r) = (cj.x == y, cj.residual.map(|r| r.0) == Some(y));
+                let (as_x, as_r) = match oj {
+                    Op::Conv(cj) => (cj.x == y, cj.residual.map(|r| r.0) == Some(y)),
+                    _ => (true, false),
+                };
                 if as_x {
                     for pe in 0..2 {
                         rows[pe] = (rows[pe].0.min(q.in_rows[pe].0), rows[pe].1.max(q.in_rows[pe].1));
@@ -1199,46 +1336,52 @@ fn plan_resident(
         let mut used = [false; SRAM_BANKS];
         let mut live: Vec<usize> = Vec::new();
         let mut ob: Vec<Option<OpBanks>> = vec![None; n_ops];
-        let ban = |banned: &mut Vec<bool>, y: usize| banned[y] = true;
         for (i, op) in g.ops.iter().enumerate() {
             let touches = op.inputs().iter().any(|&x| res[x].is_some()) || res[op.output()].is_some();
             let Some(p) = simple(i).filter(|_| touches || !live.is_empty()) else {
                 if let Some(&y) = live.last() {
-                    ban(&mut banned, y);
+                    banned[y] = true;
                     continue 'again;
                 }
                 continue;
             };
-            let Op::Conv(c) = op else { unreachable!() };
+            let (x, y) = (op.inputs()[0], op.output());
+            let residual = match op {
+                Op::Conv(c) => c.residual.map(|r| r.0),
+                _ => None,
+            };
             let mut taken = used;
-            let wb = crate::m1a::banks(p.w_bytes(p.n16()));
-            if let Some(y) =
-                live.iter().copied().find(|&y| res[y].as_ref().is_some_and(|r| r.bank.iter().zip(r.nb).any(|(&b, n)| b < wb && n > 0)))
+            let wb = p.wb;
+            if let Some(l) =
+                live.iter().copied().find(|&l| res[l].as_ref().is_some_and(|r| r.bank.iter().zip(r.nb).any(|(&b, n)| b < wb && n > 0)))
             {
-                ban(&mut banned, y);
+                banned[l] = true;
                 continue 'again;
             }
             for t in taken.iter_mut().take(wb) {
                 *t = true;
             }
-            let temp = |taken: &mut [bool; SRAM_BANKS], bytes: usize| -> Option<usize> {
-                let n = crate::m1a::banks(bytes);
+            let temp = |taken: &mut [bool; SRAM_BANKS], n: usize| -> Option<usize> {
                 let a = free_run(taken, n, false, wb)?;
                 for t in taken.iter_mut().skip(a).take(n) {
                     *t = true;
                 }
                 Some(a)
             };
-            let out_res = res[c.y].is_some();
+            let out_res = res[y].is_some();
             let fail = |banned: &mut Vec<bool>, live: &[usize]| {
-                let y = if out_res { c.y } else { *live.last().unwrap_or(&c.x) };
-                banned[y] = true;
+                let v = if out_res { y } else { *live.last().unwrap_or(&x) };
+                banned[v] = true;
             };
             let mut banks = OpBanks { input: [0; 2], output: [0; 2], residual: [0x3F; 2] };
             for pe in 0..2 {
-                banks.input[pe] = match &res[c.x] {
+                let need = match (i, stem_banks) {
+                    (0, Some(n)) => n,
+                    _ => crate::m1a::banks(p.in_bytes[pe]),
+                };
+                banks.input[pe] = match &res[x] {
                     Some(r) => r.bank[pe],
-                    None => match temp(&mut taken, p.in_pixels(pe) * p.cp) {
+                    None => match temp(&mut taken, need) {
                         Some(a) => a,
                         None => {
                             fail(&mut banned, &live);
@@ -1246,10 +1389,10 @@ fn plan_resident(
                         }
                     },
                 };
-                if let Some((rid, _)) = c.residual {
+                if let Some(rid) = residual {
                     banks.residual[pe] = match &res[rid] {
                         Some(r) => r.bank[pe],
-                        None => match temp(&mut taken, p.pixels(pe) * p.pe_lanes(pe)) {
+                        None => match temp(&mut taken, crate::m1a::banks(p.res_bytes[pe])) {
                             Some(a) => a,
                             None => {
                                 fail(&mut banned, &live);
@@ -1259,10 +1402,10 @@ fn plan_resident(
                     };
                 }
             }
-            if let Some(r) = res[c.y].as_mut() {
+            if let Some(r) = res[y].as_mut() {
                 for pe in 0..2 {
                     let Some(a) = free_run(&taken, r.nb[pe], true, wb) else {
-                        banned[c.y] = true;
+                        banned[y] = true;
                         continue 'again;
                     };
                     for b in a..a + r.nb[pe] {
@@ -1272,11 +1415,10 @@ fn plan_resident(
                     r.bank[pe] = a;
                     banks.output[pe] = a;
                 }
-                live.push(c.y);
+                live.push(y);
             } else {
                 for (pe, out) in banks.output.iter_mut().enumerate() {
-                    let bytes = p.pixels(pe) * p.pe_lanes(pe) * if c.int8_out { 1 } else { 4 };
-                    let Some(a) = temp(&mut taken, bytes) else {
+                    let Some(a) = temp(&mut taken, crate::m1a::banks(p.out_bytes[pe])) else {
                         fail(&mut banned, &live);
                         continue 'again;
                     };
@@ -1466,9 +1608,40 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
             _ => None,
         })
         .collect();
-    let (resident, op_banks) =
-        if g.resident && !keep { plan_resident(g, &single, &roots, &outputs) } else { (vec![None; n_img], vec![None; g.ops.len()]) };
+    let rw: Vec<Option<Rw>> = g
+        .ops
+        .iter()
+        .zip(&single)
+        .map(|(op, sp)| match op {
+            Op::Conv(c) => sp.as_ref().map(|p| Rw::conv(p, c.int8_out)),
+            Op::Pool(pl) => pool_plan(&g.images[pl.x], pl)
+                .ok()
+                .filter(|pp| pp.out_rows[0].1 - pp.out_rows[0].0 == pp.out_rows[1].1 - pp.out_rows[1].0)
+                .map(|pp| Rw::pool(&pp)),
+            _ => None,
+        })
+        .collect();
+    // a streamed stem convolution reads its patches from the formatter's banks
+    let stem_banks = g.im2col.filter(|ic| stem_passes_match(g, ic, &plans)).and_then(|ic| {
+        let runs = formatter_rows(&ic).ok()?;
+        Some(crate::m1a::banks(((runs[0] - 1) * ic.s + ic.k) * ic.pitch()) + crate::m1a::banks(runs[0] * ic.wo() * ic.lanes()))
+    });
+    let (mut resident, mut op_banks) = if g.resident && !keep {
+        plan_resident(g, &rw, &roots, &outputs, stem_banks)
+    } else {
+        (vec![None; n_img], vec![None; g.ops.len()])
+    };
+    if let (Some(ic), Some(_)) = (g.im2col, stem_banks)
+        && op_banks[0].is_some()
+        && stem_stream(g, &ic, &plans, &op_banks, &resident).is_none()
+    {
+        // the stem does not stream after all: plan its result as a loaded convolution's
+        (resident, op_banks) = plan_resident(g, &rw, &roots, &outputs, None);
+    }
     let mut halo_done = vec![false; n_img];
+    // with resident images, the stem's patches go from the formatter to the stem convolution in
+    // SRAM, one formatter command before each pass of the convolution
+    let mut stem: Option<(Vec<Command>, StemStream, u32, u32)> = None;
     // the place of every image stored inside root r
     let place_parts = |at: &mut Vec<u32>, r: usize| {
         for i in 0..n_img {
@@ -1517,8 +1690,17 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
         let packed_at = arena.alloc(packed);
         let (inv, off) = u8_conversion(g.inv, g.off);
         byte_convert_rows(&mut cmds, &ic, packed_at, inv, off);
-        im2col_format(&mut cmds, &ic, packed_at, at[0], x0.pad_code())?;
-        arena.release(packed_at, packed);
+        match stem_stream(g, &ic, &plans, &op_banks, &resident) {
+            Some(sb) => {
+                let mut f = Vec::new();
+                im2col_commands(&mut f, &ic, packed_at, at[0], x0.pad_code(), Some(sb.fmt))?;
+                stem = Some((f, sb, packed_at, packed));
+            }
+            None => {
+                im2col_format(&mut cmds, &ic, packed_at, at[0], x0.pad_code())?;
+                arena.release(packed_at, packed);
+            }
+        }
     } else if g.rgb {
         rgb_input(&mut cmds, &mut arena, x0, at[0], g.inv, g.off)?;
     } else if passes.len() == 1 {
@@ -1572,7 +1754,54 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                 if let ConvAct::Table(t) = &c.act {
                     t.check()?;
                 }
-                if let Some(ob) = op_banks[i] {
+                if let (0, Some((fmts, sb, packed_at, packed))) = (i, stem.take()) {
+                    let mut prev: Option<ConvPlan> = None;
+                    let bank_units = crate::m1a::BANK_UNITS as usize;
+                    for (k, st) in steps.iter().enumerate() {
+                        cmds.push(fmts[k].clone());
+                        let mut st2 = st.clone();
+                        st2.weight_bank = 0;
+                        st2.in_bank = [sb.fmt[1] as usize, sb.fmt[3] as usize];
+                        // each pass writes its rows into the resident image (bank and offset of its
+                        // first row) or into alternating output sets stored by the next pass [R]
+                        let mut off = [0usize; 2];
+                        if let Some(r) = &resident[y] {
+                            for pe in 0..2 {
+                                let o = (st.out_rows[pe].0 - r.rows[pe].0) * st.wo;
+                                st2.out_bank[pe] = r.bank[pe] + o / bank_units;
+                                off[pe] = o % bank_units;
+                            }
+                        } else {
+                            st2.out_bank = sb.out[k % 2].map(|b| b as usize);
+                        }
+                        let store_prev = if resident[y].is_some() { None } else { prev.as_ref().map(|q| (q, at[y])) };
+                        let mut x = conv_command(&st2, &io, store_prev);
+                        for k in (134..139).chain(219..224) {
+                            x.set(k, 0);
+                        }
+                        if let Some(r) = &resident[y] {
+                            for (pe, &of) in off.iter().enumerate() {
+                                let o = 85 * pe;
+                                x.set(125 + o, x.get(125 + o) | 4);
+                                if of > 0 {
+                                    x.set(104 + o, of as u32);
+                                }
+                                if st.pe_lanes(pe) > LANES {
+                                    x.set(113 + o, 0x2000_0000 | st.pixels(pe) as u32);
+                                    x.set(114 + o, r.stride(pe, st.wo) as u32);
+                                }
+                            }
+                        }
+                        cmds.push(x);
+                        prev = Some(st2);
+                    }
+                    if resident[y].is_none() {
+                        let last = prev.unwrap();
+                        cmds.push(if c.int8_out { store_int8(&last, layer, at[y]) } else { store_f32(&last, layer, at[y]) });
+                    }
+                    arena.release(packed_at, packed);
+                    ci += 1;
+                } else if let Some(ob) = op_banks[i] {
                     // a one-command convolution around SRAM-resident images [R]
                     let mut st = single[i].clone().unwrap();
                     st.weight_bank = 0;
@@ -1586,6 +1815,26 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                     {
                         cmds.extend(halo_copies(r, &g.images[c.x], layer));
                         halo_done[c.x] = true;
+                    }
+                    if st.prefetch {
+                        // the prefetch loads the input and residual the resident images replace
+                        let mut pf = prefetch_command(&st, &io);
+                        for pe in 0..2 {
+                            if resident[c.x].is_some() {
+                                let (base, n) = if c.residual.is_some() { (126 + 85 * pe, 4) } else { (134 + 85 * pe, 5) };
+                                for k in base..base + n {
+                                    pf.set(k, 0);
+                                }
+                            }
+                            if let Some((rid, _)) = c.residual
+                                && resident[rid].is_some()
+                            {
+                                for k in 134 + 85 * pe..139 + 85 * pe {
+                                    pf.set(k, 0);
+                                }
+                            }
+                        }
+                        cmds.push(pf);
                     }
                     let mut x = conv_command(&st, &io, None);
                     let w_in = g.images[c.x].w;
@@ -1639,6 +1888,52 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                     let last = steps.last().unwrap();
                     cmds.push(if c.int8_out { store_int8(last, layer, at[y]) } else { store_f32(last, layer, at[y]) });
                     ci += 1;
+                }
+            }
+            Op::Pool(pl) if op_banks[i].is_some() => {
+                // one pooling command around SRAM-resident images [R]
+                let ob = op_banks[i].unwrap();
+                let sx = &g.images[pl.x];
+                let mut pp = pool_plan(sx, pl)?;
+                if (img.c, img.h, img.w) != (sx.c, pp.ho, pp.wo) {
+                    return Err(TargetError::Invalid(format!("pooling {pl:?} on {sx:?} -> {img:?}")));
+                }
+                pp.banks = [ob.input[0], ob.output[0], ob.input[1], ob.output[1]].map(|b| b as u32);
+                let pad = if pl.kind == PoolKind::Max { -128 } else { sx.pad_code() };
+                if let Some(r) = &resident[pl.x]
+                    && !halo_done[pl.x]
+                {
+                    cmds.extend(halo_copies(r, sx, layer));
+                    halo_done[pl.x] = true;
+                }
+                let mut x = pool_command(&pp, pl, layer, at[pl.x], pad);
+                for pe in 0..2 {
+                    let o = 85 * pe;
+                    if let Some(r) = &resident[pl.x] {
+                        for k in 134 + o..139 + o {
+                            x.set(k, 0);
+                        }
+                        let skip = r.stride(pe, sx.w) - (pp.in_rows[pe].1 - pp.in_rows[pe].0) * sx.w;
+                        if skip > 0 {
+                            x.set(101 + o, ((skip as u32) << 16) | (x.get(101 + o) & 0xFFFF));
+                        }
+                    }
+                    if let Some(r) = &resident[y] {
+                        x.set(125 + o, x.get(125 + o) | 4);
+                        let px = (pp.out_rows[pe].1 - pp.out_rows[pe].0) * pp.wo;
+                        let (stride, off) = (r.stride(pe, pp.wo), (r.own[pe].0 - r.rows[pe].0) * pp.wo);
+                        if stride != px || off > 0 {
+                            x.set(113 + o, 0x2000_0000 | px as u32);
+                            x.set(114 + o, stride as u32);
+                            if off > 0 {
+                                x.set(104 + o, off as u32);
+                            }
+                        }
+                    }
+                }
+                cmds.push(x);
+                if resident[y].is_none() {
+                    cmds.push(pool_store(&pp, layer, at[y]));
                 }
             }
             Op::Pool(pl) => {
