@@ -15,17 +15,17 @@ Compiles LLM/VLM blocks (linear, fused two-plane FFN and ShortConv, 128-token pr
 
 DX-M1 (FW 2.7.6, `dx-open-runtime` Rust). KL and top-1 vs FP32 on WikiText-2 (8×512) and 8 chat prompts.
 
-| Model | Compiler / Graph | Wiki KL | top-1 | Chat KL | top-1 | Decode (ms/tok) |
+| Model | Compiler / Graph | Wiki KL | top-1 | Chat KL | top-1 | Decode (tokens/s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen3-0.6B | Stock `DX-COM 2.5.1` (INT8) | 0.0446 | 88.4% | 0.0314 | 92.9% | 27.9 |
-| Qwen3-0.6B | `dxcc` whole pack (INT8) | 0.0146 | 93.4% | 0.0438 | 89.7% | 28.0 |
-| Qwen3-0.6B | `dxcc` fused FFN (`dxcc ffn2`, INT8) | 0.0138 | 92.3% | 0.0125 | 97.4% | 25.4 |
-| LFM3-1.7B | Stock `DX-COM 2.5.1` (`96+head`, INT8) | 0.0488 | 88.4% | 0.0264 | 90.1% | 56.0 |
-| LFM3-1.7B | `dxcc` whole pack (INT8) | 0.0268 | 91.0% | 0.0655 | 84.8% | 56.7 |
-| LFM3-1.7B | `dxcc` fused FFN + ShortConv (`59+head`, INT8) | 0.0180 | 93.0% | 0.0075 | 94.4% | 51.2 |
-| LFM3-1.7B | `dxcc` fused FFN + ShortConv + packed W6 (`3.2.2`) | 0.0474 | - | 0.0360 | - | 41.28 cool / 42.28 warm |
+| Qwen3-0.6B | Stock `DX-COM 2.5.1` (INT8) | 0.0446 | 88.4% | 0.0314 | 92.9% | 35.8 |
+| Qwen3-0.6B | `dxcc` whole pack (INT8) | 0.0146 | 93.4% | 0.0438 | 89.7% | 35.7 |
+| Qwen3-0.6B | `dxcc` fused FFN (`dxcc ffn2`, INT8) | 0.0138 | 92.3% | 0.0125 | 97.4% | 39.4 |
+| LFM3-1.7B | Stock `DX-COM 2.5.1` (`96+head`, INT8) | 0.0488 | 88.4% | 0.0264 | 90.1% | 17.9 |
+| LFM3-1.7B | `dxcc` whole pack (INT8) | 0.0268 | 91.0% | 0.0655 | 84.8% | 17.6 |
+| LFM3-1.7B | `dxcc` fused FFN + ShortConv (`59+head`, INT8) | 0.0180 | 93.0% | 0.0075 | 94.4% | 19.5 |
+| LFM3-1.7B | `dxcc` fused FFN + ShortConv + packed W6 (`3.2.2`) | 0.0474 | - | 0.0360 | - | 24.2 cool / 23.7 warm |
 
-`DX-COM 2.5.1` emits INT8 only. Packed W6 scores 8/8 answers vs 7/8 on fused INT8 (48.57 cool / 53.29 warm ms/tok on `3.2.2`).
+`DX-COM 2.5.1` emits INT8 only. Packed W6 scores 8/8 answers vs 7/8 on fused INT8 (20.6 cool / 18.8 warm tokens per second on `3.2.2`).
 
 ## Single-Block and Prefill vs DX-COM 2.5.1
 
@@ -44,7 +44,7 @@ Full numbers: [BENCHMARKS.md](BENCHMARKS.md) · Format spec: [FORMAT.md](FORMAT.
 | Linear / 1x1 conv / MatMul / Gemm | works | 449/450 identical to DX-COM; cosine ≥ 0.99994 |
 | Whole LLM packs (`dxcc compile --plus`) | works | Identical streams; lower Wiki KL |
 | Fused FFN & ShortConv (`ffn2`, `sconv`) | works | 1.09 to 1.10× faster, 2.5 to 3.5× lower KL |
-| Packed 6/4/2-bit weights (`pack`, `--bits`) | works | LFM3-1.7B W6: 41.28 ms cool / 42.28 ms warm |
+| Packed 6/4/2-bit weights (`pack`, `--bits`) | works | LFM3-1.7B W6: 24.2 cool / 23.7 warm tokens per second |
 | Conv 1x1 / 3x3 / depthwise 3x3 | works | 74/78 identical; cosine ≥ 0.99995 |
 | CNN graphs (`dxcc cnn`) | works | 99/105 identical; 28/28 silicon match (99.7 to 99.9%) |
 | 3-ch stems, GAP, Concat/Split/Resize, attention | pending | - |
