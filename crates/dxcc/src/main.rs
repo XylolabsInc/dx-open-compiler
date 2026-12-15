@@ -172,6 +172,26 @@ enum Cmd {
         #[arg(long)]
         bits: Option<String>,
     },
+    /// Compile a convolutional network (Conv, activations, residual Add, pooling) into one graph
+    Cnn {
+        model: PathBuf,
+        /// calibration images, float32 [N, C, H, W]
+        #[arg(long)]
+        calib: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Identity strings in the output: own or dxcom
+        #[arg(long, default_value = "own")]
+        profile: String,
+        /// Run the host model on these images ([N, C, H, W]) and write its outputs to --emu-out
+        #[arg(long)]
+        emulate: Option<PathBuf>,
+        #[arg(long)]
+        emu_out: Option<PathBuf>,
+        /// Compare the host model with the float model on the calibration images
+        #[arg(long)]
+        check: bool,
+    },
     /// Build an LFM3 ShortConv operator (in_proj, B*x, causal depthwise conv over the state, C*conv,
     /// out_proj) as one graph with two-plane INT8 inputs to both linear layers (tools/llm/sconv.py prep)
     Sconv {
@@ -607,6 +627,45 @@ fn main() -> Result<()> {
                 }
             };
             println!("{}: d={d} f={f} commands={} layers={} weight_bytes={}", output.display(), g.commands, g.layers, g.weight.len());
+        }
+        Cmd::Cnn { model, calib, output, profile, emulate, emu_out, check } => {
+            let cal = npy::read(&calib)?;
+            if cal.shape.len() != 4 {
+                bail!("calibration images must be [N, C, H, W], got {:?}", cal.shape);
+            }
+            let per: usize = cal.shape[1..].iter().product();
+            let samples: Vec<Vec<f32>> = cal.data.chunks(per).map(<[f32]>::to_vec).collect();
+            let c = dxcc::cnn::lower(&model, &samples)?;
+            let g = dxcc_target::m1a_cnn::compile(&c.graph)?;
+            write_graph_shaped(&g, "cnn", &profile, &output, (c.input_shape.clone(), c.output_shape.clone()))?;
+            println!(
+                "{}: {} ops, {} commands, weight {} B, OUTPUT {} B",
+                output.display(),
+                c.graph.ops.len(),
+                g.commands,
+                g.weight.len(),
+                g.memory.iter().find(|m| m.name == "OUTPUT").map_or(0, |m| m.size)
+            );
+            let run =
+                |xs: &[Vec<f32>]| -> Result<Vec<Vec<f32>>> { xs.iter().map(|x| Ok(dxcc_target::m1a_cnn::emulate(&c.graph, x)?)).collect() };
+            if check {
+                let fm = dxcc_calib::FloatModel::load(&model, &c.input_shape, &[])?;
+                for (i, x) in samples.iter().enumerate().take(8) {
+                    let f = &fm.run(x)?[0];
+                    let e = &run(std::slice::from_ref(x))?[0];
+                    println!("sample {i}: cosine to float {:.6}, rel rms {:.5}", dxcc::cosine(e, f), dxcc::rel_rms(e, f));
+                }
+            }
+            if let Some(inp) = emulate {
+                let a = npy::read(&inp)?;
+                let per: usize = a.shape[1..].iter().product();
+                let xs: Vec<Vec<f32>> = a.data.chunks(per).map(<[f32]>::to_vec).collect();
+                let ys = run(&xs)?;
+                let flat: Vec<f32> = ys.concat();
+                let mut shape = vec![xs.len()];
+                shape.extend(&c.output_shape[1..]);
+                npy::write_f32(emu_out.context("--emulate needs --emu-out")?, &shape, &flat)?;
+            }
         }
         Cmd::Sconv { dir, output, profile, until, bits } => {
             use dxcc_target::m1a_graph::{ConvStage, TwoPlaneShortConv, two_plane_short_conv_until};
