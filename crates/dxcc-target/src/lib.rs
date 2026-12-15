@@ -85,7 +85,8 @@ pub struct TensorLayout {
 }
 
 /// [`TensorLayout::formatted`] of a packed RGB image input: uint8 `[H][W][3]` bytes as the camera
-/// gives them (`UINT8`, `PRE_FORMATTER`); the graph converts and formats it on the device.
+/// gives them (`UINT8`, `PRE_FORMATTER`, as DEEPX's compiler labels it), written to the device
+/// unchanged; the graph converts and formats them on the device.
 pub const PACKED_RGB: Option<(f64, f64)> = Some((0.0, 0.0));
 
 /// The chip-specific part of one compiled NPU graph.

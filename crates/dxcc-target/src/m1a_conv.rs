@@ -1545,10 +1545,29 @@ mod tests {
         assert_eq!(c[0].get(85), 0x310_0004);
     }
 
+    /// Layers too large for one command, planned as in our reference compiles.
+    #[test]
+    fn large_layers_run_as_passes_or_tiles() {
+        // 3x3 stride 2 on 112x112: two passes per PE, the weights fetched once
+        let s = conv_steps(ConvSpec { c: 64, n: 64, h: 112, w: 112, k: 3, s: 2, depthwise: false }, false, true).unwrap();
+        assert_eq!(s.len(), 2);
+        assert!(s[0].fetch && !s[1].fetch && s[1].load);
+        // 3x3 512 -> 512 on 14x14: four tiles of 128 channels that keep the input
+        let t = conv_steps(ConvSpec { c: 512, n: 512, h: 14, w: 14, k: 3, s: 1, depthwise: false }, false, true).unwrap();
+        assert_eq!(t.iter().map(|p| p.chans[0]).collect::<Vec<_>>(), vec![128; 4]);
+        assert!(t[0].load && !t[1].load && t.iter().all(|p| p.fetch));
+        // odd row counts: a channel split, one group per PE in each of four tiles
+        let c = conv_steps(ConvSpec { c: 512, n: 512, h: 7, w: 7, k: 3, s: 1, depthwise: false }, false, true).unwrap();
+        assert!(c.len() == 4 && c.iter().all(|p| p.chan_split && p.chans == [64, 64]));
+        // 96 outputs: a prefetch command fetches the full group, the convolution the partial one
+        let p = conv_steps(ConvSpec { c: 64, n: 96, h: 14, w: 14, k: 3, s: 1, depthwise: false }, false, true).unwrap();
+        assert!(p.len() == 1 && p[0].prefetch);
+    }
+
     #[test]
     fn refuses_what_is_not_lowered_yet() {
         assert!(conv_plan(ConvSpec { c: 64, n: 64, h: 8, w: 8, k: 5, s: 1, depthwise: false }).is_err());
-        assert!(conv_plan(ConvSpec { c: 3, n: 64, h: 8, w: 8, k: 3, s: 1, depthwise: false }).is_err());
+        assert!(conv_plan(ConvSpec { c: 3, n: 64, h: 8, w: 8, k: 5, s: 3, depthwise: false }).is_err());
         assert!(conv_plan(ConvSpec { c: 64, n: 24, h: 8, w: 8, k: 1, s: 1, depthwise: false }).is_err());
         assert!(conv_plan(ConvSpec { c: 64, n: 64, h: 56, w: 56, k: 3, s: 1, depthwise: false }).is_err());
     }
