@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use dxcc_calib::FloatModel;
 use dxcc_ir::Graph;
 use dxcc_target::ConvSpec;
-use dxcc_target::m1a_cnn::{CnnGraph, Conv, Image, Op, Pool, PoolKind, r15, t15};
+use dxcc_target::m1a_cnn::{CnnGraph, Conv, Image, Op, Pool, PoolKind, Requant, r15, t15};
 use dxcc_target::m1a_conv::ConvAct;
 use dxcc_target::m1a_graph::Pwl;
 use std::collections::BTreeMap;
@@ -69,6 +69,8 @@ struct ConvNode {
     b: Vec<f32>,
     act: Act,
     residual: Option<String>,
+    /// a GlobalAveragePool after the convolution, and its output
+    gap: Option<String>,
 }
 
 enum Layer {
@@ -123,7 +125,21 @@ fn layers(g: &Graph) -> Result<(String, Vec<usize>, Vec<Layer>)> {
             None => Ok((Act::None, v.to_string())),
         }
     };
+    // level order (longest path from the input, then file order), as DEEPX's compiler
+    // schedules: a downsampling branch runs before the convolutions of the main branch, and the
+    // residual addition fuses into the main branch's last convolution [R]
+    let mut producer: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut level = vec![0usize; g.nodes.len()];
     for (i, n) in g.nodes.iter().enumerate() {
+        level[i] = n.inputs.iter().filter_map(|v| producer.get(v.as_str())).map(|&p| level[p] + 1).max().unwrap_or(0);
+        for o in &n.outputs {
+            producer.insert(o.as_str(), i);
+        }
+    }
+    let mut order: Vec<usize> = (0..g.nodes.len()).collect();
+    order.sort_by_key(|&i| (level[i], i));
+    for i in order {
+        let n = &g.nodes[i];
         if done[i] {
             continue;
         }
@@ -202,7 +218,49 @@ fn layers(g: &Graph) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     }
                 }
                 shape.insert(v.clone(), vec![nout, ho, wo]);
-                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual }));
+                // a global average pool fuses into the convolution before it
+                let mut gap = None;
+                if let Some(gi) = single_user(&v)
+                    && g.nodes[gi].is("GlobalAveragePool")
+                {
+                    done[gi] = true;
+                    let go = g.nodes[gi].outputs[0].clone();
+                    shape.insert(go.clone(), vec![nout, 1, 1]);
+                    gap = Some(go);
+                }
+                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual, gap }));
+            }
+            "Gemm" => {
+                // a fully connected layer on a one-pixel image: a 1x1 convolution
+                let x = n.inputs[0].clone();
+                let xs = shape.get(&x).cloned().with_context(|| format!("{}: input {x} is not an image we produce", n.name))?;
+                if xs[1] != 1 || xs[2] != 1 || n.float("alpha").unwrap_or(1.0) != 1.0 || n.float("beta").unwrap_or(1.0) != 1.0 {
+                    bail!("{}: only Gemm on one pixel with alpha = beta = 1", n.name);
+                }
+                if n.int("transA").unwrap_or(0) != 0 {
+                    bail!("{}: Gemm with transA", n.name);
+                }
+                let bt = g.konst(&n.inputs[1]).context("Gemm weights must be constant")?;
+                let bd = bt.to_f32().context("Gemm weights must be float")?;
+                let c = xs[0];
+                let trans_b = n.int("transB").unwrap_or(0) != 0;
+                let nout = if trans_b { bt.shape[0] } else { bt.shape[1] };
+                if bd.len() != nout * c {
+                    bail!("{}: Gemm weights of shape {:?} on {c} inputs", n.name, bt.shape);
+                }
+                let w: Vec<f32> = (0..nout * c).map(|i| if trans_b { bd[i] } else { bd[(i % c) * nout + i / c] }).collect();
+                let b = match n.inputs.get(2).filter(|v| !v.is_empty()) {
+                    Some(bn) => g.konst(bn).and_then(|t| t.to_f32()).context("Gemm bias must be constant")?,
+                    None => vec![0.0; nout],
+                };
+                if b.len() != nout {
+                    bail!("{}: Gemm bias of {} values for {nout} outputs", n.name, b.len());
+                }
+                let pre = n.outputs[0].clone();
+                let (act, v) = act_after(&pre, &mut done)?;
+                let spec = ConvSpec { c, n: nout, h: 1, w: 1, k: 1, s: 1, depthwise: false };
+                shape.insert(v.clone(), vec![nout, 1, 1]);
+                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual: None, gap: None }));
             }
             "MaxPool" | "AveragePool" => {
                 let x = n.inputs[0].clone();
@@ -224,13 +282,17 @@ fn layers(g: &Graph) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 shape.insert(o.clone(), vec![xs[0], ho, wo]);
                 out.push(Layer::Pool { x, out: o, kind, k, s, p });
             }
-            "Identity" => {
+            "Identity" | "Flatten" => {
                 let x = &n.inputs[0];
+                if n.is("Flatten") && shape.get(x).is_some_and(|s| s[1] != 1 || s[2] != 1) {
+                    bail!("{}: Flatten of an image of more than one pixel", n.name);
+                }
                 let xs = shape.get(x).cloned().context("Identity of an unknown value")?;
                 shape.insert(n.outputs[0].clone(), xs);
                 // alias: rename the producer's output
                 for l in out.iter_mut() {
                     match l {
+                        Layer::Conv(c) if c.gap.as_ref() == Some(x) => c.gap = Some(n.outputs[0].clone()),
                         Layer::Conv(c) if &c.out == x => c.out = n.outputs[0].clone(),
                         Layer::Pool { out: o, .. } if o == x => *o = n.outputs[0].clone(),
                         _ => {}
@@ -357,6 +419,7 @@ pub fn lower(model: &Path, samples: &[Vec<f32>]) -> Result<Compiled> {
                 if c.act.table() {
                     names.push(c.pre.clone());
                 }
+                names.extend(c.gap.clone());
             }
             Layer::Pool { out, .. } => names.push(out.clone()),
         }
@@ -439,13 +502,37 @@ pub fn lower(model: &Path, samples: &[Vec<f32>]) -> Result<Compiled> {
                         }
                     }
                 };
-                if last && res.is_some() {
-                    bail!("a residual addition in the last layer is not lowered yet");
+                if last && (res.is_some() || c.gap.is_some()) {
+                    bail!("a residual addition or an average pool in the last layer is not lowered yet");
                 }
                 let y = images.len();
-                images.push(Image { c: n, h: ho, w: wo, scale: s_out, zp: zp_out });
+                let (oh, ow) = if c.gap.is_some() { (1, 1) } else { (ho, wo) };
+                images.push(Image { c: n, h: oh, w: ow, scale: s_out, zp: zp_out });
                 id.insert(c.out.clone(), y);
-                ops.push(Op::Conv(Box::new(Conv { x: xi, y, spec: c.spec, q, scale, bias, act, residual: res.zip(m), int8_out: !last })));
+                let gap = c.gap.is_some();
+                ops.push(Op::Conv(Box::new(Conv {
+                    x: xi,
+                    y,
+                    spec: c.spec,
+                    q,
+                    scale,
+                    bias,
+                    act,
+                    residual: res.zip(m),
+                    int8_out: !last,
+                    gap,
+                })));
+                if let Some(go) = &c.gap {
+                    // the average keeps the convolution's quantization; requantize it to its own
+                    // (narrower) range, as DEEPX's compiler does [R]
+                    let (glo, ghi) = *r.get(go).with_context(|| format!("no range for {go}"))?;
+                    let (s2, zp2) = qparams(glo, ghi);
+                    let k = s_out / s2;
+                    let y2 = images.len();
+                    images.push(Image { c: n, h: 1, w: 1, scale: s2, zp: zp2 });
+                    id.insert(go.clone(), y2);
+                    ops.push(Op::Requant(Requant { x: y, y: y2, scale: r15(k), off: r15(zp2 - zp_out * k) }));
+                }
             }
             Layer::Pool { x, out, kind, k, s, p } => {
                 let xi = *id.get(&x).with_context(|| format!("{x} is not an image"))?;
