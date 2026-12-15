@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! A graph IR between the ONNX frontend and a target.
 //!
 //! Every ONNX node is kept as written (`Op::Onnx`: op type, inputs, outputs, attributes), with

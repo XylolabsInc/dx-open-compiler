@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Zero-duplication shared weight pool deduplicator across multiple DXNN graphs.
 
 use crate::format::{align_up, sha256_bytes};

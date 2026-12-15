@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Packed weights on M1A: 2, 4 or 6 bits per weight instead of 8.
 //!
 //! Bits 4-7 of the control words 125 (PE0) and 210 (PE1) of a command that fetches weights hold

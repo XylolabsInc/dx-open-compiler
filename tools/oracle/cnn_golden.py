@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Compare `dxcc cnn` with reference compiles of cnn_refs.py / vision_refs.py, command word by command word.
 
     python cnn_golden.py DXCC CASE_DIR... [-v]

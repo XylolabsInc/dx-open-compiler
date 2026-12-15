@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Reference compiles of small CNN graphs with DEEPX's DX-COM (black-box oracle, as vision_refs.py).
 
 Each case is a short chain of layers on an NCHW image, written in a small layer list, so one

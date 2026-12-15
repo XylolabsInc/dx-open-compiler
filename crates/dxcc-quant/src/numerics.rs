@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Number formats and the INT8 arithmetic of one linear layer.
 //!
 //! Constants in commands and in the weight prefix keep 15 mantissa bits (the low byte of the FP32

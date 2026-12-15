@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Convolutional graphs of several layers on M1A, and the host model of their arithmetic.
 //!
 //! A [`CnnGraph`] is a list of operations on images: convolutions (with an activation and an

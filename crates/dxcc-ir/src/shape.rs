@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Static shape inference for the ops the passes look at. Values whose shape cannot be worked
 //! out (unknown ops, data-dependent shapes) keep whatever shape the model declared, if any.
 

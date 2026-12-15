@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Convert existing `pack/ + graphs/` DX-M1 directory layouts into a single `.dxpack` bundle.
 
 use crate::bundle::{BuildReport, DxPackBuilder};

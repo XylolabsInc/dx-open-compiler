@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Named command fields for the M1A command format, as far as we understand them.
 //!
 //! Names are ours. Each entry says where the value lives and what it does in the commands we

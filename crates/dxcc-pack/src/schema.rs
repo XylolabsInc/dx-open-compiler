@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Schema definitions shared by `.dxnn` v9 `xylo_ext` and `.dxpack` (`DXPK` v1) bundles.
 
 use serde::{Deserialize, Serialize};

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """How much accuracy does an FFN lose when its intermediate stays on the NPU?
 
 Three treatments of h = silu(x Wg^T) * (x Wu^T) before the down projection Wd:

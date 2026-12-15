@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Per-group W8A8 quantizer ("plus"): smoothing and activation clip chosen on the true INT8 output
 //! error, then GPTQ with act-order on MSE-searched row scales and a bias correction.
 //!

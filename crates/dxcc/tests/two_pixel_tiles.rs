@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Linear layers over two pixels against our reference compiles of [1, K, 1, 2] inputs
 //! (tests/fixtures/graph/two_pixel_tiles.json: every nonzero word of every tile and store command,
 //! checksums aside, from tools/oracle/fusion_refs.py cases `pc_*_h1w2` and `plane_*_h1w2`).

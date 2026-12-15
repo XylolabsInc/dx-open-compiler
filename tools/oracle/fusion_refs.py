@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Reference compiles of small fused graphs with DEEPX's DX-COM (black-box oracle, as dxcom_refs.py).
 
 Each case is a 1x1 convolution (a linear layer on a 1x1 or 1x2 image) followed by elementwise

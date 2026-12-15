@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Library side of the `dxcc` command line: reading back compiled linear layers and simulating
 //! them on the host with the device's INT8 arithmetic, and storing a file's weights packed.
 

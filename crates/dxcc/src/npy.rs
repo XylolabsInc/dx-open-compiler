@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Minimal .npy reader and writer for little-endian float32 / float64 C-order arrays.
 
 use anyhow::{Context, Result, bail};

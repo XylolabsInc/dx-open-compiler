@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """LFM3 ShortConv operator as one DX-M1 graph with two-plane INT8 linear layers.
 
     in_proj -> [B C X];  bx = B * X;  conv = sum_t c_t s_t + c_6 bx;  z = C * conv;  y = out_proj(z)

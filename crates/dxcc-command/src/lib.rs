@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! NPU command stream ("rmap" section): fixed-size commands of little-endian 32-bit words.
 //!
 //! Every command we have seen is 240 words (960 bytes). Word 237 holds the XOR of words 0-236;

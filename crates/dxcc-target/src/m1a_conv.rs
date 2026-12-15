@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! One convolution layer on M1A: 1x1 and 3x3 kernels (padding k/2), stride 1 or 2, the output
 //! rows split evenly between the two processing elements, which share the weights.
 //!

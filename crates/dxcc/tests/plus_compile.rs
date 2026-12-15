@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! A graph compiled with the per-group quantizer, run through the silicon arithmetic model with
 //! the host-side scales applied, must follow the FP32 layer.
 
