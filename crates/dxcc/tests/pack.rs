@@ -113,3 +113,45 @@ fn packed_linear_layer_reads_back_as_its_int8_values() {
         assert_eq!(a.simulate(&x), b.simulate(&x));
     }
 }
+
+/// `DXCC_PACK_REF=INT8_DIR:PACKED_DIR[:BITS_MAP.json],...`: every INT8-stored graph in INT8_DIR with
+/// a packed counterpart of the same name in PACKED_DIR (packed by the Python packer, width per
+/// graph stem from BITS_MAP, `auto` otherwise) must come out of `dxcc pack` byte for byte, pass the
+/// checks and unpack to its input. Run on the 197 LFM3-1.7B graphs of ORIGINS.md S18 and S19.
+#[test]
+#[ignore = "needs DXCC_PACK_REF directories of real graphs"]
+fn graph_directories_match_the_python_packer() {
+    let spec = std::env::var("DXCC_PACK_REF").expect("DXCC_PACK_REF=INT8_DIR:PACKED_DIR[:BITS_MAP.json],...");
+    let mut pairs = 0;
+    for entry in spec.split(',') {
+        let parts: Vec<&str> = entry.split(':').collect();
+        let (int8_dir, packed_dir) = (PathBuf::from(parts[0]), PathBuf::from(parts[1]));
+        let map: serde_json::Value = match parts.get(2) {
+            Some(p) => serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap(),
+            None => serde_json::json!({}),
+        };
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&int8_dir).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == "dxnn")) {
+            let reference = packed_dir.join(f.file_name().unwrap());
+            if !reference.exists() {
+                continue;
+            }
+            let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
+            let widths = match map.get(&stem) {
+                Some(b) => dxcc::widths_from_json(&serde_json::json!({ "default": b })).unwrap(),
+                None => Widths::all(Width::Auto),
+            };
+            let input = std::fs::read(f).unwrap();
+            let mut d = Dxnn::from_bytes(&input).unwrap();
+            dxcc::pack_file(&mut d, &widths, true).unwrap();
+            assert!(d.to_bytes() == std::fs::read(&reference).unwrap(), "{}: differs from {}", f.display(), reference.display());
+            assert!(passes_checks(&d), "{}", f.display());
+            dxcc::unpack_file(&mut d).unwrap();
+            assert!(d.to_bytes() == input, "{}: does not unpack to its input", f.display());
+            pairs += 1;
+        }
+    }
+    assert!(pairs > 0, "no graph pairs under {spec}");
+    eprintln!("{pairs} graphs identical to the Python packer's");
+}
