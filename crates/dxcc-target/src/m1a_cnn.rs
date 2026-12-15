@@ -35,9 +35,28 @@ pub fn r15(x: f32) -> f32 {
     f32::from_bits(((u + 0x7F + ((u >> 8) & 1)) & 0xFFFF_FF00) as u32)
 }
 
+/// Round an exact value to 15 mantissa bits, ties to even. The device rounds the exact result of
+/// each FP24 multiply and add once (silicon, FORMAT.md section 4d); rounding an f32 result again
+/// would round twice and miss by one FP24 step where the f32 rounding lands on a tie.
+pub fn r24(x: f64) -> f32 {
+    let u = x.to_bits();
+    let lsb = (u >> 37) & 1;
+    f64::from_bits((u + (1u64 << 36) - 1 + lsb) & !((1u64 << 37) - 1)) as f32
+}
+
+/// FP24 product of two FP24 values, rounded once.
+pub fn mul24(a: f32, b: f32) -> f32 {
+    r24(a as f64 * b as f64)
+}
+
+/// FP24 sum of two FP24 values, rounded once.
+pub fn add24(a: f32, b: f32) -> f32 {
+    r24(a as f64 + b as f64)
+}
+
 /// The device's input conversion of one value (FORMAT.md section 2.1).
 pub fn quantize_input(x: f32, inv: f32, off: f32) -> i8 {
-    r15(r15(t15(x) * inv) + off).round_ties_even().clamp(-128.0, 127.0) as i8
+    add24(mul24(t15(x), t15(inv)), t15(off)).round_ties_even().clamp(-128.0, 127.0) as i8
 }
 
 fn unsupported<T>(what: impl Into<String>) -> Result<T, TargetError> {
@@ -45,13 +64,18 @@ fn unsupported<T>(what: impl Into<String>) -> Result<T, TargetError> {
 }
 
 /// An image tensor of the graph. INT8 images carry their quantization: real = (code - zp) * scale.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Image {
     pub c: usize,
     pub h: usize,
     pub w: usize,
     pub scale: f32,
     pub zp: f32,
+    /// Stored inside another image, this many 64-byte units from its start: a part of a
+    /// concatenation (whole 64-channel blocks of the same size), or a tensor in a byte input.
+    pub parent: Option<(usize, u32)>,
+    /// An FP32 result `[h w][lanes]` (a graph output) instead of INT8 blocks.
+    pub fp32: bool,
 }
 
 impl Image {
@@ -62,9 +86,9 @@ impl Image {
     pub fn pixels(&self) -> usize {
         self.h * self.w
     }
-    /// INT8 size in 64-byte units.
+    /// Size in 64-byte units: INT8 blocks, or FP32 rows of whole 64-channel groups.
     pub fn units(&self) -> u32 {
-        (self.cp() / LANES * self.pixels()) as u32
+        if self.fp32 { (self.pixels() * self.cp() * 4 / 64) as u32 } else { (self.cp() / LANES * self.pixels()) as u32 }
     }
     /// The code the device pads this image with.
     pub fn pad_code(&self) -> i8 {
@@ -118,26 +142,37 @@ pub struct Pool {
     pub p: usize,
 }
 
+/// Nearest-neighbour upsampling by two (ONNX Resize nearest, scale 2): a class `0x808` command
+/// with a 2x2 window and stride 2 that requantizes with scale 1 [R].
+#[derive(Clone, Debug)]
+pub struct Resize {
+    pub x: usize,
+    pub y: usize,
+}
+
 #[derive(Clone, Debug)]
 pub enum Op {
     Conv(Box<Conv>),
     Pool(Pool),
     Requant(Requant),
+    Resize(Resize),
 }
 
 impl Op {
-    fn output(&self) -> usize {
+    pub fn output(&self) -> usize {
         match self {
             Op::Conv(c) => c.y,
             Op::Pool(p) => p.y,
             Op::Requant(r) => r.y,
+            Op::Resize(r) => r.y,
         }
     }
-    fn inputs(&self) -> Vec<usize> {
+    pub fn inputs(&self) -> Vec<usize> {
         match self {
             Op::Conv(c) => std::iter::once(c.x).chain(c.residual.map(|r| r.0)).collect(),
             Op::Pool(p) => vec![p.x],
             Op::Requant(r) => vec![r.x],
+            Op::Resize(r) => vec![r.x],
         }
     }
 }
@@ -152,37 +187,123 @@ pub struct CnnGraph {
     /// The input is a packed uint8 RGB image `[H][W][3]` (image 0 has 3 channels): the device
     /// converts its bytes with (inv, off) and formats it to one pixel per 64 bytes [R].
     pub rgb: bool,
+    /// The input is a flat byte region (image 0: 64 channels, one row of `w` 64-byte units) that
+    /// the device converts to codes `u - 128` in place; the tensors read from it are images
+    /// stored inside image 0 (codes of another graph, passed through the host).
+    pub bytes_in: bool,
+    /// Images written at the start of the OUTPUT region in this order, read back as one FP32
+    /// `[1, words]` output (INT8 images as their bytes); empty: the last convolution's FP32
+    /// result as an NCHW output.
+    pub outputs: Vec<usize>,
 }
 
 impl CnnGraph {
     pub fn output(&self) -> &Image {
         &self.images[self.ops.last().map_or(0, Op::output)]
     }
-    fn check(&self) -> Result<(), TargetError> {
-        let Some(Op::Conv(last)) = self.ops.last() else {
-            return unsupported("graphs that do not end with a convolution");
-        };
-        if last.int8_out || last.spec.n < LANES {
-            return unsupported("a last convolution with an INT8 result or fewer than 64 outputs");
+    /// The image that stores image i (itself unless it is part of another).
+    pub fn root(&self, mut i: usize) -> usize {
+        while let Some((p, _)) = self.images[i].parent {
+            i = p;
         }
+        i
+    }
+    /// Images stored directly inside image i.
+    pub fn children(&self, i: usize) -> Vec<usize> {
+        (0..self.images.len()).filter(|&j| self.images[j].parent.map(|p| p.0) == Some(i)).collect()
+    }
+    /// Units from the start of the root image to image i.
+    fn offset(&self, mut i: usize) -> u32 {
+        let mut o = 0;
+        while let Some((p, u)) = self.images[i].parent {
+            o += u;
+            i = p;
+        }
+        o
+    }
+    /// Images whose codes come from the input (image 0, or the parts of a byte input that no
+    /// operation writes).
+    fn input_leaves(&self) -> Vec<usize> {
+        if !self.bytes_in {
+            return vec![0];
+        }
+        let written: Vec<usize> = self.ops.iter().map(Op::output).collect();
+        (1..self.images.len()).filter(|&i| self.root(i) == 0 && self.children(i).is_empty() && !written.contains(&i)).collect()
+    }
+    fn check(&self) -> Result<(), TargetError> {
+        if self.outputs.is_empty() {
+            let Some(Op::Conv(last)) = self.ops.last() else {
+                return unsupported("graphs that do not end with a convolution");
+            };
+            if last.int8_out || last.spec.n < LANES {
+                return unsupported("a last convolution with an INT8 result or fewer than 64 outputs");
+            }
+        }
+        for &o in &self.outputs {
+            if self.images.get(o).is_none_or(|im| im.parent.is_some()) {
+                return Err(TargetError::Invalid(format!("output image {o} is missing or part of another image")));
+            }
+        }
+        for (i, im) in self.images.iter().enumerate() {
+            if let Some((p, u)) = im.parent {
+                let pi = &self.images[p];
+                let fits = if p == 0 && self.bytes_in {
+                    u + im.units() <= pi.units()
+                } else {
+                    (pi.h, pi.w) == (im.h, im.w) && (u as usize).is_multiple_of(im.pixels().max(1)) && u + im.units() <= pi.units()
+                };
+                let mut depth = 0;
+                let mut j = i;
+                while let Some((q, _)) = self.images[j].parent {
+                    j = q;
+                    depth += 1;
+                    if depth > self.images.len() {
+                        return Err(TargetError::Invalid(format!("image {i} is stored inside itself")));
+                    }
+                }
+                if !fits || im.fp32 || pi.fp32 {
+                    return Err(TargetError::Invalid(format!("image {i} does not fit image {p} at {u}")));
+                }
+            }
+        }
+        // an image is written when every image stored inside it is
         let mut written = vec![false; self.images.len()];
-        written[0] = true;
+        for i in self.input_leaves() {
+            written[i] = true;
+        }
+        let ready = |w: &Vec<bool>, x: usize| -> bool {
+            let mut stack = vec![x];
+            while let Some(i) = stack.pop() {
+                let ch = self.children(i);
+                if ch.is_empty() {
+                    if !w[i] {
+                        return false;
+                    }
+                } else {
+                    stack.extend(ch);
+                }
+            }
+            true
+        };
         for (i, op) in self.ops.iter().enumerate() {
             for x in op.inputs() {
-                if !written.get(x).copied().unwrap_or(false) {
+                if x >= written.len() || !ready(&written, x) {
                     return Err(TargetError::Invalid(format!("op {i} reads image {x} before it is written")));
                 }
             }
             let y = op.output();
-            if y >= written.len() || written[y] {
-                return Err(TargetError::Invalid(format!("op {i} writes image {y} twice or out of range")));
+            if y >= written.len() || written[y] || !self.children(y).is_empty() {
+                return Err(TargetError::Invalid(format!("op {i} writes image {y} twice, out of range or as a whole")));
             }
             written[y] = true;
-            if let Op::Conv(c) = op
-                && i + 1 < self.ops.len()
-                && !c.int8_out
-            {
-                return unsupported("FP32 results inside the graph");
+            if let Op::Conv(c) = op {
+                let out = if self.outputs.is_empty() { i + 1 == self.ops.len() } else { self.outputs.contains(&y) };
+                if !c.int8_out && !out {
+                    return unsupported("FP32 results that are not graph outputs");
+                }
+                if c.int8_out == self.images[y].fp32 && !(self.outputs.is_empty() && !c.int8_out) {
+                    return Err(TargetError::Invalid(format!("image {y}: FP32 flag and the convolution's result differ")));
+                }
             }
         }
         Ok(())
@@ -359,6 +480,80 @@ fn pool_store(pp: &PoolPlan, layer: u32, out_at: u32) -> Command {
     x
 }
 
+/// Plan of a nearest x2 upsampling: each PE upsamples half of the input rows in one command.
+pub fn resize_plan(x: &Image) -> Result<PoolPlan, TargetError> {
+    let (h, w, cp) = (x.h, x.w, x.cp());
+    if h < 2 || !h.is_multiple_of(2) {
+        return unsupported("upsampling an odd number of rows");
+    }
+    let half = h / 2;
+    let ib = crate::m1a::banks(half * w * cp) as u32;
+    let ob = crate::m1a::banks(4 * half * w * cp) as u32;
+    if 2 * (ib + ob) > SRAM_BANKS as u32 {
+        return unsupported("upsampling an image too large for one command");
+    }
+    Ok(PoolPlan {
+        cp,
+        h,
+        w,
+        ho: 2 * h,
+        wo: 2 * w,
+        out_rows: [(0, h), (h, 2 * h)],
+        in_rows: [(0, half), (half, h)],
+        banks: [0, ib, ib + ob, 2 * ib + ob],
+    })
+}
+
+/// One nearest x2 upsampling command: class `0x808`, word 1 `0x2040_2080`, word 13 `0x188` with
+/// scale 1 (words 17 and 21) and offset 0 (16 and 18), a 2x2 window of stride 2 over the output
+/// rows (words 95-99), and the input rows of each PE as a pooling's [R].
+pub fn resize_command(rp: &PoolPlan, layer: u32, in_at: u32) -> Command {
+    let mut x = Command::default();
+    let cp = rp.cp as u32;
+    let blocks = cp / LANES as u32;
+    x.set(0, CLS_CONV_INT8);
+    x.set(1, 0x2040_2080);
+    x.set_halves(2, layer, 0);
+    x.set(13, 0x188);
+    x.set(14, 0x7F);
+    x.set(15, 0xFFFF_FF80);
+    x.set_f32(17, 1.0);
+    x.set_f32(21, 1.0);
+    let [i0, o0, i1, o1] = rp.banks;
+    x.set(120, 0x3F00_3F00 | (o0 << 16) | i0);
+    x.set(205, 0x3F00_3F00 | (o1 << 16) | i1);
+    x.set(125, 1);
+    x.set(210, 1);
+    for pe in 0..2 {
+        let o = 85 * pe;
+        let (a, b) = rp.out_rows[pe];
+        let (ra, rb) = rp.in_rows[pe];
+        let rows = (b - a) as u32;
+        let px = rows * rp.wo as u32;
+        let inpx = ((rb - ra) * rp.w) as u32;
+        x.set(83 + o, px * 64);
+        x.set(92 + o, 0x8001_0001);
+        x.set(94 + o, (cp << 16) | cp);
+        x.set(95 + o, (rows << 16) | rp.wo as u32);
+        x.set(96 + o, px);
+        x.set(97 + o, (cp << 16) | rows);
+        x.set(98 + o, ((rp.wo as u32) << 16) | cp);
+        x.set(99 + o, (cp << 16) | (2 << 11) | (2 << 6));
+        x.set(101 + o, 0x42);
+        x.set(102 + o, 0x41_0000);
+        x.set(113 + o, 0x2000_0000);
+        x.set(116 + o, px * blocks);
+        x.set(118 + o, 0x1E00);
+        x.set(119 + o, (1u32 << 30) / rp.wo as u32 + 1);
+        x.set(134 + o, 0xC000_0000 | (blocks << 16) | inpx);
+        x.set(135 + o, if blocks > 1 { (rp.h * rp.w) as u32 } else { inpx });
+        x.set(136 + o, in_at + (ra * rp.w) as u32);
+        x.set(137 + o, inpx);
+        x.set(138 + o, sram(if pe == 0 { i0 } else { i1 }));
+    }
+    x
+}
+
 /// The requantization of a one-pixel INT8 image of `cp` stored channels [R].
 pub fn requant_command(cp: usize, layer: u32, in_at: u32, scale: f32, off: f32) -> Command {
     let (c, u) = (cp as u32, (cp / LANES) as u32);
@@ -434,16 +629,9 @@ fn rgb_rows(w: usize, h: usize, per_px: usize, limit: usize) -> Result<usize, Ta
     if r == 0 { unsupported("packed RGB rows that do not fill 64-byte units") } else { Ok(r) }
 }
 
-/// The commands of a packed RGB input [R]: byte conversion of row groups (class `0x808`, word 13
-/// `0x88`, one PE, layer 0) into a packed INT8 copy in the OUTPUT region, then the formatter
-/// (class `0x8`, word 81 `0x8000_0000`, layer 1) that writes one pixel per 64 bytes at `img_at`.
-fn rgb_input(cmds: &mut Vec<Command>, arena: &mut Arena, x0: &Image, img_at: u32, inv: f32, off: f32) -> Result<(), TargetError> {
-    let (h, w) = (x0.h, x0.w);
-    if !(3 * h * w).is_multiple_of(LANES) {
-        return unsupported("a packed RGB image whose bytes do not fill 64-byte units");
-    }
-    let packed = (3 * h * w / LANES) as u32;
-    let packed_at = arena.alloc(packed);
+/// Conversion of packed bytes (rows of `w` three-byte pixels) to INT8 codes `u x inv + off` in
+/// row groups (class `0x808`, word 13 `0x88`, one PE, layer 0), stored at `dst` [R] [S].
+fn byte_convert(cmds: &mut Vec<Command>, h: usize, w: usize, dst: u32, inv: f32, off: f32) -> Result<(), TargetError> {
     let bank = crate::m1a::BANK_BYTES;
     // conversion: in and out of 3 bytes per pixel, four banks each
     let rc = rgb_rows(w, h, 3, 4 * bank)?;
@@ -498,7 +686,7 @@ fn rgb_input(cmds: &mut Vec<Command>, arena: &mut Arena, x0: &Image, img_at: u32
             (125, 2),
             (139, 0x4001_0000 | u),
             (140, u),
-            (141, packed_at + (3 * a * w / LANES) as u32),
+            (141, dst + (3 * a * w / LANES) as u32),
             (142, u),
             (143, sram(inb)),
             (205, 0x3F3F_3F3F),
@@ -508,6 +696,21 @@ fn rgb_input(cmds: &mut Vec<Command>, arena: &mut Arena, x0: &Image, img_at: u32
         cmds.push(st);
         a += r;
     }
+    Ok(())
+}
+
+/// The commands of a packed RGB input [R]: byte conversion of row groups (class `0x808`, word 13
+/// `0x88`, one PE, layer 0) into a packed INT8 copy in the OUTPUT region, then the formatter
+/// (class `0x8`, word 81 `0x8000_0000`, layer 1) that writes one pixel per 64 bytes at `img_at`.
+fn rgb_input(cmds: &mut Vec<Command>, arena: &mut Arena, x0: &Image, img_at: u32, inv: f32, off: f32) -> Result<(), TargetError> {
+    let (h, w) = (x0.h, x0.w);
+    if !(3 * h * w).is_multiple_of(LANES) {
+        return unsupported("a packed RGB image whose bytes do not fill 64-byte units");
+    }
+    let packed = (3 * h * w / LANES) as u32;
+    let packed_at = arena.alloc(packed);
+    byte_convert(cmds, h, w, packed_at, inv, off)?;
+    let bank = crate::m1a::BANK_BYTES;
     // formatter: 3 bytes in, 64 out per pixel, at most four banks of output
     let rf = rgb_rows(w, h, 64, 4 * bank)?;
     let mut a = 0;
@@ -605,58 +808,104 @@ impl Arena {
 
 /// The command stream, weight section and memory map of a graph.
 pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
+    compile_with(g, false).map(|(n, _)| n)
+}
+
+/// The graph and each image's place in 64-byte units of the OUTPUT region.
+pub fn compile_placed(g: &CnnGraph) -> Result<(NpuGraph, Vec<u32>), TargetError> {
+    compile_with(g, false)
+}
+
+/// A graph for comparing every intermediate image with the host model on the device: no image
+/// reuses another's place, and the output is the whole OUTPUT region as `[1, units x 16]` FP32
+/// words. Returns the graph and each image's place in 64-byte units.
+pub fn compile_probe(g: &CnnGraph) -> Result<(NpuGraph, Vec<u32>), TargetError> {
+    compile_with(g, true)
+}
+
+fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), TargetError> {
     g.check()?;
     let out_c = g.output().c;
     // an FP32 result whose last 64-channel group is partial computes whole groups (zero weights,
     // scale and bias); the output keeps its channel count with rows of whole groups
-    let padded;
-    let g = match g.ops.last() {
-        Some(Op::Conv(c)) if !c.int8_out && c.spec.n % LANES != 0 => {
-            let mut p = g.clone();
+    let mut padded = g.clone();
+    for op in &padded.ops {
+        if let Op::Conv(c) = op
+            && !c.int8_out
+        {
+            padded.images[c.y].fp32 = true;
+        }
+    }
+    for (i, op) in padded.ops.iter_mut().enumerate() {
+        if let Op::Conv(c) = op
+            && !c.int8_out
+            && !c.spec.n.is_multiple_of(LANES)
+            && (i + 1 == g.ops.len() || g.outputs.contains(&c.y))
+        {
             let np = c.spec.n.next_multiple_of(LANES);
             let row = c.q.len() / c.spec.n;
-            if let Some(Op::Conv(pc)) = p.ops.last_mut() {
-                pc.spec.n = np;
-                pc.q.resize(np * row, 0);
-                pc.scale.resize(np, 0.0);
-                pc.bias.resize(np, 0.0);
-            }
-            p.images[c.y].c = np;
-            padded = p;
-            &padded
+            c.spec.n = np;
+            c.q.resize(np * row, 0);
+            c.scale.resize(np, 0.0);
+            c.bias.resize(np, 0.0);
+            padded.images[c.y].c = np;
         }
-        _ => g,
-    };
-    let x0 = &g.images[0];
-    let first = match &g.ops[0] {
-        Op::Conv(c) => c.spec,
-        _ => return unsupported("graphs that start with pooling"),
-    };
-    if first.c != x0.c || first.h != x0.h || first.w != x0.w {
-        return Err(TargetError::Invalid("the first convolution must read the input image".into()));
     }
-    let in_plan = if g.rgb { m1a_conv::input_plan(LANES, x0.h, x0.w)? } else { m1a_conv::input_plan(x0.c, x0.h, x0.w)? };
+    let g = &padded;
+    let x0 = &g.images[0];
+    if !g.bytes_in {
+        let first = match &g.ops[0] {
+            Op::Conv(c) => c.spec,
+            _ => return unsupported("graphs that start with pooling"),
+        };
+        if first.c != x0.c || first.h != x0.h || first.w != x0.w {
+            return Err(TargetError::Invalid("the first convolution must read the input image".into()));
+        }
+    }
+    let in_plan = if g.rgb || g.bytes_in { m1a_conv::input_plan(LANES, x0.h, x0.w)? } else { m1a_conv::input_plan(x0.c, x0.h, x0.w)? };
     let plans: Vec<Option<Vec<ConvPlan>>> = g
         .ops
         .iter()
         .map(|op| match op {
             Op::Conv(c) => conv_steps_gap(c.spec, c.residual.is_some(), c.int8_out, c.gap).map(Some),
-            Op::Pool(_) | Op::Requant(_) => Ok(None),
+            Op::Pool(_) | Op::Requant(_) | Op::Resize(_) => Ok(None),
         })
         .collect::<Result<_, _>>()?;
-    // last use of every image
-    let mut last = vec![0usize; g.images.len()];
+    // each stored image (a root) lives from the first operation that writes a part of it to the
+    // last that reads a part of it; the outputs come first in the region and stay
+    let n_img = g.images.len();
+    let roots: Vec<usize> = (0..n_img).map(|i| g.root(i)).collect();
+    let mut first_write = vec![usize::MAX; n_img];
+    let mut last = vec![0usize; n_img];
     for (i, op) in g.ops.iter().enumerate() {
         for x in op.inputs() {
-            last[x] = i;
+            last[roots[x]] = i;
         }
+        let r = roots[op.output()];
+        first_write[r] = first_write[r].min(i);
     }
-    let out = g.output();
-    let lanes_out = ceil_div(out.c, LANES) * LANES;
-    let out_units = (out.pixels() * lanes_out * 4 / 64) as u32;
-    let mut arena = Arena { free: Vec::new(), top: out_units };
-    let mut at = vec![0u32; g.images.len()];
+    let outputs: Vec<usize> = if g.outputs.is_empty() { vec![g.ops.last().map_or(0, Op::output)] } else { g.outputs.clone() };
+    let mut at = vec![0u32; n_img];
+    let mut placed = vec![false; n_img];
+    let mut top = 0u32;
+    for &o in &outputs {
+        at[o] = top;
+        placed[o] = true;
+        top += g.images[o].units();
+    }
+    let out_units = top;
+    let mut arena = Arena { free: Vec::new(), top };
+    // the place of every image stored inside root r
+    let place_parts = |at: &mut Vec<u32>, r: usize| {
+        for i in 0..n_img {
+            if roots[i] == r && i != r {
+                at[i] = at[r] + g.offset(i);
+            }
+        }
+    };
     at[0] = arena.alloc(x0.units());
+    placed[0] = true;
+    place_parts(&mut at, 0);
     // weight section: every scale, then every bias, then every layer's weights
     let convs: Vec<&Conv> = g.ops.iter().filter_map(|o| if let Op::Conv(c) = o { Some(&**c) } else { None }).collect();
     let padded = |n: usize| ceil_div(n, 16) * 16;
@@ -686,7 +935,10 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
     }
     let mut cmds = Vec::new();
     let passes = input_passes(x0.c, x0.h, x0.w);
-    if g.rgb {
+    if g.bytes_in {
+        // the bytes as rows of 64 three-byte pixels, converted in place
+        byte_convert(&mut cmds, x0.w / 3, 64, at[0], g.inv, g.off)?;
+    } else if g.rgb {
         rgb_input(&mut cmds, &mut arena, x0, at[0], g.inv, g.off)?;
     } else if passes.len() == 1 {
         cmds.push(input_convert(&in_plan, g.inv, g.off));
@@ -706,8 +958,12 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
     for (i, op) in g.ops.iter().enumerate() {
         let y = op.output();
         let img = &g.images[y];
-        let is_last = i + 1 == g.ops.len();
-        at[y] = if is_last { 0 } else { arena.alloc(img.units()) };
+        let ry = roots[y];
+        if !placed[ry] {
+            at[ry] = arena.alloc(g.images[ry].units());
+            placed[ry] = true;
+            place_parts(&mut at, ry);
+        }
         match op {
             Op::Conv(c) => {
                 let steps = plans[i].as_ref().unwrap();
@@ -769,11 +1025,37 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
                 cmds.push(requant_command(sx.cp(), layer, at[r.x], r.scale, r.off));
                 cmds.push(requant_store(sx.cp(), layer, at[y]));
             }
+            Op::Resize(r) => {
+                let sx = &g.images[r.x];
+                if (img.c, img.h, img.w) != (sx.c, 2 * sx.h, 2 * sx.w) {
+                    return Err(TargetError::Invalid(format!("resize {sx:?} -> {img:?}")));
+                }
+                let rp = resize_plan(sx)?;
+                cmds.push(resize_command(&rp, layer, at[r.x]));
+                cmds.push(pool_store(&rp, layer, at[y]));
+            }
+        }
+        // a part of a concatenation: its store gives the channels from the part's first one to
+        // the end of the whole image (word 94, PE1 179) [R]
+        if let Some((pi, u)) = img.parent
+            && !(g.bytes_in && pi == 0)
+            && let Some(st) = cmds.last_mut()
+        {
+            let first = u as usize / img.pixels().max(1) * LANES;
+            let cp = ((g.images[pi].cp() - first) as u32) << 16;
+            for w in [94, 179] {
+                if st.get(w) != 0 {
+                    st.set(w, cp);
+                }
+            }
         }
         layer += 1;
-        for x in op.inputs() {
-            if last[x] == i && x != y {
-                arena.release(at[x], g.images[x].units());
+        let mut done: Vec<usize> = op.inputs().iter().map(|&x| roots[x]).collect();
+        done.sort_unstable();
+        done.dedup();
+        for r in done {
+            if !keep && last[r] == i && r != ry && !outputs.contains(&r) && placed[r] {
+                arena.release(at[r], g.images[r].units());
             }
         }
     }
@@ -783,28 +1065,28 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
     }
     let rmap = encode(&mut cmds, false);
     let n_cmds = cmds.len();
-    let input_bytes = if g.rgb { 3 * x0.pixels() } else { 4 * x0.pixels() * x0.cp() };
-    let _ = SRAM_BANKS;
-    Ok(NpuGraph {
-        memory: vec![
-            MemRegion { name: "RMAP", size: rmap.len() },
-            MemRegion { name: "WEIGHT", size: wsec.len() },
-            MemRegion { name: "INPUT", size: input_bytes },
-            MemRegion { name: "OUTPUT", size: arena.top as usize * 64 },
-            MemRegion { name: "TEMP", size: 0 },
-        ],
-        commands: n_cmds,
-        layers: layer as usize,
-        input: TensorLayout {
-            shape_encoded: vec![1, x0.h, x0.w, x0.c],
-            align_unit: 64,
-            transpose: if g.rgb { None } else { Some("CHANNEL_FIRST_TO_LAST") },
-            size: input_bytes,
-            name_encoded: "%arg0",
-            region: "INPUT",
-            formatted: if g.rgb { crate::PACKED_RGB } else { None },
-        },
-        output: TensorLayout {
+    let input_bytes = if g.bytes_in {
+        64 * x0.w
+    } else if g.rgb {
+        3 * x0.pixels()
+    } else {
+        4 * x0.pixels() * x0.cp()
+    };
+    let region = arena.top as usize * 64;
+    let out = g.output();
+    let output = if keep || !g.outputs.is_empty() {
+        let size = if keep { region } else { out_units as usize * 64 };
+        TensorLayout {
+            shape_encoded: vec![1, size / 4],
+            align_unit: 16,
+            transpose: None,
+            size,
+            name_encoded: "%9",
+            region: "OUTPUT",
+            formatted: None,
+        }
+    } else {
+        TensorLayout {
             shape_encoded: vec![1, out.h, out.w, out_c],
             align_unit: if out_c <= LANES { 16 } else { 64 },
             transpose: Some("CHANNEL_LAST_TO_FIRST"),
@@ -812,11 +1094,33 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
             name_encoded: "%9",
             region: "OUTPUT",
             formatted: None,
+        }
+    };
+    let graph = NpuGraph {
+        memory: vec![
+            MemRegion { name: "RMAP", size: rmap.len() },
+            MemRegion { name: "WEIGHT", size: wsec.len() },
+            MemRegion { name: "INPUT", size: input_bytes },
+            MemRegion { name: "OUTPUT", size: region },
+            MemRegion { name: "TEMP", size: 0 },
+        ],
+        commands: n_cmds,
+        layers: layer as usize,
+        input: TensorLayout {
+            shape_encoded: if g.bytes_in { vec![1, x0.w / 3, 64, 3] } else { vec![1, x0.h, x0.w, x0.c] },
+            align_unit: 64,
+            transpose: if g.rgb || g.bytes_in { None } else { Some("CHANNEL_FIRST_TO_LAST") },
+            size: input_bytes,
+            name_encoded: "%arg0",
+            region: "INPUT",
+            formatted: if g.rgb || g.bytes_in { crate::PACKED_RGB } else { None },
         },
+        output,
         rmap,
         weight: wsec,
         own_lowering: None,
-    })
+    };
+    Ok((graph, at))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -833,7 +1137,7 @@ pub struct Codes {
 
 fn pwl(t: &Pwl, x: f32) -> f32 {
     let seg = t.breaks.iter().take_while(|&&b| b <= x).count();
-    r15(r15(t15(t.slope[seg]) * x) + t15(t.icpt[seg]))
+    add24(mul24(t15(t.slope[seg]), x), t15(t.icpt[seg]))
 }
 
 /// The device's arithmetic for one convolution: returns codes (INT8 result) or FP32 `[h][w][n]`.
@@ -867,10 +1171,10 @@ pub fn conv_host(c: &Conv, x: &Codes, pad: i8, residual: Option<&Codes>) -> (Opt
                         }
                     }
                 }
-                let mut y = r15(r15(t15(c.scale[o]) * r15(acc as f32)) + t15(c.bias[o]));
+                let mut y = add24(mul24(t15(c.scale[o]), r24(acc as f64)), t15(c.bias[o]));
                 if let (Some(r), Some((_, m))) = (residual, c.residual) {
                     let rv = r.v[(oy * wo + ox) * n + o] as f32;
-                    y = r15(y + r15(t15(m) * rv));
+                    y = add24(y, mul24(t15(m), rv));
                 }
                 y = match &c.act {
                     ConvAct::None => y,
@@ -909,9 +1213,9 @@ fn average(x: &Codes) -> Codes {
     Codes { h: 1, w: 1, c: x.c, v }
 }
 
-/// The device's requantization of codes: `r15(r15(code x scale) + off)` rounded half to even.
+/// The device's requantization of codes: `code x scale + off` in FP24, rounded half to even.
 pub fn requant_host(r: &Requant, x: &Codes) -> Codes {
-    let v = x.v.iter().map(|&c| r15(r15(c as f32 * t15(r.scale)) + t15(r.off)).round_ties_even().clamp(-128.0, 127.0) as i8).collect();
+    let v = x.v.iter().map(|&c| add24(mul24(c as f32, t15(r.scale)), t15(r.off)).round_ties_even().clamp(-128.0, 127.0) as i8).collect();
     Codes { v, ..x.clone() }
 }
 
@@ -948,58 +1252,143 @@ pub fn pool_host(p: &Pool, x: &Codes, pad: i8) -> Codes {
 
 /// Host model of the whole graph on one NCHW FP32 input; returns the NCHW FP32 output.
 pub fn emulate(g: &CnnGraph, x: &[f32]) -> Result<Vec<f32>, TargetError> {
+    emulate_trace(g, x).map(|t| t.out)
+}
+
+/// Every image of one host-model run: the codes of each INT8 image and, for each convolution's
+/// result, its values before rounding (`[h][w][n]`, before a fused average).
+#[derive(Clone, Debug)]
+pub struct Trace {
+    pub codes: Vec<Option<Codes>>,
+    pub pre: Vec<Option<Vec<f32>>>,
+    /// FP32 results of graph outputs (`[h w][n]`), when the graph lists its outputs
+    pub fp32: Vec<Option<Vec<f32>>>,
+    /// the NCHW FP32 output
+    pub out: Vec<f32>,
+}
+
+pub fn emulate_trace(g: &CnnGraph, x: &[f32]) -> Result<Trace, TargetError> {
     g.check()?;
     let x0 = &g.images[0];
-    if x.len() != x0.c * x0.pixels() {
-        return Err(TargetError::Invalid(format!("input of {} values, expected {}", x.len(), x0.c * x0.pixels())));
-    }
-    let mut v = vec![0i8; x.len()];
-    if g.rgb {
-        // packed [H][W][3] bytes (given as floats), converted byte by byte
-        for (c, &u) in v.iter_mut().zip(x) {
-            *c = quantize_input(u, g.inv, g.off);
+    let n_img = g.images.len();
+    let mut codes: Vec<Option<Codes>> = vec![None; n_img];
+    let mut pre: Vec<Option<Vec<f32>>> = vec![None; n_img];
+    let mut fp32: Vec<Option<Vec<f32>>> = vec![None; n_img];
+    if g.bytes_in {
+        // a flat byte region; the tensors in it are INT8 blocks at their places
+        if x.len() != 64 * x0.w {
+            return Err(TargetError::Invalid(format!("input of {} bytes, expected {}", x.len(), 64 * x0.w)));
+        }
+        let b: Vec<i8> = x.iter().map(|&u| quantize_input(u, g.inv, g.off)).collect();
+        for i in g.input_leaves() {
+            codes[i] = Some(from_blocks(&b[g.offset(i) as usize * 64..], &g.images[i]));
         }
     } else {
-        for ch in 0..x0.c {
-            for p in 0..x0.pixels() {
-                v[p * x0.c + ch] = quantize_input(x[ch * x0.pixels() + p], g.inv, g.off);
+        if x.len() != x0.c * x0.pixels() {
+            return Err(TargetError::Invalid(format!("input of {} values, expected {}", x.len(), x0.c * x0.pixels())));
+        }
+        let mut v = vec![0i8; x.len()];
+        if g.rgb {
+            // packed [H][W][3] bytes (given as floats), converted byte by byte
+            for (c, &u) in v.iter_mut().zip(x) {
+                *c = quantize_input(u, g.inv, g.off);
+            }
+        } else {
+            for ch in 0..x0.c {
+                for p in 0..x0.pixels() {
+                    v[p * x0.c + ch] = quantize_input(x[ch * x0.pixels() + p], g.inv, g.off);
+                }
             }
         }
+        codes[0] = Some(Codes { h: x0.h, w: x0.w, c: x0.c, v });
     }
-    let mut codes: Vec<Option<Codes>> = vec![None; g.images.len()];
-    codes[0] = Some(Codes { h: x0.h, w: x0.w, c: x0.c, v });
     let mut out = Vec::new();
-    for op in &g.ops {
+    for (i, op) in g.ops.iter().enumerate() {
         match op {
             Op::Conv(c) => {
-                let xin = codes[c.x].as_ref().unwrap();
-                let res = c.residual.map(|(r, _)| codes[r].as_ref().unwrap());
-                let (q, f) = conv_host(c, xin, g.images[c.x].pad_code(), res);
+                let xin = gather(g, &codes, c.x);
+                let res = c.residual.map(|(r, _)| gather(g, &codes, r));
+                let (q, f) = conv_host(c, &xin, g.images[c.x].pad_code(), res.as_ref());
                 if c.int8_out {
                     codes[c.y] = q;
-                } else {
+                    pre[c.y] = Some(f);
+                } else if g.outputs.is_empty() && i + 1 == g.ops.len() {
                     out = f;
+                } else {
+                    fp32[c.y] = Some(f);
                 }
             }
             Op::Pool(p) => {
-                let xin = codes[p.x].as_ref().unwrap();
+                let xin = gather(g, &codes, p.x);
                 let pad = if p.kind == PoolKind::Max { -128 } else { g.images[p.x].pad_code() };
-                codes[p.y] = Some(pool_host(p, xin, pad));
+                codes[p.y] = Some(pool_host(p, &xin, pad));
             }
             Op::Requant(r) => {
-                codes[r.y] = Some(requant_host(r, codes[r.x].as_ref().unwrap()));
+                codes[r.y] = Some(requant_host(r, &gather(g, &codes, r.x)));
+            }
+            Op::Resize(r) => {
+                codes[r.y] = Some(resize_host(&gather(g, &codes, r.x)));
             }
         }
     }
     // [h][w][n] -> NCHW
     let o = g.output();
     let mut y = vec![0f32; out.len()];
-    for p in 0..o.pixels() {
-        for ch in 0..o.c {
-            y[ch * o.pixels() + p] = out[p * o.c + ch];
+    if !out.is_empty() {
+        for p in 0..o.pixels() {
+            for ch in 0..o.c {
+                y[ch * o.pixels() + p] = out[p * o.c + ch];
+            }
         }
     }
-    Ok(y)
+    Ok(Trace { codes, pre, fp32, out: y })
+}
+
+/// Codes of an INT8 image stored as blocks `[cp / 64][h w][64]` from the start of `b`.
+pub fn from_blocks(b: &[i8], im: &Image) -> Codes {
+    let px = im.pixels();
+    let mut v = vec![0i8; px * im.c];
+    for p in 0..px {
+        for ch in 0..im.c {
+            v[p * im.c + ch] = b[(ch / LANES) * px * LANES + p * LANES + ch % LANES];
+        }
+    }
+    Codes { h: im.h, w: im.w, c: im.c, v }
+}
+
+/// The codes of image i: its own, or those of the images stored inside it at their channels
+/// (64 per block; channels no part covers read 0).
+fn gather(g: &CnnGraph, codes: &[Option<Codes>], i: usize) -> Codes {
+    let parts = g.children(i);
+    if parts.is_empty() {
+        return codes[i].clone().unwrap_or_else(|| panic!("image {i} read before it is written"));
+    }
+    let im = &g.images[i];
+    let px = im.pixels();
+    let mut v = vec![0i8; px * im.c];
+    for ch in parts {
+        let k = gather(g, codes, ch);
+        let lane0 = g.images[ch].parent.unwrap().1 as usize / px * LANES;
+        for p in 0..px {
+            for j in 0..k.c.min(im.c - lane0) {
+                v[p * im.c + lane0 + j] = k.v[p * k.c + j];
+            }
+        }
+    }
+    Codes { h: im.h, w: im.w, c: im.c, v }
+}
+
+/// Nearest-neighbour upsampling by two.
+pub fn resize_host(x: &Codes) -> Codes {
+    let (h, w) = (2 * x.h, 2 * x.w);
+    let mut v = vec![0i8; h * w * x.c];
+    for y in 0..h {
+        for xx in 0..w {
+            let s = ((y / 2) * x.w + xx / 2) * x.c;
+            v[(y * w + xx) * x.c..(y * w + xx + 1) * x.c].copy_from_slice(&x.v[s..s + x.c]);
+        }
+    }
+    Codes { h, w, c: x.c, v }
 }
 
 #[cfg(test)]
@@ -1008,6 +1397,22 @@ mod tests {
 
     fn codes(h: usize, w: usize, c: usize, v: Vec<i8>) -> Codes {
         Codes { h, w, c, v }
+    }
+
+    /// FP24 products and sums round once from the exact value, ties to even: 1.5071564 (product
+    /// of an FP24 scale and a rounded accumulator, a hair above the midpoint of two FP24 values)
+    /// rounds up, where rounding its f32 value again would round to the even neighbour below.
+    #[test]
+    fn fp24_operations_round_once() {
+        assert_eq!(r24(1.0 + 3.0 / 65536.0), 1.0 + 4.0 / 65536.0);
+        assert_eq!(r24(1.0 + 1.0 / 65536.0), 1.0);
+        assert_eq!(r24(-(1.0 + 3.0 / 65536.0)), -(1.0 + 4.0 / 65536.0));
+        // a hair above a tie: once-rounded goes up; f32 first lands on the tie and goes down
+        let x = 1.0 + 1.0 / 65536.0 + 1.0 / (1u64 << 40) as f64;
+        assert_eq!(r24(x), 1.0 + 2.0 / 65536.0);
+        assert_eq!(r15(x as f32), 1.0);
+        assert_eq!(add24(1.5, -1.25), 0.25);
+        assert_eq!(mul24(3.0, 0.5), 1.5);
     }
 
     /// The device rounds the average half away from zero (silicon, FORMAT.md section 4d).
