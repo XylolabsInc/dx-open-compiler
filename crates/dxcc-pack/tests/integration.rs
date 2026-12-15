@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! Integration and round-trip tests for `dxcc-pack` (`xylo_ext` and `.dxpack` DXPK v1).
+
+use dxcc_container::Dxnn;
+use dxcc_emit::{Options, Profile, compile_graph};
+use dxcc_pack::*;
+use dxcc_quant::{MinMaxCalibrator, weight_quantizer};
+use std::borrow::Cow;
+
+fn compile_real_dxnn(k: usize, n: usize, seed: u64) -> Dxnn {
+    let mut state = seed;
+    let mut next_f32 = || -> f32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((state >> 33) as f32) / (u32::MAX as f32);
+        (u * 2.0 - 1.0) * 0.25
+    };
+    let w: Vec<f32> = (0..n * k).map(|_| next_f32()).collect();
+    let b: Vec<f32> = (0..n).map(|_| next_f32() * 0.1).collect();
+    let onnx = dxcc_onnx::linear_model(k, n, &w, Some(&b), true, 18);
+    let graph = dxcc_onnx::from_model(&dxcc_onnx::decode_model(&onnx).expect("decode onnx")).expect("load onnx");
+    let samples: Vec<Vec<f32>> = (0..4).map(|_| (0..k).map(|_| next_f32() * 4.0).collect()).collect();
+    let tg = dxcc_target::by_name("M1A").expect("M1A target");
+    let wq = weight_quantizer("minmax").expect("minmax quantizer");
+    let mut cal = MinMaxCalibrator::default();
+    let opts = Options { weights: wq.as_ref(), profile: Profile::default(), calib_method: "minmax".into() };
+    let (dxnn, _) = compile_graph(tg.as_ref(), &graph, &samples, &mut cal, &opts).expect("compile graph");
+    dxnn
+}
+
+fn sample_full_xylo_ext() -> XyloExt {
+    XyloExt {
+        version: XYLO_EXT_VERSION,
+        quant: Some(QuantExt {
+            default_bits: Some(WeightBits::W6),
+            two_plane_residual: true,
+            blocks: vec![
+                QuantBlock {
+                    name: "l00_gate_up".into(),
+                    cmd_range: Some([0, 3]),
+                    tile_indices: vec![0, 1, 2],
+                    weight_bits: WeightBits::W4,
+                    act_bits: Some(8),
+                    two_plane_residual: true,
+                    group_size: Some(64),
+                    scales: vec![0.015, 0.022],
+                    zero_points: vec![0, 0],
+                },
+                QuantBlock {
+                    name: "l00_down".into(),
+                    cmd_range: Some([4, 7]),
+                    tile_indices: vec![3, 4],
+                    weight_bits: WeightBits::W6,
+                    act_bits: Some(8),
+                    two_plane_residual: false,
+                    group_size: Some(128),
+                    scales: vec![0.031],
+                    zero_points: vec![0],
+                },
+            ],
+            outliers: vec![OutlierChannelSpec {
+                tensor: "l00_down.weight".into(),
+                channel_indices: vec![7, 63, 129],
+                scales: vec![1.5, 2.25, 0.9],
+                zero_points: vec![],
+                host_tensor_ref: Some("l00_down_outliers.f16".into()),
+            }],
+            per_group: Some(GroupQuantSpec {
+                group_size: 64,
+                symmetric: true,
+                scales: vec![0.02, 0.03],
+                zero_points: vec![0, 0],
+                input_scales: vec![1.0, 0.8],
+                bias: vec![0.0, 0.1],
+            }),
+        }),
+        io_hints: Some(IoHints {
+            rgb_normalize: Some(RgbNormalizeHint {
+                mean: [0.485, 0.456, 0.406],
+                std: [0.229, 0.224, 0.225],
+                scale: 1.0 / 255.0,
+                bgr: false,
+                output_layout: TensorLayout::Nhwc,
+                nhwc_stride_bytes: Some(64),
+                letterbox: Some(LetterboxHint { target_width: 640, target_height: 640, pad_value: 114, stride_align: 32 }),
+            }),
+            yolo: Some(YoloHint {
+                anchor_free: true,
+                num_classes: 80,
+                reg_max: 16,
+                strides: vec![8, 16, 32],
+                conf_threshold: 0.25,
+                iou_threshold: 0.45,
+                max_detections: 300,
+                input_width: 640,
+                input_height: 640,
+                class_agnostic: false,
+            }),
+            classification: Some(ClassificationHint { apply_softmax: true, top_k: 5, temperature: 1.0 }),
+            audio_mel: Some(AudioMelHint {
+                sample_rate: 16000,
+                n_fft: 400,
+                hop_length: 160,
+                win_length: 400,
+                n_mels: 80,
+                f_min: 0.0,
+                f_max: 8000.0,
+                log_floor: 1e-10,
+                center: true,
+            }),
+        }),
+        hybrid_dag: Some(HybridDag {
+            inputs: vec![DagTensorSpec { name: "x".into(), dtype: HostDType::F32, shape: vec![1, 64] }],
+            outputs: vec![DagTensorSpec { name: "probs".into(), dtype: HostDType::F32, shape: vec![1, 64] }],
+            nodes: vec![
+                DagNode {
+                    id: "norm0".into(),
+                    op: DagOp::RmsNorm { eps: 1e-5, weight_tensor: Some("norm0.f32".into()) },
+                    inputs: vec!["x".into()],
+                    outputs: vec!["x_norm".into()],
+                },
+                DagNode {
+                    id: "npu0".into(),
+                    op: DagOp::NpuGraph { graph_name: "npu_0".into() },
+                    inputs: vec!["x_norm".into()],
+                    outputs: vec!["h0".into()],
+                },
+                DagNode {
+                    id: "sm".into(),
+                    op: DagOp::Softmax { axis: -1, temperature: 1.0 },
+                    inputs: vec!["h0".into()],
+                    outputs: vec!["probs".into()],
+                },
+            ],
+        }),
+        exec_chain: Some(ExecChainSpec {
+            abi_version: 4,
+            max_chain: 8,
+            steps: vec![
+                ChainStep {
+                    step_id: 0,
+                    graph_name: "npu_0".into(),
+                    schedule: CoreSchedule::SingleCore,
+                    skip_in: false,
+                    skip_out: true,
+                    spin_us: Some(500),
+                },
+                ChainStep {
+                    step_id: 1,
+                    graph_name: "npu_1".into(),
+                    schedule: CoreSchedule::ThreeCoreBatch { batch_group: "head".into() },
+                    skip_in: true,
+                    skip_out: false,
+                    spin_us: Some(500),
+                },
+            ],
+            aliases: vec![BufferAlias {
+                src_step: 0,
+                src_output_offset: 0,
+                dst_step: 1,
+                dst_input_offset: 0,
+                byte_len: 4096,
+                zero_copy: true,
+            }],
+            async_pipeline: Some(AsyncPipelineSpec {
+                stages: 2,
+                num_cores: 3,
+                use_exec_submit: true,
+                use_exec_chain: true,
+            }),
+        }),
+        metadata: Default::default(),
+    }
+}
+
+#[test]
+fn header_and_toc_exact_wire_sizes() {
+    let hdr = DxPackHeader {
+        version: DXPK_VERSION,
+        flags: FLAG_HAS_SHA256 | FLAG_HAS_SHARED_WEIGHT_POOL,
+        manifest_offset: 4096,
+        manifest_size: 256,
+        manifest_crc32: 0x1234_5678,
+        toc_count: 1,
+        toc_offset: HEADER_SIZE as u64,
+        payload_offset: 8192,
+        total_size: 12288,
+        header_crc32: 0,
+        toc_crc32: 0xdead_beef,
+    };
+    let enc = hdr.encode();
+    assert_eq!(enc.len(), 64);
+    let dec = DxPackHeader::decode(&enc).unwrap();
+    assert_eq!(dec.version, DXPK_VERSION);
+    assert_eq!(dec.manifest_offset, 4096);
+    assert_eq!(dec.toc_crc32, 0xdead_beef);
+
+    let mut bad = enc;
+    bad[10] ^= 0x01;
+    assert!(DxPackHeader::decode(&bad).is_err());
+
+    let toc = TocEntry {
+        section_id: 0,
+        kind: SectionKind::WeightPool,
+        compression: Compression::Lz4,
+        flags: TOC_FLAG_PAGE_ALIGNED,
+        file_offset: 8192,
+        stored_size: 1024,
+        uncompressed_size: 4096,
+        stored_crc32: 0xaaaa_bbbb,
+        uncompressed_crc32: 0xcccc_dddd,
+        sha256: sha256_bytes(b"weights"),
+    };
+    let t_enc = toc.encode();
+    assert_eq!(t_enc.len(), 96);
+    assert_eq!(TocEntry::decode(&t_enc).unwrap(), toc);
+}
+
+#[test]
+fn xylo_ext_inject_roundtrip_and_byte_exact_strip() {
+    let mut base = compile_real_dxnn(64, 128, 7);
+    let orig_bytes = base.to_bytes();
+
+    // Absent xylo_ext -> None and untouched round-trip.
+    assert!(read_xylo_ext_from_bytes(&orig_bytes).unwrap().is_none());
+    assert_eq!(Dxnn::from_bytes(&orig_bytes).unwrap().to_bytes(), orig_bytes);
+
+    // Attach full xylo_ext and verify standard dxcc-container still reads & round-trips cleanly.
+    let ext = sample_full_xylo_ext();
+    let with_ext_bytes = attach_xylo_ext_bytes(&orig_bytes, &ext).unwrap();
+    assert!(with_ext_bytes.len() > orig_bytes.len());
+
+    let mut parsed = Dxnn::from_bytes(&with_ext_bytes).unwrap();
+    assert_eq!(parsed.to_bytes(), with_ext_bytes);
+    assert_eq!(read_xylo_ext(&parsed).unwrap(), Some(ext));
+
+    // Existing compiled sections remain byte-for-byte identical.
+    let base_ref = Dxnn::from_bytes(&orig_bytes).unwrap();
+    assert_eq!(
+        parsed.section(&["compiled_data", "M1A_4K", "npu_0", "rmap"]),
+        base_ref.section(&["compiled_data", "M1A_4K", "npu_0", "rmap"])
+    );
+    assert_eq!(
+        parsed.section(&["compiled_data", "M1A_4K", "npu_0", "weight"]),
+        base_ref.section(&["compiled_data", "M1A_4K", "npu_0", "weight"])
+    );
+
+    // Stripping xylo_ext restores the original compiled .dxnn byte-for-byte.
+    assert!(strip_xylo_ext(&mut parsed));
+    assert!(!strip_xylo_ext(&mut parsed));
+    assert_eq!(parsed.to_bytes(), orig_bytes);
+}
+
+#[test]
+fn xylo_ext_rejects_cyclic_dag_and_bad_chain() {
+    let mut ext = sample_full_xylo_ext();
+    ext.hybrid_dag = Some(HybridDag {
+        inputs: vec![DagTensorSpec { name: "x".into(), dtype: HostDType::F32, shape: vec![1, 4] }],
+        outputs: vec![DagTensorSpec { name: "b".into(), dtype: HostDType::F32, shape: vec![1, 4] }],
+        nodes: vec![
+            DagNode {
+                id: "n0".into(),
+                op: DagOp::Softmax { axis: -1, temperature: 1.0 },
+                inputs: vec!["b".into()],
+                outputs: vec!["a".into()],
+            },
+            DagNode {
+                id: "n1".into(),
+                op: DagOp::Softmax { axis: -1, temperature: 1.0 },
+                inputs: vec!["a".into()],
+                outputs: vec!["b".into()],
+            },
+        ],
+    });
+    assert!(validate_xylo_ext(&ext).is_err());
+
+    let mut ext2 = sample_full_xylo_ext();
+    ext2.exec_chain.as_mut().unwrap().aliases[0].dst_step = 99;
+    assert!(validate_xylo_ext(&ext2).is_err());
+}
+
+#[test]
+fn shared_weight_pool_deduplicates_prefill_and_decode_graphs() {
+    let mut g_prefill128 = compile_real_dxnn(64, 128, 42);
+    attach_xylo_ext(&mut g_prefill128, &sample_full_xylo_ext()).unwrap();
+
+    // Clone the same compiled graph to simulate prefill_32, prefill_8, decode_1 sharing identical weights.
+    let g_prefill32 = Dxnn::from_bytes(&g_prefill128.to_bytes()).unwrap();
+    let g_prefill8 = Dxnn::from_bytes(&g_prefill128.to_bytes()).unwrap();
+    let g_decode1 = Dxnn::from_bytes(&g_prefill128.to_bytes()).unwrap();
+
+    // And a distinct graph with different weights.
+    let g_head = compile_real_dxnn(64, 128, 99);
+
+    let orig_w0 = g_prefill128.section(&["compiled_data", "M1A_4K", "npu_0", "weight"]).unwrap().to_vec();
+    let orig_w_head = g_head.section(&["compiled_data", "M1A_4K", "npu_0", "weight"]).unwrap().to_vec();
+    assert_ne!(orig_w0, orig_w_head);
+
+    let mut arch = ArchSpec::minimal(ArchFamily::Qwen3, "Qwen3-test");
+    arch.num_layers = 1;
+    arch.hidden_size = 64;
+    arch.num_attention_heads = 4;
+    arch.num_kv_heads = 2;
+    arch.head_dim = 16;
+
+    let mut b = DxPackBuilder::new("qwen3-test", arch);
+    b.add_dxnn_graph("prefill_128", GraphRole::Prefill { seq_len: 128 }, &g_prefill128).unwrap();
+    b.add_dxnn_graph("prefill_32", GraphRole::Prefill { seq_len: 32 }, &g_prefill32).unwrap();
+    b.add_dxnn_graph("prefill_8", GraphRole::Prefill { seq_len: 8 }, &g_prefill8).unwrap();
+    b.add_dxnn_graph("decode_1", GraphRole::Decode, &g_decode1).unwrap();
+    b.add_dxnn_graph("lm_head_0", GraphRole::LmHead { shard: 0 }, &g_head).unwrap();
+    b.add_host_tensor("embed.bf16", HostDType::Bf16, vec![16, 64], HostTensorRole::Embedding, vec![0x3c; 16 * 64 * 2])
+        .unwrap();
+    b.set_tokenizer(br#"{"version":"1.0"}"#.to_vec());
+    b.set_chat_template(b"{% for m in messages %}{{ m.content }}{% endfor %}".to_vec());
+
+    let (bytes, report) = b.build().unwrap();
+    assert_eq!(report.graph_count, 5);
+    assert_eq!(report.direct_alias_saved_bytes, (orig_w0.len() * 3) as u64);
+    assert_eq!(report.dedup_saved_bytes, (orig_w0.len() * 3) as u64);
+
+    let reader = DxPackReader::from_bytes(bytes).unwrap();
+    let val = DxPackValidator::validate(&reader, true);
+    assert!(val.ok, "validation issues: {:?}", val.issues);
+
+    // Every section is 4 KiB aligned and uncompressed reads are zero-copy Cow::Borrowed.
+    for entry in reader.toc() {
+        assert_eq!(entry.file_offset % PAGE_ALIGN, 0);
+        let data = reader.read_section(entry.section_id).unwrap();
+        assert!(matches!(data, Cow::Borrowed(_)));
+    }
+
+    // All four shared-weight graphs alias the exact same pool offset.
+    let m = reader.manifest();
+    let off0 = m.graphs[0].weight_refs[0].pool_offset;
+    for g in m.graphs.iter().take(4) {
+        assert_eq!(g.weight_refs.len(), 1);
+        assert!(g.weight_refs[0].direct_alias);
+        assert_eq!(g.weight_refs[0].pool_offset, off0);
+    }
+    assert_ne!(m.graphs[4].weight_refs[0].pool_offset, off0);
+
+    // Byte-exact weight & DXNN reconstruction.
+    assert_eq!(reader.reconstruct_graph_weight("decode_1").unwrap(), orig_w0);
+    assert_eq!(reader.reconstruct_graph_weight("lm_head_0").unwrap(), orig_w_head);
+    let mut rebuilt = reader.reconstruct_dxnn("prefill_128").unwrap();
+    let rebuilt_bytes = rebuilt.to_bytes();
+    let reparsed = Dxnn::from_bytes(&rebuilt_bytes).unwrap();
+    assert_eq!(read_xylo_ext(&reparsed).unwrap(), Some(sample_full_xylo_ext()));
+}
+
+#[test]
+fn partial_chunk_dedup_saves_bytes_and_reconstructs_exact() {
+    let mut pool = SharedWeightPool::with_chunk_size(0, "p", 256);
+    let mut blob_a = vec![0x11u8; 512];
+    blob_a[256..512].fill(0x22);
+    let mut blob_b = vec![0x11u8; 512];
+    blob_b[256..512].fill(0x33);
+
+    let refs_a = pool.add_weight_blob(&blob_a, &[4]);
+    let refs_b = pool.add_weight_blob(&blob_b, &[4]);
+    assert_eq!(refs_a.len(), 1);
+    assert!(refs_a[0].direct_alias);
+    assert_eq!(refs_b.len(), 2);
+    assert_eq!(pool.bytes().len(), 768);
+    assert_eq!(reconstruct_weight_blob(pool.bytes(), &refs_a, 512).unwrap(), blob_a);
+    assert_eq!(reconstruct_weight_blob(pool.bytes(), &refs_b, 512).unwrap(), blob_b);
+}
+
+#[test]
+fn compression_roundtrip_and_corruption_detection() {
+    let g = compile_real_dxnn(64, 64, 11);
+    let host = vec![0x42u8; 16384];
+
+    for codec in [Compression::None, Compression::Lz4, Compression::Zstd] {
+        let mut b = DxPackBuilder::new("comp-test", ArchSpec::minimal(ArchFamily::Llama, "llama-tiny")).compression(codec);
+        b.add_dxnn_graph("decode_1", GraphRole::Decode, &g).unwrap();
+        b.add_host_tensor("norms.f32", HostDType::F32, vec![4096], HostTensorRole::Norm, host.clone()).unwrap();
+        let (bytes, _) = b.build().unwrap();
+
+        let reader = DxPackReader::from_bytes(bytes.clone()).unwrap();
+        let val = DxPackValidator::validate(&reader, true);
+        assert!(val.ok, "codec {codec:?} issues: {:?}", val.issues);
+        assert_eq!(reader.host_tensor_bytes("norms.f32").unwrap().as_ref(), host.as_slice());
+
+        if codec != Compression::None {
+            assert!(reader.header().flags & FLAG_HAS_COMPRESSION != 0);
+            assert!(bytes.len() < 16384 + 16384);
+        }
+
+        // Corrupt a payload byte -> must fail CRC validation.
+        let mut corrupted = bytes.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xff;
+        let bad_reader = DxPackReader::from_bytes(corrupted).unwrap();
+        let bad_val = DxPackValidator::validate(&bad_reader, true);
+        assert!(!bad_val.ok);
+
+        // Corrupt a manifest byte -> rejected on open.
+        let mut bad_manifest = bytes.clone();
+        let m_off = reader.header().manifest_offset as usize;
+        bad_manifest[m_off + 2] ^= 0x55;
+        assert!(DxPackReader::from_bytes(bad_manifest).is_err());
+
+        // Corrupt a TOC byte -> rejected on open.
+        let mut bad_toc = bytes;
+        bad_toc[HEADER_SIZE + 8] ^= 0x01;
+        assert!(DxPackReader::from_bytes(bad_toc).is_err());
+    }
+}
+
+#[test]
+fn convert_dir_roundtrip_lfm3_and_dims_zoo() {
+    let base = std::env::temp_dir().join(format!("dxcc_pack_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+
+    // 1. LFM3 layout.txt + pack/ + graphs/
+    let lfm3_dir = base.join("lfm3-model");
+    std::fs::create_dir_all(lfm3_dir.join("pack")).unwrap();
+    std::fs::create_dir_all(lfm3_dir.join("graphs")).unwrap();
+    std::fs::write(lfm3_dir.join("pack/layout.txt"), "lfm3 1 18 1\n").unwrap();
+    std::fs::write(lfm3_dir.join("pack/embed.bf16"), vec![0u8; 512]).unwrap();
+    std::fs::write(lfm3_dir.join("pack/host.f32"), vec![0u8; 256]).unwrap();
+    std::fs::write(lfm3_dir.join("pack/tokenizer.json"), br#"{"model":{}}"#).unwrap();
+    std::fs::write(lfm3_dir.join("pack/chat_template.jinja"), b"{{ bos_token }}").unwrap();
+
+    let mut g = compile_real_dxnn(64, 64, 5);
+    let g_bytes = g.to_bytes();
+    std::fs::write(lfm3_dir.join("graphs/l00_ffn.dxnn"), &g_bytes).unwrap();
+    std::fs::write(lfm3_dir.join("graphs/p00_ffn.dxnn"), &g_bytes).unwrap();
+    std::fs::write(lfm3_dir.join("graphs/head00.dxnn"), &g_bytes).unwrap();
+
+    let out_lfm3 = base.join("lfm3.dxpack");
+    let rep = convert_dir_to_dxpack(&lfm3_dir, &out_lfm3, &ConvertOptions { compression: Compression::Lz4, ..Default::default() })
+        .unwrap();
+    assert_eq!(rep.graph_count, 3);
+    assert!(rep.direct_alias_saved_bytes > 0);
+
+    let r = DxPackReader::open(&out_lfm3).unwrap();
+    assert!(DxPackValidator::validate(&r, true).ok);
+    assert_eq!(r.manifest().arch.family, ArchFamily::Lfm3);
+    assert_eq!(r.manifest().arch.num_layers, 24);
+    assert_eq!(r.manifest().arch.short_conv_kernel, Some(7));
+    assert!(r.tokenizer_bytes().unwrap().is_some());
+    assert!(r.chat_template_bytes().unwrap().is_some());
+
+    // 2. dims.txt + zoo.txt (Lfm2_5 hybrid)
+    let zoo_dir = base.join("lfm2.5-mini");
+    std::fs::create_dir_all(zoo_dir.join("runtime")).unwrap();
+    std::fs::create_dir_all(zoo_dir.join("build/baseline")).unwrap();
+    std::fs::write(zoo_dir.join("runtime/dims.txt"), "4 64 128 4 2 16 1024 512 2048 1 1e-5 1 2\n").unwrap();
+    std::fs::write(zoo_dir.join("runtime/zoo.txt"), "3 1 0 1 0\n").unwrap();
+    std::fs::write(zoo_dir.join("runtime/norms.f32"), vec![1u8; 128]).unwrap();
+    std::fs::write(zoo_dir.join("build/baseline/l00_qkv.dxnn"), &g_bytes).unwrap();
+
+    let out_zoo = base.join("zoo.dxpack");
+    convert_dir_to_dxpack(&zoo_dir, &out_zoo, &ConvertOptions::default()).unwrap();
+    let rz = DxPackReader::open(&out_zoo).unwrap();
+    assert!(DxPackValidator::validate(&rz, true).ok);
+    assert_eq!(rz.manifest().arch.family, ArchFamily::Lfm2_5);
+    assert_eq!(
+        rz.manifest().arch.layer_kinds,
+        vec![LayerKind::ShortConv, LayerKind::Attention, LayerKind::ShortConv, LayerKind::Attention]
+    );
+    assert_eq!(rz.manifest().arch.short_conv_kernel, Some(3));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn all_fifteen_arch_families_roundtrip() {
+    let families = [
+        ArchFamily::Llama,
+        ArchFamily::Qwen2,
+        ArchFamily::Qwen3,
+        ArchFamily::Qwen3_5,
+        ArchFamily::Qwen4,
+        ArchFamily::Lfm2_5,
+        ArchFamily::Lfm3,
+        ArchFamily::Gemma4,
+        ArchFamily::MiniCpm5,
+        ArchFamily::Mistral,
+        ArchFamily::Whisper,
+        ArchFamily::SenseVoice,
+        ArchFamily::Vlm,
+        ArchFamily::OpenPilot,
+        ArchFamily::Vision,
+    ];
+    for fam in families {
+        let spec = ArchSpec::minimal(fam, format!("{fam:?}"));
+        let json = serde_json::to_string(&spec).unwrap();
+        let back: ArchSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, spec);
+    }
+}

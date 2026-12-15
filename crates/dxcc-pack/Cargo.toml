@@ -1,0 +1,25 @@
+[package]
+name = "dxcc-pack"
+description = "DXNN v9 xylo_ext extension and unified .dxpack (DXPK v1) shared-weight bundle format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dxcc-container.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crc32fast.workspace = true
+sha2.workspace = true
+lz4_flex.workspace = true
+zstd.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+dxcc-emit.workspace = true
+dxcc-onnx.workspace = true
+dxcc-quant.workspace = true
+dxcc-target.workspace = true

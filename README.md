@@ -35,7 +35,7 @@ DX-M1 (FW 2.7.6, `dx-open-runtime` Rust). KL and top-1 vs FP32 on WikiText-2 (8�
 | Down `7680 -> 2048` (3-core inf/s) | 2,705 | 3,520 (W6) / 4,890 (W4) / 6,615 (W2) |
 | 128-tok prefill FFN, L5 (INT8) | 4.80 ms, 13.25 MB xfer | 10.77 ms, 1.50 MB xfer (min cos 0.99954) |
 
-Full numbers: [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) · Format spec: [FORMAT.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md).
+Full numbers: [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) · Format spec: [FORMAT.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md) · Extensions: [FORMAT_EXT.md](FORMAT_EXT.md).
 
 ## Coverage vs DX-COM 2.5.1
 
@@ -66,6 +66,8 @@ cargo build --release
 | `dxcc cnn` | Compile INT8 CNN graphs and whole models (`--rgb MEAN:STD`, `--rgb-formatter`, `--no-resident`, `--calib-method`, `--outputs`/`--host-in`/`--host-out`, `--probe`, `--emulate`) |
 | `dxcc rewrite` | ONNX rewrites (`pow2`, `div-const`, `softmax`, `rmsnorm`, `rotate-half`) |
 | `dxcc inspect` / `sim` / `check` / `validate` | Inspect, host-simulate, and validate DXNN command streams |
+| `dxcc ext-attach` / `ext-inspect` | Attach or inspect optional `xylo_ext` metadata inside `.dxnn` v9 files |
+| `dxcc bundle` / `convert-dir` / `inspect-bundle` | Build, convert (`pack/` + `graphs/`), and verify `.dxpack` (`DXPK` v1) shared-weight bundles |
 
 ## Sources and License
 
