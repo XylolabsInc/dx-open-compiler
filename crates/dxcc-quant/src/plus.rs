@@ -100,6 +100,12 @@ fn max_relative(v: &[f32]) -> Vec<f32> {
     v.iter().map(|x| x.max(1e-8) / med).collect()
 }
 
+/// x^e for an FP32 exponent, correctly rounded to FP32 on every platform: the power is taken in
+/// double precision and rounded once. A libm `powf` is not correctly rounded and differs between
+/// C libraries (glibc and Apple's libm disagree by one unit in the last place on 2% of the
+/// smoothing factors of tests/fixtures/quant); the double-precision power is within one FP64 unit
+/// on both, which cannot change the FP32 rounding unless the exact power lies within 2^-29 of a
+/// rounding boundary.
 fn powf(x: f32, e: f64) -> f32 {
     if e == 0.0 {
         1.0
@@ -108,7 +114,7 @@ fn powf(x: f32, e: f64) -> f32 {
     } else if e == 0.5 {
         x.sqrt()
     } else {
-        x.powf(e as f32)
+        (x as f64).powf(e as f32 as f64) as f32
     }
 }
 

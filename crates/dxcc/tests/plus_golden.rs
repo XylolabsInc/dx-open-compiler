@@ -79,9 +79,10 @@ fn groups_match_reference() {
         let in_ulp = max_ulp(&g.in_scale, &fix(&format!("{name}_in_scale")).data, 0);
         eprintln!("{name}: max|B - B_ref| / max|B_ref| = {b_rel:.2e}, in_scale within {in_ulp} FP32 units");
         assert_eq!((g.alpha, g.clip), (meta[1], meta[0]), "{name}: alpha / clip");
-        // INT8 rows, row steps and prefix scales are bit-exact; the bias correction sums FP32
-        // products in a different order than the reference's BLAS, the smoothing powers differ by
-        // at most one unit of FP32 when alpha is not 0 or 0.5
+        // INT8 rows, row steps and prefix scales are bit-exact on every platform (the smoothing
+        // power is correctly rounded, see plus::powf); the bias correction sums FP32 products in a
+        // different order than the reference's BLAS, and the reference's own powf leaves its
+        // smoothing factors, so in_scale, up to one unit of FP32 off when alpha is not 0 or 0.5
         assert_eq!((stats.0, stats.1, stats.3), (1.0, 1.0, 1.0), "{name}: q / s_w / S");
         // within one FP24 unit of the largest bias
         assert!(b_rel <= 1.0 / 32768.0 && in_ulp <= 1, "{name}: B {b_rel} / in_scale {in_ulp}");
