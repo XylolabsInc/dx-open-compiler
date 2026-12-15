@@ -31,6 +31,7 @@ dx-open-compiler compiles ONNX models into DXNN v9 files for the DEEPX DX-M1 NPU
 | Conv 1x1 and 3x3, depthwise 3x3 (common shapes) | works | 74 of 78 | cosine to float ≥ 0.99995 |
 | Whole LLM packs (Qwen3-0.6B, LFM3-1.7B) | works | | [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) |
 | Feed-forward block in one graph | experimental | | in progress |
+| Packed 6-, 4- and 2-bit weights | works | | [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) |
 | Pooling, ONNX activations and elementwise ops, multi-layer ONNX graphs | not yet | | |
 
 \* Starting from the same INT8 tensors. The one linear layer that differs is compiled with our own lowering.
@@ -57,7 +58,12 @@ dxcc compile model.onnx --calib calib.npy -o model.dxnn --weights gptq
 | `dxcc sim FILE --input x.npy -o y.npy` | run a linear-layer file on the host with the device's INT8 arithmetic |
 | `dxcc check model.onnx FILE --input x.npy` | compare with the float model and with device outputs |
 | `dxcc validate FILE...` | static command-stream checks before a device run |
+| `dxcc pack IN OUT --bits auto` | store a file's weights packed at 6, 4 or 2 bits (`--unpack` restores INT8) |
 | `dxcc roundtrip`, `reemit`, `diff`, `refcheck`, `testgen` | format and reference tests |
+
+## Packed weights
+
+A DX-M1 also reads weights stored with 6, 4 or 2 bits, so each token reads fewer bytes. `dxcc pack` rewrites a compiled file this way, and `dxcc ffn2 --bits` and `dxcc sconv --bits` build packed graphs directly. With 6-bit weights throughout, LFM3-1.7B decodes in 41.3 ms per token on a DX-M1 instead of 48.6 ms at INT8. [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) gives the conditions and accuracy, and [FORMAT.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md) the layout.
 
 ## Run
 
