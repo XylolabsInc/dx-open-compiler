@@ -375,6 +375,7 @@ dependencies = [
  "dxcc-onnx",
  "dxcc-quant",
  "dxcc-target",
+ "rayon",
  "serde_json",
 ]
 
