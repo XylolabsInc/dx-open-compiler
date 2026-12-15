@@ -191,6 +191,13 @@ enum Cmd {
         /// Compare the host model with the float model on the calibration images
         #[arg(long)]
         check: bool,
+        /// The graph reads packed uint8 RGB images [H, W, 3] normalized as (u / 255 - MEAN) / STD:
+        /// `m0,m1,m2:s0,s1,s2` (calibration stays normalized NCHW; --emulate takes the bytes [N, H, W, 3])
+        #[arg(long)]
+        rgb: Option<String>,
+        /// With --emulate: also run the float model on the same images and write its outputs here
+        #[arg(long)]
+        float_out: Option<PathBuf>,
     },
     /// Build an LFM3 ShortConv operator (in_proj, B*x, causal depthwise conv over the state, C*conv,
     /// out_proj) as one graph with two-plane INT8 inputs to both linear layers (tools/llm/sconv.py prep)
@@ -628,16 +635,21 @@ fn main() -> Result<()> {
             };
             println!("{}: d={d} f={f} commands={} layers={} weight_bytes={}", output.display(), g.commands, g.layers, g.weight.len());
         }
-        Cmd::Cnn { model, calib, output, profile, emulate, emu_out, check } => {
+        Cmd::Cnn { model, calib, output, profile, emulate, emu_out, check, rgb, float_out } => {
+            let rgb = rgb.as_deref().map(dxcc::cnn::Rgb::parse).transpose()?;
             let cal = npy::read(&calib)?;
             if cal.shape.len() != 4 {
                 bail!("calibration images must be [N, C, H, W], got {:?}", cal.shape);
             }
             let per: usize = cal.shape[1..].iter().product();
             let samples: Vec<Vec<f32>> = cal.data.chunks(per).map(<[f32]>::to_vec).collect();
-            let c = dxcc::cnn::lower(&model, &samples)?;
+            let c = dxcc::cnn::lower_rgb(&model, &samples, rgb)?;
             let g = dxcc_target::m1a_cnn::compile(&c.graph)?;
-            write_graph_shaped(&g, "cnn", &profile, &output, (c.input_shape.clone(), c.output_shape.clone()))?;
+            let ishape = match rgb {
+                Some(_) => vec![1, c.input_shape[2], c.input_shape[3], 3],
+                None => c.input_shape.clone(),
+            };
+            write_graph_shaped(&g, "cnn", &profile, &output, (ishape, c.output_shape.clone()))?;
             println!(
                 "{}: {} ops, {} commands, weight {} B, OUTPUT {} B",
                 output.display(),
@@ -646,13 +658,19 @@ fn main() -> Result<()> {
                 g.weight.len(),
                 g.memory.iter().find(|m| m.name == "OUTPUT").map_or(0, |m| m.size)
             );
-            let run =
-                |xs: &[Vec<f32>]| -> Result<Vec<Vec<f32>>> { xs.iter().map(|x| Ok(dxcc_target::m1a_cnn::emulate(&c.graph, x)?)).collect() };
+            let run = |xs: &[Vec<f32>]| -> Result<Vec<Vec<f32>>> {
+                use rayon::prelude::*;
+                xs.par_iter().map(|x| Ok(dxcc_target::m1a_cnn::emulate(&c.graph, x)?)).collect()
+            };
             if check {
                 let fm = dxcc_calib::FloatModel::load(&model, &c.input_shape, &[])?;
                 for (i, x) in samples.iter().enumerate().take(8) {
                     let f = &fm.run(x)?[0];
-                    let e = &run(std::slice::from_ref(x))?[0];
+                    let xe = match rgb {
+                        Some(r) => r.bytes(x, c.input_shape[2], c.input_shape[3]),
+                        None => x.clone(),
+                    };
+                    let e = &run(std::slice::from_ref(&xe))?[0];
                     println!("sample {i}: cosine to float {:.6}, rel rms {:.5}", dxcc::cosine(e, f), dxcc::rel_rms(e, f));
                 }
             }
@@ -665,6 +683,28 @@ fn main() -> Result<()> {
                 let mut shape = vec![xs.len()];
                 shape.extend(&c.output_shape[1..]);
                 npy::write_f32(emu_out.context("--emulate needs --emu-out")?, &shape, &flat)?;
+                if let Some(fo) = float_out {
+                    // the float model on the same images (normalized from the bytes for --rgb)
+                    let fm = dxcc_calib::FloatModel::load(&model, &c.input_shape, &[])?;
+                    let (h, w) = (c.input_shape[2], c.input_shape[3]);
+                    let mut fl = Vec::new();
+                    for x in &xs {
+                        let xin = match rgb {
+                            Some(r) => {
+                                let mut v = vec![0f32; 3 * h * w];
+                                for ch in 0..3 {
+                                    for p in 0..h * w {
+                                        v[ch * h * w + p] = (x[p * 3 + ch] / 255.0 - r.mean[ch]) / r.std[ch];
+                                    }
+                                }
+                                v
+                            }
+                            None => x.clone(),
+                        };
+                        fl.extend(fm.run(&xin)?.swap_remove(0));
+                    }
+                    npy::write_f32(fo, &shape, &fl)?;
+                }
             }
         }
         Cmd::Sconv { dir, output, profile, until, bits } => {

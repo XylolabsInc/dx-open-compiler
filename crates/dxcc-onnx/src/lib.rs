@@ -76,14 +76,15 @@ pub fn tensor_to_proto(name: &str, t: &Tensor) -> TensorProto {
     }
 }
 
+/// The shape of a value; a dynamic leading (batch) dimension is taken as 1.
 fn static_shape(v: &ValueInfoProto) -> Option<Vec<usize>> {
     let Some(TypeProto { value: Some(TypeValue::TensorType(t)) }) = &v.r#type else { return None };
-    t.shape
-        .as_ref()?
-        .dim
-        .iter()
-        .map(|d| match d.value {
+    let dims = &t.shape.as_ref()?.dim;
+    dims.iter()
+        .enumerate()
+        .map(|(i, d)| match d.value {
             Some(DimValue::DimValue(x)) if x > 0 => Some(x as usize),
+            _ if i == 0 && dims.len() >= 2 => Some(1),
             _ => None,
         })
         .collect()

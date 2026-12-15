@@ -149,6 +149,9 @@ pub struct CnnGraph {
     pub inv: f32,
     pub off: f32,
     pub ops: Vec<Op>,
+    /// The input is a packed uint8 RGB image `[H][W][3]` (image 0 has 3 channels): the device
+    /// converts its bytes with (inv, off) and formats it to one pixel per 64 bytes [R].
+    pub rgb: bool,
 }
 
 impl CnnGraph {
@@ -196,6 +199,53 @@ pub struct PoolPlan {
     pub wo: usize,
     pub out_rows: [(usize, usize); 2],
     pub in_rows: [(usize, usize); 2],
+    /// SRAM banks: PE0's input and output, PE1's input and output
+    pub banks: [u32; 4],
+}
+
+/// Passes of a pooling layer: one command when each PE's input fits a bank, else the fewest
+/// double-buffered passes over each PE's half of the rows whose two bank sets fit SRAM [R].
+pub fn pool_passes(x: &Image, p: &Pool) -> Result<Vec<PoolPlan>, TargetError> {
+    let one = pool_plan(x, p)?;
+    let bank = crate::m1a::BANK_BYTES;
+    let inb = |pp: &PoolPlan, pe: usize| crate::m1a::banks((pp.in_rows[pe].1 - pp.in_rows[pe].0) * pp.w * pp.cp);
+    if (0..2).all(|pe| inb(&one, pe) <= 1) {
+        return Ok(vec![one]);
+    }
+    let half = one.out_rows[0].1;
+    if one.out_rows[1].1 - one.out_rows[1].0 != half {
+        return unsupported("pooling passes over an odd number of rows");
+    }
+    let rows = |pp: &PoolPlan, (a, b): (usize, usize)| ((a * p.s).saturating_sub(p.p), ((b - 1) * p.s + p.k - p.p).min(pp.h));
+    for np in 2..=half {
+        let (base, extra) = (half / np, half % np);
+        let mut steps = Vec::new();
+        let (mut ib, mut ob) = (0, 0);
+        let mut a = 0;
+        for i in 0..np {
+            let r = base + usize::from(i < extra);
+            let mut q = one.clone();
+            q.out_rows = [(a, a + r), (half + a, half + a + r)];
+            q.in_rows = [rows(&q, q.out_rows[0]), rows(&q, q.out_rows[1])];
+            for pe in 0..2 {
+                ib = ib.max(inb(&q, pe));
+                ob = ob.max(crate::m1a::banks(r * q.wo * q.cp));
+            }
+            steps.push(q);
+            a += r;
+        }
+        let set = 2 * (ib + ob);
+        if 2 * set > SRAM_BANKS || ib * bank > 4 * bank {
+            continue;
+        }
+        for (i, q) in steps.iter_mut().enumerate() {
+            let b0 = ((i % 2) * set) as u32;
+            let (ib, ob) = (ib as u32, ob as u32);
+            q.banks = [b0, b0 + ib, b0 + ib + ob, b0 + 2 * ib + ob];
+        }
+        return Ok(steps);
+    }
+    unsupported("pooling an image too large for passes")
 }
 
 pub fn pool_plan(x: &Image, p: &Pool) -> Result<PoolPlan, TargetError> {
@@ -211,14 +261,7 @@ pub fn pool_plan(x: &Image, p: &Pool) -> Result<PoolPlan, TargetError> {
     let half = ho.div_ceil(2);
     let out_rows = [(0, half), (half, ho)];
     let rows = |(a, b): (usize, usize)| ((a * s).saturating_sub(pad), ((b - 1) * s + k - pad).min(h));
-    let pp = PoolPlan { cp: x.cp(), h, w, ho, wo, out_rows, in_rows: [rows(out_rows[0]), rows(out_rows[1])] };
-    for pe in 0..2 {
-        let inb = (pp.in_rows[pe].1 - pp.in_rows[pe].0) * w * pp.cp;
-        if inb > crate::m1a::BANK_BYTES {
-            return unsupported("pooling inputs larger than one SRAM bank per PE");
-        }
-    }
-    Ok(pp)
+    Ok(PoolPlan { cp: x.cp(), h, w, ho, wo, out_rows, in_rows: [rows(out_rows[0]), rows(out_rows[1])], banks: [0, 1, 2, 3] })
 }
 
 /// One pooling command (class `0x808`, word 10 the kind, 11 the window size, 12 the average's
@@ -235,8 +278,9 @@ pub fn pool_command(pp: &PoolPlan, p: &Pool, layer: u32, in_at: u32, pad_code: i
     if p.kind == PoolKind::Avg {
         x.set(12, ((1u64 << 24) as f64 / (p.k * p.k) as f64).round() as u32);
     }
-    x.set(120, 0x3F01_3F00);
-    x.set(205, 0x3F03_3F02);
+    let [i0, o0, i1, o1] = pp.banks;
+    x.set(120, 0x3F00_3F00 | (o0 << 16) | i0);
+    x.set(205, 0x3F00_3F00 | (o1 << 16) | i1);
     x.set(125, 1);
     x.set(210, 1);
     let blocks = cp / LANES as u32;
@@ -280,14 +324,28 @@ pub fn pool_command(pp: &PoolPlan, p: &Pool, layer: u32, in_at: u32, pad_code: i
         x.set(135 + o, if blocks > 1 { (pp.h * pp.w) as u32 } else { inpx });
         x.set(136 + o, in_at + (ra * pp.w) as u32);
         x.set(137 + o, inpx);
-        x.set(138 + o, sram(if pe == 0 { 0 } else { 2 }));
+        x.set(138 + o, sram(if pe == 0 { i0 } else { i1 }));
     }
     x
 }
 
-fn pool_store(pp: &PoolPlan, layer: u32, out_at: u32) -> Command {
+/// Store words of a pooling pass's result (139-143, PE1 224-228).
+fn pool_store_words(x: &mut Command, pp: &PoolPlan, out_at: u32) {
     let blocks = (pp.cp / LANES) as u32;
     let opx = (pp.ho * pp.wo) as u32;
+    for pe in 0..2 {
+        let o = 85 * pe;
+        let (a, b) = pp.out_rows[pe];
+        let px = ((b - a) * pp.wo) as u32;
+        x.set(139 + o, ((0x4000 | blocks) << 16) | px);
+        x.set(140 + o, if blocks > 1 { opx } else { px });
+        x.set(141 + o, out_at + (a * pp.wo) as u32);
+        x.set(142 + o, px);
+        x.set(143 + o, sram(pp.banks[2 * pe + 1]));
+    }
+}
+
+fn pool_store(pp: &PoolPlan, layer: u32, out_at: u32) -> Command {
     let mut x = Command::default();
     x.set(0, crate::m1a::CLS_STORE_INPUT);
     x.set_halves(2, layer, 0);
@@ -297,16 +355,7 @@ fn pool_store(pp: &PoolPlan, layer: u32, out_at: u32) -> Command {
     x.set(205, 0x3F3F_3F3F);
     x.set(125, 2);
     x.set(210, 2);
-    for pe in 0..2 {
-        let o = 85 * pe;
-        let (a, b) = pp.out_rows[pe];
-        let px = ((b - a) * pp.wo) as u32;
-        x.set(139 + o, ((0x4000 | blocks) << 16) | px);
-        x.set(140 + o, if blocks > 1 { opx } else { px });
-        x.set(141 + o, out_at + (a * pp.wo) as u32);
-        x.set(142 + o, px);
-        x.set(143 + o, sram(if pe == 0 { 1 } else { 3 }));
-    }
+    pool_store_words(&mut x, pp, out_at);
     x
 }
 
@@ -373,6 +422,150 @@ fn requant_store(cp: usize, layer: u32, out_at: u32) -> Command {
         x.set(i, v);
     }
     x
+}
+
+/// Rows per command of a packed RGB image: the most whose bytes fill 64-byte units and stay within
+/// `limit` bytes of SRAM per pixel byte count `per_px`.
+fn rgb_rows(w: usize, h: usize, per_px: usize, limit: usize) -> Result<usize, TargetError> {
+    let mut r = (limit / (per_px * w)).min(h);
+    while r > 0 && !(3 * w * r).is_multiple_of(LANES) {
+        r -= 1;
+    }
+    if r == 0 { unsupported("packed RGB rows that do not fill 64-byte units") } else { Ok(r) }
+}
+
+/// The commands of a packed RGB input [R]: byte conversion of row groups (class `0x808`, word 13
+/// `0x88`, one PE, layer 0) into a packed INT8 copy in the OUTPUT region, then the formatter
+/// (class `0x8`, word 81 `0x8000_0000`, layer 1) that writes one pixel per 64 bytes at `img_at`.
+fn rgb_input(cmds: &mut Vec<Command>, arena: &mut Arena, x0: &Image, img_at: u32, inv: f32, off: f32) -> Result<(), TargetError> {
+    let (h, w) = (x0.h, x0.w);
+    if !(3 * h * w).is_multiple_of(LANES) {
+        return unsupported("a packed RGB image whose bytes do not fill 64-byte units");
+    }
+    let packed = (3 * h * w / LANES) as u32;
+    let packed_at = arena.alloc(packed);
+    let bank = crate::m1a::BANK_BYTES;
+    // conversion: in and out of 3 bytes per pixel, four banks each
+    let rc = rgb_rows(w, h, 3, 4 * bank)?;
+    let mut a = 0;
+    while a < h {
+        let r = rc.min(h - a);
+        let (px, u) = ((r * w) as u32, (3 * r * w / LANES) as u32);
+        let inb = crate::m1a::banks(3 * r * w) as u32;
+        let mut x = Command::default();
+        x.set(0, CLS_CONV_INT8);
+        x.set(1, 0x0040_2000);
+        x.set(13, 0x88);
+        x.set(14, 0x7F);
+        x.set(15, 0xFFFF_FF80);
+        x.set_f32(17, inv);
+        x.set_f32(18, off);
+        for (i, v) in [
+            (83, px * 64),
+            (85, u << 16),
+            (92, 0x8001_0004),
+            (94, 0x40_0040),
+            (95, ((r as u32) << 16) | w as u32),
+            (96, px),
+            (97, (3 << 16) | r as u32),
+            (98, (w as u32) << 16),
+            (101, 0x21),
+            (102, 0x41_0000),
+            (113, 0x2000_0000),
+            (116, u),
+            (118, 0x1E00),
+            (119, (1u32 << 30) / w as u32 + 1),
+            (120, 0x3F00_3F00 | (inb << 16)),
+            (125, 1),
+            (134, 0x4001_0000 | u),
+            (135, u),
+            (136, (3 * a * w / LANES) as u32),
+            (137, u),
+            (138, sram(0)),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+            (205, 0x3F3F_3F3F),
+        ] {
+            x.set(i, v);
+        }
+        cmds.push(x);
+        let mut st = Command::default();
+        for (i, v) in [
+            (0, crate::m1a::CLS_STORE_INPUT),
+            (94, 0x40_0000),
+            (120, 0x3F3F_3F3F),
+            (125, 2),
+            (139, 0x4001_0000 | u),
+            (140, u),
+            (141, packed_at + (3 * a * w / LANES) as u32),
+            (142, u),
+            (143, sram(inb)),
+            (205, 0x3F3F_3F3F),
+        ] {
+            st.set(i, v);
+        }
+        cmds.push(st);
+        a += r;
+    }
+    // formatter: 3 bytes in, 64 out per pixel, at most four banks of output
+    let rf = rgb_rows(w, h, 64, 4 * bank)?;
+    let mut a = 0;
+    while a < h {
+        let r = rf.min(h - a);
+        let (px, u) = ((r * w) as u32, (3 * r * w / LANES) as u32);
+        let inb = crate::m1a::banks(3 * r * w) as u32;
+        let mut x = Command::default();
+        x.set(0, 0x8);
+        x.set(1, 0x2000_0000);
+        x.set_halves(2, 1, 0);
+        for (i, v) in [
+            (81, 0x8000_0000),
+            (92, 0x8001_0005),
+            (94, 0x3_0040),
+            (95, ((r as u32) << 16) | w as u32),
+            (96, px),
+            (97, (3 << 16) | r as u32),
+            (98, (w as u32) << 16),
+            (102, 0x41_0000),
+            (113, 0x2000_0000),
+            (116, px),
+            (120, 0x3F00_3F00 | (inb << 16)),
+            (125, 1),
+            (134, 0xC001_0000 | u),
+            (135, u),
+            (136, packed_at + (3 * a * w / LANES) as u32),
+            (137, u),
+            (138, sram(0)),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+            (205, 0x3F3F_3F3F),
+        ] {
+            x.set(i, v);
+        }
+        cmds.push(x);
+        let mut st = Command::default();
+        st.set_halves(2, 1, 0);
+        for (i, v) in [
+            (0, crate::m1a::CLS_STORE_INPUT),
+            (94, 0x40_0000),
+            (120, 0x3F3F_3F3F),
+            (125, 2),
+            (139, 0x4001_0000 | px),
+            (140, px),
+            (141, img_at + (a * w) as u32),
+            (142, px),
+            (143, sram(inb)),
+            (205, 0x3F3F_3F3F),
+        ] {
+            st.set(i, v);
+        }
+        cmds.push(st);
+        a += r;
+    }
+    arena.release(packed_at, packed);
+    Ok(())
 }
 
 /// First-fit allocation of the OUTPUT region in 64-byte units.
@@ -442,7 +635,7 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
     if first.c != x0.c || first.h != x0.h || first.w != x0.w {
         return Err(TargetError::Invalid("the first convolution must read the input image".into()));
     }
-    let in_plan = m1a_conv::input_plan(x0.c, x0.h, x0.w)?;
+    let in_plan = if g.rgb { m1a_conv::input_plan(LANES, x0.h, x0.w)? } else { m1a_conv::input_plan(x0.c, x0.h, x0.w)? };
     let plans: Vec<Option<Vec<ConvPlan>>> = g
         .ops
         .iter()
@@ -493,7 +686,9 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
     }
     let mut cmds = Vec::new();
     let passes = input_passes(x0.c, x0.h, x0.w);
-    if passes.len() == 1 {
+    if g.rgb {
+        rgb_input(&mut cmds, &mut arena, x0, at[0], g.inv, g.off)?;
+    } else if passes.len() == 1 {
         cmds.push(input_convert(&in_plan, g.inv, g.off));
         cmds.push(store_input_at(&in_plan, at[0]));
     } else {
@@ -551,13 +746,20 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
             }
             Op::Pool(pl) => {
                 let sx = &g.images[pl.x];
-                let pp = pool_plan(sx, pl)?;
+                let passes = pool_passes(sx, pl)?;
+                let pp = &passes[0];
                 if (img.c, img.h, img.w) != (sx.c, pp.ho, pp.wo) {
                     return Err(TargetError::Invalid(format!("pooling {pl:?} on {sx:?} -> {img:?}")));
                 }
                 let pad = if pl.kind == PoolKind::Max { -128 } else { sx.pad_code() };
-                cmds.push(pool_command(&pp, pl, layer, at[pl.x], pad));
-                cmds.push(pool_store(&pp, layer, at[y]));
+                for (i, pp) in passes.iter().enumerate() {
+                    let mut x = pool_command(pp, pl, layer, at[pl.x], pad);
+                    if i > 0 {
+                        pool_store_words(&mut x, &passes[i - 1], at[y]);
+                    }
+                    cmds.push(x);
+                }
+                cmds.push(pool_store(passes.last().unwrap(), layer, at[y]));
             }
             Op::Requant(r) => {
                 let sx = &g.images[r.x];
@@ -581,7 +783,7 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
     }
     let rmap = encode(&mut cmds, false);
     let n_cmds = cmds.len();
-    let input_bytes = 4 * x0.pixels() * x0.cp();
+    let input_bytes = if g.rgb { 3 * x0.pixels() } else { 4 * x0.pixels() * x0.cp() };
     let _ = SRAM_BANKS;
     Ok(NpuGraph {
         memory: vec![
@@ -596,11 +798,11 @@ pub fn compile(g: &CnnGraph) -> Result<NpuGraph, TargetError> {
         input: TensorLayout {
             shape_encoded: vec![1, x0.h, x0.w, x0.c],
             align_unit: 64,
-            transpose: Some("CHANNEL_FIRST_TO_LAST"),
+            transpose: if g.rgb { None } else { Some("CHANNEL_FIRST_TO_LAST") },
             size: input_bytes,
             name_encoded: "%arg0",
             region: "INPUT",
-            formatted: None,
+            formatted: if g.rgb { crate::PACKED_RGB } else { None },
         },
         output: TensorLayout {
             shape_encoded: vec![1, out.h, out.w, out_c],
@@ -753,9 +955,16 @@ pub fn emulate(g: &CnnGraph, x: &[f32]) -> Result<Vec<f32>, TargetError> {
         return Err(TargetError::Invalid(format!("input of {} values, expected {}", x.len(), x0.c * x0.pixels())));
     }
     let mut v = vec![0i8; x.len()];
-    for ch in 0..x0.c {
-        for p in 0..x0.pixels() {
-            v[p * x0.c + ch] = quantize_input(x[ch * x0.pixels() + p], g.inv, g.off);
+    if g.rgb {
+        // packed [H][W][3] bytes (given as floats), converted byte by byte
+        for (c, &u) in v.iter_mut().zip(x) {
+            *c = quantize_input(u, g.inv, g.off);
+        }
+    } else {
+        for ch in 0..x0.c {
+            for p in 0..x0.pixels() {
+                v[p * x0.c + ch] = quantize_input(x[ch * x0.pixels() + p], g.inv, g.off);
+            }
         }
     }
     let mut codes: Vec<Option<Codes>> = vec![None; g.images.len()];
