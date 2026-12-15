@@ -11,6 +11,8 @@
 
 Compiles LLM/VLM blocks (linear, fused two-plane FFN and ShortConv, 128-token prefill, 6/4/2-bit packed weights) and INT8 CNN graphs to DXNN v9 without vendor `dx-com`. Outputs run on [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
+[Engineering documentation](docs/README.md)
+
 ## LLM Decode vs Stock DX-COM 2.5.1
 
 DX-M1 (FW 2.7.6, `dx-open-runtime` Rust). KL and top-1 vs FP32 on WikiText-2 (8×512) and 8 chat prompts.
