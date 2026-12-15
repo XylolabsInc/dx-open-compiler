@@ -29,10 +29,11 @@ dx-open-compiler compiles ONNX models into DXNN v9 files for the DEEPX DX-M1 NPU
 | --- | --- | --- | --- |
 | Linear: 1x1 conv, MatMul, Gemm (8 to 24576 inputs, any output width) | works | 449 of 450 | cosine to float ≥ 0.99994 |
 | Conv 1x1 and 3x3, depthwise 3x3 (common shapes) | works | 74 of 78 | cosine to float ≥ 0.99995 |
+| CNN graphs: INT8 conv chains, ReLU/ReLU6/SiLU/HardSwish, residual Add, Max/AveragePool (`dxcc cnn`) | works | 99 of 105 | 28 graphs match the host model |
 | Whole LLM packs (Qwen3-0.6B, LFM3-1.7B) | works | | [BENCHMARKS.md](BENCHMARKS.md) |
 | Feed-forward block in one graph | experimental | | in progress |
 | Packed 6-, 4- and 2-bit weights | works | | [BENCHMARKS.md](BENCHMARKS.md#packed-weights) |
-| Pooling, ONNX activations and elementwise ops, multi-layer ONNX graphs | not yet | | |
+| Stems with 3 channels, global pooling, Concat, Split, Resize, attention | not yet | | |
 
 \* Starting from the same INT8 tensors. The one linear layer that differs is compiled with our own lowering.
 
@@ -53,6 +54,7 @@ dxcc compile model.onnx --calib calib.npy -o model.dxnn --weights gptq
 
 | Command | Use |
 | --- | --- |
+| `dxcc cnn` | a convolutional network (Conv, activations, residual Add, pooling) as one graph, with `--check` and `--emulate` for the host model |
 | `dxcc rewrite` | ONNX rewrites that keep more of a model on the NPU (`pow2`, `div-const`, `softmax`, `rmsnorm`, `rotate-half`) |
 | `dxcc inspect FILE [--commands]` | sections, commands and named fields |
 | `dxcc sim FILE --input x.npy -o y.npy` | run a linear-layer file on the host with the device's INT8 arithmetic |
