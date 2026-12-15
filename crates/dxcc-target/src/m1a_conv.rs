@@ -162,7 +162,7 @@ impl ConvPlan {
     /// Weight bytes in SRAM of a PE's channels (whole 64-lane groups; the last group of a dense
     /// layer only its channels rounded up to 16).
     fn w_bytes(&self, ch: usize) -> usize {
-        if self.spec.depthwise { self.k_bytes() * lanes_of(ch) } else { self.k_bytes() * ch.next_multiple_of(16) }
+        self.k_bytes() * fetched(self, ch.next_multiple_of(16))
     }
 }
 
@@ -249,10 +249,12 @@ fn base_plan(spec: ConvSpec, int8_out: bool, gap: bool) -> Result<ConvPlan, Targ
     if depthwise && (n != c || k != 3) {
         return unsupported("depthwise convolutions other than 3x3 with one filter per channel");
     }
-    if !(k == 1 || k == 3) || !(s == 1 || s == 2) {
+    // a 3-channel image (the formatted RGB input) also takes 5x5 and 7x7 kernels [R]
+    let stem = c == 3 && !depthwise;
+    if !(k == 1 || k == 3 || stem && (k == 5 || k == 7)) || !(s == 1 || s == 2) {
         return unsupported(format!("{k}x{k} kernels with stride {s}"));
     }
-    if c < 16 || !c.is_multiple_of(8) || (c < LANES && !c.is_multiple_of(16) && c != 24) {
+    if (c < 16 && !stem) || !(c.is_multiple_of(8) || stem) {
         return unsupported(format!("{c} input channels"));
     }
     if n < 16 || !n.is_multiple_of(8) || (!int8_out && !n.is_multiple_of(LANES) && !(n.is_multiple_of(16) && n < LANES)) {
@@ -806,6 +808,10 @@ fn mode_for(p: &ConvPlan, int8_out: bool, residual: bool) -> u32 {
         return 0x2000_0800;
     }
     let mut m = 0x2000_0200;
+    if p.ce < 16 {
+        // a 3-channel stem batches by 4 [R]
+        return m | 0x0040_2000;
+    }
     if k == 1 {
         let f = batch_1x1(p);
         if f >= 4 {
@@ -906,14 +912,19 @@ fn convolution(p: &ConvPlan) -> Command {
 }
 
 /// Lanes a fetch of `ch` output channels moves: depthwise groups whole, dense ones their
-/// channels (rounded up to 16).
+/// channels (rounded up to 16), a partial group whole when its rows would not fill 64-byte
+/// units (K = 27 of a 3x3 stem) [R].
 fn fetched(p: &ConvPlan, ch: usize) -> usize {
-    if p.spec.depthwise { lanes_of(ch) } else { ch }
+    if p.spec.depthwise {
+        return lanes_of(ch);
+    }
+    let r = ch % LANES;
+    ch - r + if r != 0 && !(p.k_bytes() * r).is_multiple_of(LANES) { LANES } else { r }
 }
 
-/// The partial 64-channel group of a dense layer (its channels rounded up to 16), or 0.
+/// The partial 64-channel group of a dense layer (its lanes in the weight section), or 0.
 fn partial(p: &ConvPlan) -> usize {
-    if p.spec.depthwise { 0 } else { p.n16() % LANES }
+    if p.spec.depthwise { 0 } else { fetched(p, p.n16() % LANES) }
 }
 
 /// Scale and bias loads of one scale memory (words `at`..`at + 5`).
@@ -1180,18 +1191,12 @@ pub fn conv_command(p: &ConvPlan, io: &ConvIo, prev: Option<(&ConvPlan, u32)>) -
         x.set(98 + o, ((w as u32) << 16) | nlp);
         x.set(99 + o, ((p.c_filter() as u32) << 16) | (k32 << 11) | (k32 << 6));
         if k > 1 {
-            let top = a * s < p.pad;
-            let bottom = (b - 1) * s + k > h + p.pad;
-            let right = (p.wo - 1) * s + k > w + p.pad;
+            // padding of each side: the rows and columns the windows reach outside the image [R]
+            let top = p.pad.saturating_sub(a * s) as u32;
+            let bottom = ((b - 1) * s + k).saturating_sub(h + p.pad).min(p.pad) as u32;
+            let right = ((p.wo - 1) * s + k).saturating_sub(w + p.pad).min(p.pad) as u32;
             let pd = p.pad as u32;
-            x.set(
-                100 + o,
-                ((io.pad_code as u8 as u32) << 24)
-                    | if right { pd << 18 } else { 0 }
-                    | (pd << 12)
-                    | if top { pd } else { 0 }
-                    | if bottom { pd << 6 } else { 0 },
-            );
+            x.set(100 + o, ((io.pad_code as u8 as u32) << 24) | (right << 18) | (pd << 12) | top | (bottom << 6));
         }
         x.set(101 + o, ((2 * s32) << 4) | s32);
         x.set(102 + o, 0x41_0000);
@@ -1397,7 +1402,7 @@ pub fn pack_rows(p: &ConvPlan, q: &[i8]) -> Vec<u8> {
     let n16 = p.n16();
     let mut out = Vec::with_capacity(lanes_of(n) * taps * ce);
     for g in 0..ceil_div(n, LANES) {
-        let lanes = if p.spec.depthwise { LANES } else { (n16 - g * LANES).min(LANES) };
+        let lanes = fetched(p, (n16 - g * LANES).min(LANES));
         for t in 0..taps {
             for ci in 0..ce {
                 for lane in 0..lanes {
@@ -1438,7 +1443,7 @@ pub fn unpack_conv_weights(p: &ConvPlan, blob: &[u8]) -> Result<Unpacked, Target
     let mut q = vec![0i8; n * row];
     let mut at = 8 * n;
     for g in 0..ceil_div(n, LANES) {
-        let lanes = if p.spec.depthwise { LANES } else { (p.n16() - g * LANES).min(LANES) };
+        let lanes = fetched(p, (p.n16() - g * LANES).min(LANES));
         for t in 0..taps {
             for ci in 0..ce {
                 for lane in 0..lanes {

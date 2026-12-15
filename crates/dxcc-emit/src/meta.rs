@@ -118,12 +118,13 @@ pub fn graph_info(inputs: &[&str], outputs: &[&str], graph: &str) -> Vec<u8> {
 
 fn tensor(name: &str, shape: &[usize], t: &TensorLayout) -> Value {
     let (enc, layout, scale, bias) = match t.formatted {
+        f if f == dxcc_target::PACKED_RGB => ("UINT8", "PRE_FORMATTER", Value::Null, Value::Null),
         Some((s, b)) => ("INT8", "FORMATTED", json!(s), json!(b)),
         None => ("FLOAT32", "ALIGNED", Value::Null, Value::Null),
     };
     json!({
         "name": name,
-        "dtype": "FLOAT32",
+        "dtype": if enc == "UINT8" { "UINT8" } else { "FLOAT32" },
         "shape": shape,
         "name_encoded": t.name_encoded,
         "dtype_encoded": enc,

@@ -24,3 +24,4 @@ dxcc-emit.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+rayon.workspace = true

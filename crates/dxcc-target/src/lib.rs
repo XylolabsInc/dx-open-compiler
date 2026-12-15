@@ -84,6 +84,10 @@ pub struct TensorLayout {
     pub formatted: Option<(f64, f64)>,
 }
 
+/// [`TensorLayout::formatted`] of a packed RGB image input: uint8 `[H][W][3]` bytes as the camera
+/// gives them (`UINT8`, `PRE_FORMATTER`); the graph converts and formats it on the device.
+pub const PACKED_RGB: Option<(f64, f64)> = Some((0.0, 0.0));
+
 /// The chip-specific part of one compiled NPU graph.
 #[derive(Clone, Debug)]
 pub struct NpuGraph {

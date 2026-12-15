@@ -408,7 +408,47 @@ pub struct Compiled {
 }
 
 /// Lower an ONNX CNN with calibration samples (NCHW FP32, one per entry).
+/// Normalization of an RGB image input: the model reads `(u / 255 - mean) / std` per channel for
+/// the image's bytes u.
+#[derive(Clone, Copy, Debug)]
+pub struct Rgb {
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+impl Rgb {
+    /// Parse `m0,m1,m2:s0,s1,s2`.
+    pub fn parse(s: &str) -> Result<Rgb> {
+        let (m, sd) = s.split_once(':').context("--rgb MEAN:STD, three comma-separated values each")?;
+        let three = |t: &str| -> Result<[f32; 3]> {
+            let v: Vec<f32> = t.split(',').map(|x| x.trim().parse::<f32>()).collect::<Result<_, _>>()?;
+            v.try_into().map_err(|_| anyhow::anyhow!("three values expected in {t}"))
+        };
+        Ok(Rgb { mean: three(m)?, std: three(sd)? })
+    }
+    /// The image bytes of a normalized NCHW float image, packed [H][W][3], as floats.
+    pub fn bytes(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let mut out = vec![0f32; 3 * h * w];
+        for c in 0..3 {
+            for p in 0..h * w {
+                out[p * 3 + c] = ((x[c * h * w + p] * self.std[c] + self.mean[c]) * 255.0).round().clamp(0.0, 255.0);
+            }
+        }
+        out
+    }
+}
+
+/// Lower an ONNX CNN with calibration samples (NCHW FP32, one per entry); with `rgb` the graph
+/// reads packed uint8 RGB images and its first convolution takes the normalization.
+pub fn lower_rgb(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Compiled> {
+    lower_with(model, samples, rgb)
+}
+
 pub fn lower(model: &Path, samples: &[Vec<f32>]) -> Result<Compiled> {
+    lower_with(model, samples, None)
+}
+
+fn lower_with(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Compiled> {
     let g = dxcc_onnx::load(model)?;
     let (input, ishape, ls) = layers(&g)?;
     let mut names: Vec<String> = Vec::new();
@@ -435,8 +475,19 @@ pub fn lower(model: &Path, samples: &[Vec<f32>]) -> Result<Compiled> {
             hi_in = hi_in.max(v);
         }
     }
-    let iq = dxcc_quant::numerics::InputQuant::from_range(lo_in, hi_in)?;
+    let mut iq = dxcc_quant::numerics::InputQuant::from_range(lo_in, hi_in)?;
     let mut images = vec![Image { c: ishape[1], h: ishape[2], w: ishape[3], scale: iq.scale, zp: iq.zero_point as f32 }];
+    // an RGB input: codes are the bytes minus 128 (scale 1), padded with the code of the mean
+    // colour (exact zero padding when the means are equal)
+    let rgb_pad = rgb.map(|r| ((r.mean.iter().sum::<f32>() / 3.0 * 255.0).round() - 128.0).clamp(-128.0, 127.0));
+    if let Some(p) = rgb_pad {
+        if ishape[1] != 3 {
+            bail!("--rgb needs a 3-channel input, not {}", ishape[1]);
+        }
+        (iq.inv, iq.off) = (1.0, -128.0);
+        images[0].scale = 1.0;
+        images[0].zp = p;
+    }
     let mut id: BTreeMap<String, usize> = BTreeMap::new();
     id.insert(input, 0);
     let mut ops = Vec::new();
@@ -460,6 +511,24 @@ pub fn lower(model: &Path, samples: &[Vec<f32>]) -> Result<Compiled> {
                 let real = last || table; // scale and bias left in real units
                 let res = c.residual.as_ref().map(|rn| id[rn]);
                 let m = res.map(|ri| r15(images[ri].scale / s_out));
+                // the RGB normalization folds into the convolution that reads the image: with
+                // x' = code - pad, x_c = a_c x' + a_c (pad + 128) - mean_c / std_c, a_c = 1 / (255 std_c)
+                let mut cw = c.w.clone();
+                let mut cb = c.b.clone();
+                if let (Some(r), Some(p), 0) = (rgb, rgb_pad, xi) {
+                    if c.spec.depthwise {
+                        bail!("a depthwise convolution on the RGB input");
+                    }
+                    for o in 0..n {
+                        for (j, v) in cw[o * kk..(o + 1) * kk].iter_mut().enumerate() {
+                            let ch = j % 3;
+                            let a = 1.0 / (255.0 * r.std[ch] as f64);
+                            cb[o] += (*v as f64 * (a * (p as f64 + 128.0) - r.mean[ch] as f64 / r.std[ch] as f64)) as f32;
+                            *v = (*v as f64 * a) as f32;
+                        }
+                    }
+                }
+                let c = ConvNode { w: cw, b: cb, ..c };
                 for o in 0..n {
                     let row = &c.w[o * kk..(o + 1) * kk];
                     let amax = row.iter().fold(0f32, |a, v| a.max(v.abs()));
@@ -546,7 +615,7 @@ pub fn lower(model: &Path, samples: &[Vec<f32>]) -> Result<Compiled> {
             }
         }
     }
-    let graph = CnnGraph { images, inv: iq.inv, off: iq.off, ops };
+    let graph = CnnGraph { images, inv: iq.inv, off: iq.off, ops, rgb: rgb.is_some() };
     let o = graph.output();
     let output_shape = vec![1, o.c, o.h, o.w];
     let output_name = g.outputs.first().map(|v| v.name.clone()).unwrap_or_else(|| "y".into());
