@@ -14,9 +14,13 @@
 //! - every SRAM address a descriptor uses lies inside the 18 banks, and loads land in a bank the
 //!   command names for that PE;
 //! - every DRAM range (input and operand loads, stores, weight fetches, scale and bias loads) lies
-//!   inside its memory region.
+//!   inside its memory region;
+//! - a weight fetch's width field (bits 4-7 of word 125 or 210) is at most 4, and a packed fetch
+//!   (2, 4 or 6 bits, see [`crate::m1a_pack`]) sits on a linear command, has equal length halves
+//!   and fetches exactly its tile: n x K x width / 8 bytes.
 
-use crate::m1a::{BANK_UNITS, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, NONE4, SRAM_BANKS, UNIT};
+use crate::m1a::{BANK_UNITS, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, NONE4, SRAM_BANKS, UNIT};
+use crate::m1a_pack::width_field;
 use dxcc_command::Command;
 
 /// Classes of the linear command with an INT8 output (also data movement) and of the convolution
@@ -169,7 +173,8 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             k.dram(&format!("PE{pe} store"), Region::Output, c.get(base + 2), extent);
             k.sram(&format!("PE{pe} store"), c.get(base + 4), count * seg);
         }
-        // weight fetches: length in the high half of the second word
+        // weight fetches: length in the high half of the second word; the width in the PE's
+        // control word, with the tile shape (outputs, input rows) at 94 / 99 (PE1 85 words on)
         for (base, pe) in [(130, 0), (215, 1)] {
             if c.get(base) == 0 {
                 continue;
@@ -177,6 +182,24 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             let len = u64::from(c.high(base + 1));
             k.dram(&format!("PE{pe} weight fetch"), Region::Weight, c.get(base + 2), len);
             k.sram(&format!("PE{pe} weight fetch"), c.get(base + 3), len);
+            let off = 85 * pe;
+            let field = width_field(c.get(125 + off));
+            if field > 4 {
+                k.fail(format!("PE{pe} weight width field {field} (1 to 4: 2, 4, 6 or 8 bits)"));
+            } else if field > 0 && field < 4 {
+                let bits = 2 * u64::from(field);
+                let (n, rows) = (u64::from(c.low(94 + off)), u64::from(c.high(99 + off)));
+                if cls != CLS_LINEAR {
+                    k.fail(format!("PE{pe} packed weights on a command of class {cls:#x}"));
+                }
+                if c.low(base + 1) != c.high(base + 1)
+                    || n == 0
+                    || !n.is_multiple_of(LANES as u64)
+                    || n * rows * bits != 8 * UNIT as u64 * len
+                {
+                    k.fail(format!("PE{pe} {bits}-bit weight fetch of {len:#x} units does not match its {n} x {rows} tile"));
+                }
+            }
         }
         // scale and bias loads: segments of `seg` 64-byte units, `stride` apart
         if c.get(144) != 0 {
@@ -214,6 +237,7 @@ mod tests {
             silu: &silu,
             device_split: false,
             down_split: 1,
+            wbits: [8, 8],
         };
         let g = two_plane_ffn(&m).unwrap();
         let size = |n: &str| g.memory.iter().find(|m| m.name == n).unwrap().size as u64;
@@ -250,6 +274,7 @@ mod tests {
             silu: &silu,
             device_split: false,
             down_split: 1,
+            wbits: [8, 8],
         };
         for stop in [FfnStage::GateUp, FfnStage::Product, FfnStage::Down, FfnStage::Out] {
             let g = two_plane_ffn_rows(&m, rows, f, stop, RowsIo::Formatted).unwrap();
@@ -283,6 +308,7 @@ mod tests {
             silu: &silu,
             device_split: true,
             down_split: 1,
+            wbits: [8, 8],
         };
         let g = two_plane_ffn(&m).unwrap();
         let size = |n: &str| g.memory.iter().find(|m| m.name == n).unwrap().size as u64;
@@ -321,5 +347,36 @@ mod tests {
         bad[t].set(168, 0);
         bad[t].seal();
         assert!(check(&bad, &r).iter().any(|e| e.contains("PE1 names banks")));
+    }
+
+    #[test]
+    fn packed_streams() {
+        use crate::m1a_pack::{Width, Widths, pack};
+        let (cmds, r) = ffn();
+        let mut c = cmds.clone();
+        // the weight section of ffn() is not needed beyond its size: ones pack at 2 bits
+        let weight = vec![1u8; r.weight as usize];
+        let (w, rep) = pack(&mut c, &weight, &Widths::all(Width::Auto), true).unwrap();
+        assert!(rep.compacted && !rep.commands.is_empty());
+        let rp = Regions { weight: w.len() as u64, ..r };
+        assert_eq!(check(&c, &rp), Vec::<String>::new());
+        let t = rep.commands[0].0;
+        // a fetch length that no longer matches the tile
+        let mut bad = c.clone();
+        let len = bad[t].high(131);
+        bad[t].set_halves(131, len - 1, len - 1);
+        bad[t].seal();
+        assert!(check(&bad, &rp).iter().any(|e| e.contains("does not match")));
+        // unequal halves
+        let mut bad = c.clone();
+        bad[t].set_halves(131, len, len + 1);
+        bad[t].seal();
+        assert!(check(&bad, &rp).iter().any(|e| e.contains("does not match")));
+        // a width field beyond 4
+        let mut bad = c.clone();
+        let v = bad[t].get(125);
+        bad[t].set(125, (v & !0xF0) | 0x50);
+        bad[t].seal();
+        assert!(check(&bad, &rp).iter().any(|e| e.contains("width field 5")));
     }
 }

@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! Packed weights on M1A: 2, 4 or 6 bits per weight instead of 8.
+//!
+//! Bits 4-7 of the control words 125 (PE0) and 210 (PE1) of a command that fetches weights hold
+//! the weight width divided by two: 4 for INT8 (what DEEPX's compiler and ours write), 3, 2 and 1
+//! for 6-, 4- and 2-bit weights. A packed tile keeps the order of an INT8 tile (groups of 64 output
+//! channels, one row per input row) but stores each row of 64 lanes in 8 x width bytes, lane l at
+//! bits [l w, (l + 1) w), least significant bit first, signed two's complement. The weight fetch
+//! (words 131 and 216, both halves) shrinks to width / 8 of the INT8 length. Scales, biases and the
+//! input conversion do not change, and on a DX-M1 a packed graph's outputs equal those of the same
+//! values stored as INT8 (FORMAT.md section 3a, ORIGINS.md S17 and S18).
+//!
+//! [`pack`] rewrites a command stream and its weight section, [`unpack`] restores the INT8 form.
+//! Both reproduce our earlier Python packer, whose outputs are kept in `tests/fixtures/pack`.
+
+use crate::TargetError;
+use crate::m1a::{LANES, UNIT};
+use dxcc_command::Command;
+use std::collections::BTreeMap;
+
+/// Descriptor class of a weight fetch (words 130 and 215).
+const FETCH: u32 = 0x4001;
+/// Scale and bias load (first word), and the words holding the scale and bias sources.
+const PREFIX_LOAD: usize = 144;
+const PREFIX_WORDS: [usize; 2] = [146, 148];
+
+/// Words of one PE's weight fetch: descriptor, tile outputs (low half), input rows (high half),
+/// length, source, and the control word carrying the width.
+struct Slot {
+    fetch: usize,
+    n: usize,
+    k: usize,
+    len: usize,
+    src: usize,
+    ctrl: usize,
+}
+
+const SLOTS: [Slot; 2] =
+    [Slot { fetch: 130, n: 94, k: 99, len: 131, src: 132, ctrl: 125 }, Slot { fetch: 215, n: 179, k: 184, len: 216, src: 217, ctrl: 210 }];
+
+/// The control words that carry a width field.
+pub const WIDTH_WORDS: [usize; 2] = [125, 210];
+
+/// Weight widths the device decodes.
+pub const WIDTHS: [u8; 4] = [2, 4, 6, 8];
+
+/// The width field (bits 4-7) of a control word.
+pub fn width_field(ctrl: u32) -> u32 {
+    (ctrl >> 4) & 0xF
+}
+
+/// The weight width a control word declares: fields 1 to 4 are 2, 4, 6 and 8 bits.
+pub fn width(ctrl: u32) -> Option<u8> {
+    match width_field(ctrl) {
+        f @ 1..=4 => Some(2 * f as u8),
+        _ => None,
+    }
+}
+
+fn with_width(ctrl: u32, bits: u8) -> u32 {
+    (ctrl & !0xF0) | (u32::from(bits / 2) << 4)
+}
+
+/// The signed grid of a width: [-2^(w-1), 2^(w-1) - 1].
+pub fn grid(bits: u8) -> (i8, i8) {
+    if bits >= 8 { (i8::MIN, i8::MAX) } else { (-(1i8 << (bits - 1)), (1i8 << (bits - 1)) - 1) }
+}
+
+/// The narrowest width whose grid holds every value.
+pub fn bits_needed(v: &[i8]) -> u8 {
+    let (lo, hi) = v.iter().fold((0i8, 0i8), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+    [2, 4, 6].into_iter().find(|&b| lo >= grid(b).0 && hi <= grid(b).1).unwrap_or(8)
+}
+
+fn check_width(bits: u8) -> Result<(), TargetError> {
+    if WIDTHS.contains(&bits) { Ok(()) } else { Err(TargetError::Invalid(format!("weight width {bits} (2, 4, 6 or 8)"))) }
+}
+
+/// Rows of 64 INT8 lanes as packed rows of 8 x `bits` bytes, lane l at bits [l w, (l + 1) w),
+/// least significant bit first. Values outside the width's grid keep only their low bits.
+pub fn pack_rows(rows: &[i8], bits: u8) -> Vec<u8> {
+    assert!(matches!(bits, 2 | 4 | 6) && rows.len().is_multiple_of(LANES), "pack_rows: {} values at {bits} bits", rows.len());
+    let mask = (1u32 << bits) - 1;
+    let mut out = Vec::with_capacity(rows.len() * bits as usize / 8);
+    let (mut acc, mut have) = (0u32, 0u32);
+    for &v in rows {
+        acc |= (v as u8 as u32 & mask) << have;
+        have += u32::from(bits);
+        while have >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            have -= 8;
+        }
+    }
+    out
+}
+
+/// Inverse of [`pack_rows`]: signed values from packed rows.
+pub fn unpack_rows(packed: &[u8], bits: u8) -> Vec<i8> {
+    assert!(matches!(bits, 2 | 4 | 6), "unpack_rows: {bits} bits");
+    let (mask, sign) = ((1u32 << bits) - 1, 1u32 << (bits - 1));
+    let mut out = Vec::with_capacity(packed.len() * 8 / bits as usize);
+    let (mut acc, mut have) = (0u32, 0u32);
+    for &b in packed {
+        acc |= u32::from(b) << have;
+        have += 8;
+        while have >= u32::from(bits) {
+            let u = acc & mask;
+            out.push(if u & sign != 0 { (u as i32 - (1 << bits)) as i8 } else { u as i8 });
+            acc >>= bits;
+            have -= u32::from(bits);
+        }
+    }
+    out
+}
+
+/// One weight fetch of one command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tile {
+    pub cmd: usize,
+    /// 0: PE0's fetch (words 130-133), 1: PE1's (215-218)
+    pub pe: usize,
+    /// Output channels and input rows of the tile (words 94 / 179 low, 99 / 184 high).
+    pub n: usize,
+    pub k: usize,
+    /// Byte offset and length of the fetched bytes in the weight section.
+    pub src: usize,
+    pub len: usize,
+    /// Width the PE's control word declares.
+    pub bits: Option<u8>,
+    /// Equal halves of the length word, whole groups of 64 outputs, and a length of n K bits / 8
+    /// bytes: a weight tile this module can rewrite.
+    pub ok: bool,
+}
+
+/// Every weight fetch of a command stream, in command order.
+pub fn tiles(cmds: &[Command]) -> Vec<Tile> {
+    let mut out = Vec::new();
+    for (i, c) in cmds.iter().enumerate() {
+        for (pe, s) in SLOTS.iter().enumerate() {
+            if c.get(s.fetch) != FETCH || c.get(s.len) == 0 {
+                continue;
+            }
+            let (n, k) = (c.low(s.n) as usize, c.high(s.k) as usize);
+            let (hi, lo) = (c.high(s.len) as usize, c.low(s.len) as usize);
+            let bits = width(c.get(s.ctrl));
+            let ok = hi == lo && n > 0 && n.is_multiple_of(LANES) && bits.is_some_and(|b| n * k * b as usize == 8 * UNIT * hi);
+            out.push(Tile { cmd: i, pe, n, k, src: c.get(s.src) as usize * UNIT, len: hi * UNIT, bits, ok });
+        }
+    }
+    out
+}
+
+/// A width request: a fixed width, or the narrowest that holds a command's values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Width {
+    Auto,
+    Bits(u8),
+}
+
+/// Which width each command's weights get. A command named by index or by layer must be packable
+/// at its width; the default skips commands whose fetches are not weight tiles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Widths {
+    /// Commands not named below; `None` keeps them INT8.
+    pub default: Option<Width>,
+    /// By layer (word 2, high half).
+    pub layers: BTreeMap<u32, Width>,
+    /// By command index; overrides the layer.
+    pub commands: BTreeMap<usize, Width>,
+}
+
+impl Widths {
+    pub fn all(w: Width) -> Widths {
+        Widths { default: Some(w), ..Widths::default() }
+    }
+
+    /// The request for command `i` of layer `layer`, and whether it was named.
+    fn of(&self, i: usize, layer: u32) -> Option<(Width, bool)> {
+        match (self.commands.get(&i), self.layers.get(&layer)) {
+            (Some(&w), _) | (None, Some(&w)) => Some((w, true)),
+            (None, None) => self.default.map(|w| (w, false)),
+        }
+    }
+
+    fn check(&self) -> Result<(), TargetError> {
+        for w in self.default.iter().chain(self.layers.values()).chain(self.commands.values()) {
+            if let Width::Bits(b) = w {
+                check_width(*b)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What [`pack`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// (command, width) of every command whose weights were rewritten.
+    pub commands: Vec<(usize, u8)>,
+    pub notes: Vec<String>,
+    /// The tiles were moved together (otherwise each was packed where it was).
+    pub compacted: bool,
+    /// Blocks between tiles moved with them (prefix scales and biases of later layers).
+    pub moved_blocks: usize,
+    /// Weight section and fetched weight bytes, before and after.
+    pub weight_bytes: (usize, usize),
+    pub fetch_bytes: (usize, usize),
+}
+
+fn invalid<T>(msg: String) -> Result<T, TargetError> {
+    Err(TargetError::Invalid(msg))
+}
+
+/// Writes `data[i]`, the new bytes of `tiles[i]`, into a new weight section and points the tile
+/// sources at them. With `compact`, the tiles follow each other from the first tile on, in source
+/// order, and the blocks between them move along when a prefix word (146 scales, 148 biases)
+/// names their start; those words follow. Data between tiles that no prefix word names, or a tile
+/// this module does not understand, keeps every tile in place: shorter data leaves zeros behind,
+/// longer data must fit before the next tile in zeros. Returns the section, whether the tiles were
+/// moved together, and the number of blocks moved.
+fn relayout(
+    cmds: &mut [Command],
+    weight: &[u8],
+    tiles: &[Tile],
+    data: &[Vec<u8>],
+    compact: bool,
+) -> Result<(Vec<u8>, bool, usize), TargetError> {
+    let mut order: Vec<usize> = (0..tiles.len()).collect();
+    order.sort_by_key(|&i| (tiles[i].src, tiles[i].cmd, tiles[i].pe));
+    for (j, &i) in order.iter().enumerate() {
+        let t = &tiles[i];
+        if t.src + t.len > weight.len() {
+            return invalid(format!("command {}: weight fetch {:#x}+{:#x} outside the weight section", t.cmd, t.src, t.len));
+        }
+        if let Some(&next) = order.get(j + 1)
+            && tiles[next].src < t.src + t.len
+        {
+            return invalid(format!("commands {} and {}: overlapping weight fetches", t.cmd, tiles[next].cmd));
+        }
+    }
+    let first = tiles[order[0]].src;
+    let refs: Vec<(usize, usize, usize)> = cmds
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.get(PREFIX_LOAD) != 0)
+        .flat_map(|(i, c)| PREFIX_WORDS.iter().filter(|&&w| c.get(w) != 0).map(move |&w| (i, w, c.get(w) as usize * UNIT)))
+        .collect();
+    // blocks after the first tile that are not tiles
+    let mut gaps = Vec::new();
+    let mut cur = first;
+    for (a0, a1) in order.iter().map(|&i| (tiles[i].src, tiles[i].src + tiles[i].len)).chain([(weight.len(), weight.len())]) {
+        if a0 > cur {
+            gaps.push((cur, a0));
+        }
+        cur = cur.max(a1);
+    }
+    let movable = gaps.iter().all(|&(g0, g1)| refs.iter().filter(|r| (g0..g1).contains(&r.2)).map(|r| r.2).min() == Some(g0));
+    let moved_together = compact && movable && tiles.iter().all(|t| t.ok);
+    let mut out;
+    let mut moved: Vec<(usize, usize, usize)> = Vec::new();
+    if moved_together {
+        // segments in source order: tiles and the blocks between them
+        let mut segs: Vec<(usize, Option<usize>)> = order.iter().map(|&i| (tiles[i].src, Some(i))).collect();
+        segs.extend(gaps.iter().map(|&(g0, _)| (g0, None)));
+        segs.sort();
+        out = weight[..first].to_vec();
+        for (start, tile) in segs {
+            match tile {
+                None => {
+                    let end = gaps.iter().find(|g| g.0 == start).unwrap().1;
+                    moved.push((start, end, out.len()));
+                    out.extend_from_slice(&weight[start..end]);
+                }
+                Some(i) => {
+                    if !out.len().is_multiple_of(UNIT) || !data[i].len().is_multiple_of(UNIT) {
+                        return invalid(format!("command {}: tile not on a 64-byte boundary", tiles[i].cmd));
+                    }
+                    cmds[tiles[i].cmd].set(SLOTS[tiles[i].pe].src, (out.len() / UNIT) as u32);
+                    out.extend_from_slice(&data[i]);
+                }
+            }
+        }
+    } else {
+        out = weight.to_vec();
+        for (j, &i) in order.iter().enumerate() {
+            let t = &tiles[i];
+            let room = order.get(j + 1).map_or(weight.len(), |&n| tiles[n].src);
+            let d = &data[i];
+            if t.src + d.len() > room || weight[t.src + t.len.min(d.len())..t.src + d.len()].iter().any(|&b| b != 0) {
+                return invalid(format!("command {}: no room to rewrite the tile in place", t.cmd));
+            }
+            out[t.src..t.src + d.len()].copy_from_slice(d);
+            out[t.src + d.len()..t.src + t.len.max(d.len())].fill(0);
+        }
+    }
+    for &(i, w, v) in &refs {
+        if let Some(&(g0, _, to)) = moved.iter().find(|&&(g0, g1, _)| (g0..g1).contains(&v)) {
+            cmds[i].set(w, ((to + v - g0) / UNIT) as u32);
+        }
+    }
+    Ok((out, moved_together, moved.len()))
+}
+
+/// Stores the weights of `cmds` packed: per command the width `widths` asks for (the narrowest
+/// that holds its values for [`Width::Auto`]), then each tile packed, the width fields and fetch
+/// lengths set and every checksum recomputed. With `compact` the tiles move together and the
+/// returned weight section is shorter (see [`relayout`] for when they stay in place).
+pub fn pack(cmds: &mut [Command], weight: &[u8], widths: &Widths, compact: bool) -> Result<(Vec<u8>, Report), TargetError> {
+    widths.check()?;
+    let ts = tiles(cmds);
+    let mut rep = Report { weight_bytes: (weight.len(), weight.len()), ..Report::default() };
+    if ts.is_empty() {
+        rep.notes.push("no weight fetch: unchanged".into());
+        return Ok((weight.to_vec(), rep));
+    }
+    if let Some(t) = ts.iter().find(|t| t.bits.is_some_and(|b| b != 8)) {
+        return invalid(format!("command {}: the weights are packed already (unpack them first)", t.cmd));
+    }
+    let raw = |t: &Tile| -> Result<&[u8], TargetError> {
+        weight.get(t.src..t.src + t.len).ok_or_else(|| TargetError::Invalid(format!("command {}: weight fetch outside the section", t.cmd)))
+    };
+    let mut by_cmd: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, t) in ts.iter().enumerate() {
+        by_cmd.entry(t.cmd).or_default().push(i);
+    }
+    let mut bits_of: BTreeMap<usize, u8> = BTreeMap::new();
+    for (&c, idx) in &by_cmd {
+        let Some((want, named)) = widths.of(c, cmds[c].high(2)) else {
+            bits_of.insert(c, 8);
+            continue;
+        };
+        if !idx.iter().all(|&i| ts[i].ok) {
+            if named && want != Width::Bits(8) {
+                return invalid(format!("command {c}: its weight fetch is not a weight tile"));
+            }
+            rep.notes.push(format!("command {c}: weight fetch not a weight tile, kept INT8"));
+            bits_of.insert(c, 8);
+            continue;
+        }
+        let mut need = 2;
+        for &i in idx {
+            let v: Vec<i8> = raw(&ts[i])?.iter().map(|&b| b as i8).collect();
+            need = need.max(bits_needed(&v));
+        }
+        // a packed tile must stay whole 64-byte units
+        let fits = |b: u8| b == 8 || idx.iter().all(|&i| (ts[i].len / UNIT * b as usize).is_multiple_of(8));
+        let b = match want {
+            Width::Auto => WIDTHS.into_iter().filter(|&b| b >= need).find(|&b| fits(b)).unwrap_or(8),
+            Width::Bits(b) if b < need => return invalid(format!("command {c}: the weights need {need} bits, asked for {b}")),
+            Width::Bits(b) if !fits(b) => return invalid(format!("command {c}: a {b}-bit tile would not fill whole 64-byte units")),
+            Width::Bits(b) => b,
+        };
+        bits_of.insert(c, b);
+    }
+    let mut data = Vec::with_capacity(ts.len());
+    for t in &ts {
+        let bytes = raw(t)?;
+        let b = bits_of[&t.cmd];
+        data.push(if b == 8 { bytes.to_vec() } else { pack_rows(&bytes.iter().map(|&v| v as i8).collect::<Vec<_>>(), b) });
+    }
+    let (out, compacted, moved) = relayout(cmds, weight, &ts, &data, compact)?;
+    if compact && !compacted {
+        rep.notes.push("data between the tiles that no prefix word names: packed in place".into());
+    }
+    for (t, d) in ts.iter().zip(&data) {
+        if bits_of[&t.cmd] != 8 {
+            let units = (d.len() / UNIT) as u32;
+            cmds[t.cmd].set_halves(SLOTS[t.pe].len, units, units);
+        }
+    }
+    for (&c, &b) in &bits_of {
+        if b == 8 {
+            continue;
+        }
+        for w in WIDTH_WORDS {
+            if width_field(cmds[c].get(w)) == 4 {
+                let v = with_width(cmds[c].get(w), b);
+                cmds[c].set(w, v);
+            }
+        }
+        rep.commands.push((c, b));
+    }
+    for c in cmds.iter_mut() {
+        c.seal();
+    }
+    rep.compacted = compacted;
+    rep.moved_blocks = moved;
+    rep.weight_bytes.1 = out.len();
+    rep.fetch_bytes = (ts.iter().map(|t| t.len).sum(), data.iter().map(Vec::len).sum());
+    Ok((out, rep))
+}
+
+/// The INT8 form of a packed command stream and weight section (the inverse of [`pack`]); the
+/// number of commands that held packed weights. Unpacked tiles move apart again when the packed
+/// ones were moved together, so `unpack(pack(x)) == x` for the graphs both compilers write.
+pub fn unpack(cmds: &mut [Command], weight: &[u8]) -> Result<(Vec<u8>, usize), TargetError> {
+    let ts = tiles(cmds);
+    let packed: Vec<bool> = ts.iter().map(|t| t.bits.is_some_and(|b| b != 8)).collect();
+    if !packed.contains(&true) {
+        return Ok((weight.to_vec(), 0));
+    }
+    let mut data = Vec::with_capacity(ts.len());
+    for (t, &p) in ts.iter().zip(&packed) {
+        if p && !t.ok {
+            return invalid(format!("command {}: a packed fetch whose length does not match its tile", t.cmd));
+        }
+        let bytes = weight
+            .get(t.src..t.src + t.len)
+            .ok_or_else(|| TargetError::Invalid(format!("command {}: weight fetch outside the section", t.cmd)))?;
+        data.push(if p { unpack_rows(bytes, t.bits.unwrap()).into_iter().map(|v| v as u8).collect() } else { bytes.to_vec() });
+    }
+    let (out, _, _) = relayout(cmds, weight, &ts, &data, true)?;
+    let mut done: Vec<usize> = Vec::new();
+    for ((t, d), &p) in ts.iter().zip(&data).zip(&packed) {
+        if p {
+            let units = (d.len() / UNIT) as u32;
+            cmds[t.cmd].set_halves(SLOTS[t.pe].len, units, units);
+            done.push(t.cmd);
+        }
+    }
+    done.dedup();
+    for &c in &done {
+        for w in WIDTH_WORDS {
+            if matches!(width_field(cmds[c].get(w)), 1..=3) {
+                let v = with_width(cmds[c].get(w), 8);
+                cmds[c].set(w, v);
+            }
+        }
+    }
+    for c in cmds.iter_mut() {
+        c.seal();
+    }
+    Ok((out, done.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::m1a_check;
+
+    /// A seeded stream of values on the grid of `bits`.
+    fn values(n: usize, bits: u8, seed: u64) -> Vec<i8> {
+        let (lo, hi) = grid(bits.min(8));
+        let span = (i32::from(hi) - i32::from(lo) + 1) as u64;
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (i64::from(lo) + (s % span) as i64) as i8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_round_trip_and_lane_order() {
+        for b in [2u8, 4, 6] {
+            let v = values(64 * 7, b, u64::from(b));
+            let p = pack_rows(&v, b);
+            assert_eq!(p.len(), 7 * 8 * b as usize);
+            assert_eq!(unpack_rows(&p, b), v);
+        }
+        // 4 bits: lane 0 in the low nibble of byte 0, lane 1 in its high nibble
+        let mut row = [0i8; 64];
+        row[0] = -1;
+        row[1] = 3;
+        row[63] = -8;
+        let p = pack_rows(&row, 4);
+        assert_eq!((p[0], p[31]), (0x3F, 0x80));
+        // 6 bits: lane 1 spans bytes 0 and 1
+        let mut row = [0i8; 64];
+        row[1] = -32;
+        let p = pack_rows(&row, 6);
+        assert_eq!((p[0], p[1]), (0x00, 0x08));
+        // 2 bits: four lanes per byte
+        let mut row = [0i8; 64];
+        row[..4].copy_from_slice(&[1, -1, -2, 0]);
+        assert_eq!(pack_rows(&row, 2)[0], 0b00_10_11_01);
+        assert_eq!((bits_needed(&[1, -2]), bits_needed(&[7, -8]), bits_needed(&[31, -32]), bits_needed(&[-33])), (2, 4, 6, 8));
+    }
+
+    /// A linear layer of `n` outputs over `k` inputs built by the graph builder, its weights on
+    /// the grid of `bits`; returns the commands, the weight section and the INT8 matrix.
+    fn graph(k: usize, n: usize, bits: u8, pixels: usize) -> (Vec<Command>, Vec<u8>, Vec<i8>) {
+        use crate::m1a_graph::GraphBuilder;
+        let mut g = GraphBuilder::new(n * pixels);
+        let x = g.alloc_i8(k * pixels).unwrap();
+        if pixels == 1 {
+            g.input_flat(k, 10.0, 0.0, x).unwrap();
+        } else {
+            g.input_pixels(k, pixels, 10.0, 0.0, x).unwrap();
+        }
+        let q = values(n * k, bits, (k + n) as u64);
+        let out = g.output();
+        g.linear(x, pixels, &q, &vec![0.01; n], &vec![0.5; n], out).unwrap();
+        let ng = g.finish().unwrap();
+        (dxcc_command::decode(&ng.rmap).unwrap(), ng.weight, q)
+    }
+
+    /// Generous INPUT and OUTPUT regions: only the weight side changes here.
+    fn regions(weight: usize) -> m1a_check::Regions {
+        m1a_check::Regions { weight: weight as u64, input: 1 << 30, output: 1 << 30 }
+    }
+
+    #[test]
+    fn packs_and_unpacks_a_linear_layer() {
+        for (k, n, pixels) in [(2048, 2048, 1), (1024, 3072, 2), (128, 640, 1)] {
+            for b in [2u8, 4, 6] {
+                let (cmds, weight, q) = graph(k, n, b, pixels);
+                let mut packed = cmds.clone();
+                let (w, rep) = pack(&mut packed, &weight, &Widths::all(Width::Auto), true).unwrap();
+                assert!(rep.compacted, "{k}x{n} at {b}: {rep:?}");
+                assert!(rep.commands.iter().all(|&(_, x)| x == b));
+                let prefix = 8 * n.next_multiple_of(16);
+                assert_eq!(w.len(), prefix + n * k * b as usize / 8, "{k}x{n} at {b}");
+                assert_eq!(rep.fetch_bytes.1 * 8, rep.fetch_bytes.0 * b as usize);
+                assert!(m1a_check::check(&packed, &regions(w.len())).is_empty());
+                // every packed tile decodes to the INT8 tile it replaced
+                let before = tiles(&cmds);
+                let after = tiles(&packed);
+                assert_eq!(before.len(), after.len());
+                for (t0, t1) in before.iter().zip(&after) {
+                    assert_eq!((t1.bits, t1.ok, t1.len * 8), (Some(b), true, t0.len * b as usize));
+                    let dec = unpack_rows(&w[t1.src..t1.src + t1.len], b);
+                    assert!(dec.iter().zip(&weight[t0.src..t0.src + t0.len]).all(|(&a, &c)| a == c as i8));
+                }
+                // and the INT8 form comes back byte for byte
+                let mut back = packed.clone();
+                let (w2, count) = unpack(&mut back, &w).unwrap();
+                assert_eq!(count, rep.commands.len());
+                assert_eq!((back == cmds, w2 == weight), (true, true), "{k}x{n} at {b}");
+                // and the restored section holds the layer's matrix
+                let plan = crate::m1a::plan(crate::LinearSpec { k, n, flat_input: false }).unwrap();
+                let (q2, _, _) = crate::m1a::unpack_weights(&plan, &w2).unwrap();
+                assert_eq!(q2, q);
+            }
+        }
+    }
+
+    #[test]
+    fn widths_by_command_and_layer() {
+        let (cmds, weight, _) = graph(2048, 2048, 4, 1);
+        let fetching: Vec<usize> = tiles(&cmds).iter().map(|t| t.cmd).collect();
+        let (first, last) = (fetching[0], *fetching.last().unwrap());
+        // one command at 4 bits, the rest INT8
+        let w = Widths { commands: [(first, Width::Bits(4))].into(), ..Widths::default() };
+        let mut c = cmds.clone();
+        let (out, rep) = pack(&mut c, &weight, &w, true).unwrap();
+        assert_eq!(rep.commands, vec![(first, 4)]);
+        assert!(m1a_check::check(&c, &regions(out.len())).is_empty());
+        assert_eq!(width(c[first].get(125)), Some(4));
+        assert_eq!(width(c[last].get(125)), Some(8));
+        // a layer at 6 bits with one command at 8
+        let layer = cmds[first].high(2);
+        let w = Widths { layers: [(layer, Width::Bits(6))].into(), commands: [(last, Width::Bits(8))].into(), ..Widths::default() };
+        let mut c = cmds.clone();
+        let (_, rep) = pack(&mut c, &weight, &w, true).unwrap();
+        assert!(rep.commands.iter().all(|&(i, b)| b == 6 && i != last));
+        assert_eq!(rep.commands.len(), fetching.iter().collect::<std::collections::BTreeSet<_>>().len() - 1);
+        // too narrow a width is refused, as is an unknown one
+        assert!(pack(&mut cmds.clone(), &weight, &Widths::all(Width::Bits(2)), true).is_err());
+        assert!(pack(&mut cmds.clone(), &weight, &Widths::all(Width::Bits(5)), true).is_err());
+        // packing twice is refused
+        let mut c = cmds.clone();
+        let (out, _) = pack(&mut c, &weight, &Widths::all(Width::Auto), true).unwrap();
+        assert!(pack(&mut c.clone(), &out, &Widths::all(Width::Auto), true).is_err());
+    }
+
+    #[test]
+    fn packs_in_place_when_unnamed_data_sits_between_tiles() {
+        let (cmds, mut weight, _) = graph(2048, 2048, 6, 1);
+        let ts = tiles(&cmds);
+        // move the second tile one unit up and leave an unnamed unit of data in front of it
+        let t = ts.iter().map(|t| t.src).filter(|&s| s > ts[0].src).min().unwrap();
+        let mut cmds = cmds;
+        let mut w2 = weight[..t].to_vec();
+        w2.extend_from_slice(&[7u8; UNIT]);
+        w2.extend_from_slice(&weight[t..]);
+        for c in cmds.iter_mut() {
+            for s in &SLOTS {
+                if c.get(s.fetch) == FETCH && c.get(s.src) as usize * UNIT >= t {
+                    let v = c.get(s.src) + 1;
+                    c.set(s.src, v);
+                }
+            }
+        }
+        weight = w2;
+        let mut c = cmds.clone();
+        let (out, rep) = pack(&mut c, &weight, &Widths::all(Width::Auto), true).unwrap();
+        assert!(!rep.compacted && out.len() == weight.len());
+        assert_eq!(&out[t..t + UNIT], &[7u8; UNIT]);
+        let (back, _) = unpack(&mut c.clone(), &out).unwrap();
+        assert_eq!(back, weight);
+        // the same without compaction asked for
+        let mut c2 = cmds.clone();
+        let (out2, rep2) = pack(&mut c2, &weight, &Widths::all(Width::Auto), false).unwrap();
+        assert_eq!((out2, c2, rep2.compacted), (out, c, false));
+    }
+
+    #[test]
+    fn many_pixel_tiles_pack_on_their_fetching_commands() {
+        use crate::TensorLayout;
+        use crate::m1a_graph::{Blocks, GraphBuilder};
+        let (k, n, px) = (2048, 2048, 128);
+        let mut g = GraphBuilder::new(n * px);
+        let layout = TensorLayout {
+            shape_encoded: vec![1, px, k],
+            align_unit: 64,
+            transpose: None,
+            size: k * px,
+            name_encoded: "%arg0",
+            region: "INPUT",
+            formatted: None,
+        };
+        let x: Blocks = g.input_blocks(k, px, layout).unwrap();
+        let q = values(n * k, 6, 3);
+        let out = g.output();
+        g.linear_rows(x, (0, px), (&q, &vec![0.01; n], &vec![0.0; n]), out).unwrap();
+        let ng = g.finish().unwrap();
+        let cmds = dxcc_command::decode(&ng.rmap).unwrap();
+        let mut c = cmds.clone();
+        let (w, rep) = pack(&mut c, &ng.weight, &Widths::all(Width::Auto), true).unwrap();
+        assert!(rep.compacted && !rep.commands.is_empty());
+        // commands that reuse a tile keep field 0
+        for (a, b) in cmds.iter().zip(&c) {
+            if a.get(130) == 0 && a.get(0) == crate::m1a::CLS_LINEAR {
+                assert_eq!((width_field(a.get(125)), width_field(b.get(125))), (0, 0));
+            }
+        }
+        let (back, _) = unpack(&mut c, &w).unwrap();
+        assert_eq!((back, c), (ng.weight, cmds));
+    }
+}

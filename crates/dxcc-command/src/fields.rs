@@ -14,6 +14,8 @@ pub enum Part {
     High,
     Low,
     Byte(u8),
+    /// `count` bits from bit `shift` on.
+    Bits(u8, u8),
     F32,
 }
 
@@ -54,9 +56,10 @@ pub const FIELDS: &[Field] = &[
     f("pe0_in_bank", 120, Byte(0), "PE0: SRAM bank holding the INT8 input (0x3f none)"),
     f("pe0_w_bank", 120, Byte(1), "PE0: first SRAM bank of the tile's weights (0x3f none)"),
     f("pe0_out_bank", 120, Byte(2), "PE0: SRAM bank receiving the outputs (0x3f none)"),
-    f("pe0_ctrl", 125, Word, "PE0: 0x1 compute, 0x2 last command of a layer, 0x4 scale reload follows, 0x40 weight fetch"),
+    f("pe0_ctrl", 125, Word, "PE0: 0x1 compute, 0x2 last command of a layer, 0x4 scale reload follows, 0x40 INT8 weight fetch"),
+    f("pe0_wwidth", 125, Bits(4, 4), "PE0: weight width / 2 on a command that fetches weights: 4 INT8, 3, 2, 1 packed 6, 4, 2 bits"),
     f("pe0_wdma", 130, Word, "PE0 weight fetch descriptor (0x4001)"),
-    f("pe0_wdma_len", 131, High, "PE0 weight bytes fetched, 64-byte units (silicon-confirmed)"),
+    f("pe0_wdma_len", 131, High, "PE0 weight bytes fetched, 64-byte units (silicon-confirmed; packed: width / 8 of INT8)"),
     f("pe0_wdma_len_b", 131, Low, "PE0 weight length copy (changing it alone had no effect on silicon)"),
     f("pe0_wdma_src", 132, Word, "PE0 weight source, 64-byte units from the weight base (silicon-confirmed)"),
     f("pe0_wdma_dst", 133, Word, "PE0 weight SRAM destination (0x4000000 | bank * 0x800)"),
@@ -83,6 +86,7 @@ pub const FIELDS: &[Field] = &[
     f("pe1_w_bank", 205, Byte(1), "PE1: first SRAM bank of the tile's weights"),
     f("pe1_out_bank", 205, Byte(2), "PE1: SRAM bank receiving the outputs"),
     f("pe1_ctrl", 210, Word, "PE1: control bits as pe0_ctrl"),
+    f("pe1_wwidth", 210, Bits(4, 4), "PE1: weight width / 2, as pe0_wwidth"),
     f("pe1_wdma_len", 216, High, "PE1 weight bytes fetched, 64-byte units"),
     f("pe1_wdma_src", 217, Word, "PE1 weight source, 64-byte units (silicon-confirmed)"),
     f("pe1_wdma_dst", 218, Word, "PE1 weight SRAM destination"),
@@ -125,6 +129,7 @@ pub fn read(cmd: &Command, field: &Field) -> FieldValue {
         High => FieldValue::U(w >> 16),
         Low => FieldValue::U(w & 0xFFFF),
         Byte(b) => FieldValue::U((w >> (8 * b as u32)) & 0xFF),
+        Bits(shift, count) => FieldValue::U((w >> shift) & ((1u32 << count) - 1)),
         F32 => FieldValue::F(f32::from_bits(w)),
     }
 }
@@ -146,7 +151,9 @@ pub type Description = (Vec<(&'static Field, FieldValue)>, Vec<(usize, u32)>);
 
 /// Named non-zero fields of one command, and the words no field covers.
 pub fn describe(cmd: &Command) -> Description {
-    let named: Vec<_> = FIELDS.iter().filter(|f| cmd.get(f.word) != 0).map(|f| (f, read(cmd, f))).collect();
+    // bit fields only when they are set (their word carries other fields)
+    let shown = |f: &Field| cmd.get(f.word) != 0 && !(matches!(f.part, Bits(..)) && read(cmd, f) == FieldValue::U(0));
+    let named: Vec<_> = FIELDS.iter().filter(|f| shown(f)).map(|f| (f, read(cmd, f))).collect();
     let covered = |i: usize| FIELDS.iter().any(|f| f.word == i);
     let rest = cmd.nonzero().filter(|&(i, _)| !covered(i)).collect();
     (named, rest)

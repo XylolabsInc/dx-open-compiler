@@ -1,5 +1,6 @@
 /target/
 *.dxnn
+!/tests/fixtures/pack/*.dxnn
 __pycache__/
 *.pyc
 /refs/

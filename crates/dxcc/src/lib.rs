@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! Library side of the `dxcc` command line: reading back compiled linear layers and simulating
-//! them on the host with the device's INT8 arithmetic.
+//! them on the host with the device's INT8 arithmetic, and storing a file's weights packed.
 
 pub mod npy;
 pub mod refcheck;
 
 use anyhow::{Context, Result, bail};
-use dxcc_container::Dxnn;
+use dxcc_container::{Dxnn, Kind, pyjson};
 use dxcc_quant::numerics::{InputQuant, linear_int8};
+use dxcc_target::m1a_pack::{self, Report, Width, Widths};
 use dxcc_target::{LinearSpec, Target};
+use serde_json::Value;
 
 /// One linear NPU graph read back from a DXNN file.
 pub struct DecodedLinear {
@@ -41,8 +43,8 @@ pub fn decode_linear(target: &dyn Target, d: &Dxnn) -> Result<DecodedLinear> {
     let (ishape, oshape) = (shape(inp), shape(out));
     let spec = LinearSpec { k: ishape.iter().product(), n: oshape.iter().product(), flat_input: ishape.len() == 2 };
     let rmap = d.section(&["compiled_data", npu, &g, "rmap"]).context("rmap")?;
-    let weight = d.section(&["compiled_data", npu, &g, "weight"]).context("weight")?;
-    let (q, scale, bias) = target.unpack_linear(spec, weight)?;
+    let weight = int8_weight(rmap, d.section(&["compiled_data", npu, &g, "weight"]).context("weight")?)?;
+    let (q, scale, bias) = target.unpack_linear(spec, &weight)?;
     let (inv, off) = target.input_constants(spec, rmap)?;
     Ok(DecodedLinear {
         spec,
@@ -122,6 +124,132 @@ fn node_attrs(n: &dxcc_onnx::proto::NodeProto) -> std::collections::BTreeMap<Str
             Some((a.name.clone().unwrap_or_default(), v))
         })
         .collect()
+}
+
+/// The INT8 form of a weight section whose command stream may hold packed weights.
+pub fn int8_weight(rmap: &[u8], weight: &[u8]) -> Result<Vec<u8>> {
+    let mut cmds = dxcc_command::decode(rmap)?;
+    Ok(m1a_pack::unpack(&mut cmds, weight)?.0)
+}
+
+fn width_of(v: &Value) -> Result<Width> {
+    match v {
+        Value::String(s) if s == "auto" => Ok(Width::Auto),
+        Value::Number(n) => match n.as_u64() {
+            Some(b @ (2 | 4 | 6 | 8)) => Ok(Width::Bits(b as u8)),
+            _ => bail!("weight width {n} (2, 4, 6, 8 or \"auto\")"),
+        },
+        _ => bail!("weight width {v} (2, 4, 6, 8 or \"auto\")"),
+    }
+}
+
+/// Widths from JSON: `{"default": W, "layers": {"<layer>": W}, "commands": {"<index>": W}}`, each
+/// key optional, W a width (2, 4, 6, 8) or "auto". Without "default" other commands stay INT8.
+pub fn widths_from_json(v: &Value) -> Result<Widths> {
+    let obj = v.as_object().context("weight widths: expected a JSON object")?;
+    let mut w = Widths::default();
+    for (key, val) in obj {
+        match key.as_str() {
+            "default" => w.default = Some(width_of(val)?),
+            "layers" | "commands" => {
+                let map = val.as_object().with_context(|| format!("weight widths: {key} must be an object"))?;
+                for (k, b) in map {
+                    let i: usize = k.parse().with_context(|| format!("weight widths: {key} key {k}"))?;
+                    if key == "layers" {
+                        w.layers.insert(u32::try_from(i)?, width_of(b)?);
+                    } else {
+                        w.commands.insert(i, width_of(b)?);
+                    }
+                }
+            }
+            _ => bail!("weight widths: unknown key {key} (default, layers, commands)"),
+        }
+    }
+    Ok(w)
+}
+
+/// `--bits`: "auto", one width for every command, or the path of a JSON file for
+/// [`widths_from_json`].
+pub fn parse_widths(spec: &str) -> Result<Widths> {
+    if spec == "auto" {
+        return Ok(Widths::all(Width::Auto));
+    }
+    if let Ok(b) = spec.parse::<u64>() {
+        return Ok(Widths::all(width_of(&Value::from(b))?));
+    }
+    let text = std::fs::read(spec).with_context(|| format!("reading weight widths {spec}"))?;
+    widths_from_json(&serde_json::from_slice(&text).with_context(|| format!("parsing {spec}"))?)
+}
+
+/// Paths of the `rmap` sections of a file's NPU graphs.
+fn graphs(d: &Dxnn) -> Vec<Vec<String>> {
+    d.paths().filter(|p| p.last().map(String::as_str) == Some("rmap")).cloned().collect()
+}
+
+fn sibling<'a>(rmap: &'a [String], name: &'a str) -> Vec<&'a str> {
+    let mut p: Vec<&str> = rmap.iter().map(String::as_str).collect();
+    *p.last_mut().unwrap() = name;
+    p
+}
+
+/// Replaces a graph's weight section and command stream, and the WEIGHT size and total size in
+/// its rmap_info (written back in the text layout it was read in).
+fn replace_weight(d: &mut Dxnn, rmap_path: &[String], rmap: Vec<u8>, weight: Vec<u8>) -> Result<()> {
+    let (wp, ip) = (sibling(rmap_path, "weight"), sibling(rmap_path, "rmap_info"));
+    let old = d.section(&wp).context("weight section")?.len();
+    let raw = d.section(&ip).context("rmap_info")?.to_vec();
+    let mut info: Value = serde_json::from_slice(&raw)?;
+    let style = [pyjson::Style::Indent2, pyjson::Style::Line, pyjson::Style::Compact]
+        .into_iter()
+        .find(|&s| pyjson::to_string(&info, s).as_bytes() == raw)
+        .context("rmap_info is not in a text layout we write back")?;
+    let mem = info["memory"].as_array_mut().context("rmap_info: memory")?;
+    let entry = mem.iter_mut().find(|m| m["name"] == "WEIGHT").context("rmap_info: no WEIGHT region")?;
+    if entry["size"].as_u64() != Some(old as u64) {
+        bail!("rmap_info: WEIGHT size {} does not match the weight section ({old} B)", entry["size"]);
+    }
+    entry["size"] = Value::from(weight.len());
+    let total = info["size"].as_u64().context("rmap_info: size")?;
+    info["size"] = Value::from(total + weight.len() as u64 - old as u64);
+    d.set_section(&ip, Kind::Str, pyjson::to_string(&info, style).into_bytes());
+    d.set_section(&wp, Kind::Bytes, weight);
+    d.set_section(&sibling(rmap_path, "rmap"), Kind::Bytes, rmap);
+    Ok(())
+}
+
+/// Stores the weights of every NPU graph of `d` packed (see [`m1a_pack::pack`]): command
+/// streams, weight sections and rmap_info sizes; the container header follows when it is written.
+pub fn pack_file(d: &mut Dxnn, widths: &Widths, compact: bool) -> Result<Vec<(String, Report)>> {
+    let mut out = Vec::new();
+    for p in graphs(d) {
+        let path: Vec<&str> = p.iter().map(String::as_str).collect();
+        let mut cmds = dxcc_command::decode(d.section(&path).context("rmap")?)?;
+        let weight = d.section(&sibling(&p, "weight")).context("weight section")?.to_vec();
+        let (w, rep) = m1a_pack::pack(&mut cmds, &weight, widths, compact).with_context(|| p.join("/"))?;
+        replace_weight(d, &p, dxcc_command::encode(&mut cmds, true), w)?;
+        out.push((p[..p.len() - 1].join("/"), rep));
+    }
+    if out.is_empty() {
+        bail!("no command stream");
+    }
+    Ok(out)
+}
+
+/// The INT8 form of a packed file (the inverse of [`pack_file`]); the number of commands that
+/// held packed weights.
+pub fn unpack_file(d: &mut Dxnn) -> Result<usize> {
+    let mut n = 0;
+    for p in graphs(d) {
+        let path: Vec<&str> = p.iter().map(String::as_str).collect();
+        let mut cmds = dxcc_command::decode(d.section(&path).context("rmap")?)?;
+        let weight = d.section(&sibling(&p, "weight")).context("weight section")?.to_vec();
+        let (w, count) = m1a_pack::unpack(&mut cmds, &weight).with_context(|| p.join("/"))?;
+        if count > 0 {
+            replace_weight(d, &p, dxcc_command::encode(&mut cmds, true), w)?;
+        }
+        n += count;
+    }
+    Ok(n)
 }
 
 pub fn cosine(a: &[f32], b: &[f32]) -> f64 {

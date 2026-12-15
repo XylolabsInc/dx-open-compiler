@@ -167,6 +167,10 @@ enum Cmd {
         /// With --rows: FFN channels per chunk (the scratch holds one chunk's rows)
         #[arg(long, default_value_t = 512)]
         chunk: usize,
+        /// Weight widths of the gate/up and down projections: W or W1,W2 with 8 (INT8) or 6, 4, 2
+        /// (packed; q13 and q2 must lie on that width's grid)
+        #[arg(long)]
+        bits: Option<String>,
     },
     /// Build an LFM3 ShortConv operator (in_proj, B*x, causal depthwise conv over the state, C*conv,
     /// out_proj) as one graph with two-plane INT8 inputs to both linear layers (tools/llm/sconv.py prep)
@@ -182,6 +186,29 @@ enum Cmd {
         /// Stop after a stage and output it (in-proj, combined, conv, product, planes)
         #[arg(long)]
         until: Option<String>,
+        /// Weight widths of in_proj and out_proj: W or W1,W2 with 8 (INT8) or 6, 4, 2 (packed)
+        #[arg(long)]
+        bits: Option<String>,
+    },
+    /// Store a file's weights packed at 2, 4 or 6 bits (DX-M1), or with --unpack as INT8 again
+    Pack {
+        input: PathBuf,
+        output: PathBuf,
+        /// auto (per command the narrowest width that holds its values), one width (2, 4, 6, 8)
+        /// for every command, or a JSON file {"default": W, "layers": {"<layer>": W},
+        /// "commands": {"<index>": W}} (W a width or "auto"; unnamed commands stay INT8 without
+        /// "default")
+        #[arg(long, default_value = "auto")]
+        bits: String,
+        /// Pack each tile where it is: the fetches shrink, the weight section keeps its size
+        #[arg(long)]
+        in_place: bool,
+        /// Write the INT8 form of a packed file instead
+        #[arg(long)]
+        unpack: bool,
+        /// Write what was packed as JSON
+        #[arg(long)]
+        report: Option<PathBuf>,
     },
     /// Check command streams before they run on a device: checksums, SRAM bank words, processing
     /// element blocks and DMA ranges against the memory regions (exit status 1 on any problem)
@@ -254,6 +281,17 @@ fn write_graph_shaped(
     }
     dx.write(output)?;
     Ok(())
+}
+
+/// `--bits W` or `--bits W1,W2` for the two linear layers of a fused graph (default INT8).
+fn two_widths(bits: Option<&str>) -> Result<[u8; 2]> {
+    let Some(s) = bits else { return Ok([8, 8]) };
+    let v: Vec<u8> = s.split(',').map(|x| x.trim().parse::<u8>().with_context(|| format!("--bits {s}"))).collect::<Result<_>>()?;
+    match v[..] {
+        [a] => Ok([a, a]),
+        [a, b] => Ok([a, b]),
+        _ => bail!("--bits takes one or two widths, got {s}"),
+    }
 }
 
 fn target(name: &str) -> Result<Box<dyn dxcc_target::Target>> {
@@ -508,7 +546,7 @@ fn main() -> Result<()> {
             }
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
-        Cmd::Ffn2 { dir, output, profile, until, device_split, rows, raw_io, chunk } => {
+        Cmd::Ffn2 { dir, output, profile, until, device_split, rows, raw_io, chunk, bits } => {
             use dxcc_target::m1a_graph::{FfnStage, Pwl, RowsIo, TwoPlaneFfn, ffn_rows_shapes, two_plane_ffn_rows, two_plane_ffn_until};
             let stop = match until.as_deref() {
                 None => FfnStage::Out,
@@ -552,6 +590,7 @@ fn main() -> Result<()> {
                 silu: &pwl,
                 device_split: device_split || cfg["device_split"].as_bool() == Some(true),
                 down_split: cfg["down_split"].as_u64().unwrap_or(1) as usize,
+                wbits: two_widths(bits.as_deref())?,
             };
             let g = match rows {
                 Some(r) => {
@@ -569,7 +608,7 @@ fn main() -> Result<()> {
             };
             println!("{}: d={d} f={f} commands={} layers={} weight_bytes={}", output.display(), g.commands, g.layers, g.weight.len());
         }
-        Cmd::Sconv { dir, output, profile, until } => {
+        Cmd::Sconv { dir, output, profile, until, bits } => {
             use dxcc_target::m1a_graph::{ConvStage, TwoPlaneShortConv, two_plane_short_conv_until};
             let stop = match until.as_deref() {
                 None => ConvStage::Out,
@@ -599,6 +638,7 @@ fn main() -> Result<()> {
                 q_out: &qo,
                 s_out: &sout.data,
                 taps: &taps.data,
+                wbits: two_widths(bits.as_deref())?,
             };
             let g = two_plane_short_conv_until(&m, stop)?;
             write_graph(&g, "sconv", &profile, &output)?;
@@ -610,6 +650,54 @@ fn main() -> Result<()> {
                 g.layers,
                 g.weight.len()
             );
+        }
+        Cmd::Pack { input, output, bits, in_place, unpack, report } => {
+            let mut d = Dxnn::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            let reps = if unpack {
+                let n = dxcc::unpack_file(&mut d)?;
+                println!("{}: {n} commands back to INT8", output.display());
+                Vec::new()
+            } else {
+                dxcc::pack_file(&mut d, &dxcc::parse_widths(&bits)?, !in_place)?
+            };
+            let issues = validate(&d)?;
+            if !issues.is_empty() {
+                bail!("the packed file fails validation:\n{}", issues.join("\n"));
+            }
+            d.write(&output)?;
+            for (g, r) in &reps {
+                let mut by_width = std::collections::BTreeMap::new();
+                for &(_, b) in &r.commands {
+                    *by_width.entry(b).or_insert(0usize) += 1;
+                }
+                let widths: Vec<String> = by_width.iter().map(|(b, n)| format!("{n} at {b} bits")).collect();
+                println!(
+                    "{}: {g}: commands packed: {}; weight {} -> {} B ({}), fetched {} -> {} B",
+                    output.display(),
+                    if widths.is_empty() { "none".into() } else { widths.join(", ") },
+                    r.weight_bytes.0,
+                    r.weight_bytes.1,
+                    if r.compacted { "tiles moved together" } else { "in place" },
+                    r.fetch_bytes.0,
+                    r.fetch_bytes.1
+                );
+                for n in &r.notes {
+                    println!("  {n}");
+                }
+            }
+            if let Some(path) = report {
+                let v: Vec<serde_json::Value> = reps
+                    .iter()
+                    .map(|(g, r)| {
+                        serde_json::json!({
+                            "graph": g, "commands": r.commands, "compacted": r.compacted, "moved_blocks": r.moved_blocks,
+                            "weight_bytes": [r.weight_bytes.0, r.weight_bytes.1], "fetch_bytes": [r.fetch_bytes.0, r.fetch_bytes.1],
+                            "notes": r.notes,
+                        })
+                    })
+                    .collect();
+                std::fs::write(path, serde_json::to_string_pretty(&v)?)?;
+            }
         }
         Cmd::Validate { files } => {
             let mut bad = 0;
