@@ -122,7 +122,8 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             if c.get(13) != 0 && c.get(83) == 0 {
                 k.fail("PE0 block (word 83) disabled on a command with operation flags (word 13)".into());
             }
-            if b1 != NONE4 && (c.get(168) == 0 || c.get(210) == 0) {
+            // a formatter block has no word 83/168 but its row-pitch word 77/162 [R]
+            if b1 != NONE4 && ((c.get(168) == 0 && c.get(162) == 0) || c.get(210) == 0) {
                 k.fail("PE1 names banks but its block (words 168, 210) is disabled".into());
             }
             if matches!(cls, CLS_LINEAR | CLS_LINEAR_INT8 | CLS_FIRST_CONV) && b1 == NONE4 && c.get(177) != 0x8001_0000 {

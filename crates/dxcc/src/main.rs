@@ -195,6 +195,10 @@ enum Cmd {
         /// `m0,m1,m2:s0,s1,s2` (calibration stays normalized NCHW; --emulate takes the bytes [N, H, W, 3])
         #[arg(long)]
         rgb: Option<String>,
+        /// With --rgb: keep the 64-byte formatter (PRE_FORMATTER input) instead of device-formed
+        /// patches of the first convolution (PRE_IM2COL input, rows padded to 64 bytes)
+        #[arg(long)]
+        rgb_formatter: bool,
         /// With --emulate: also run the float model on the same images and write its outputs here
         #[arg(long)]
         float_out: Option<PathBuf>,
@@ -675,6 +679,7 @@ fn main() -> Result<()> {
             emu_out,
             check,
             rgb,
+            rgb_formatter,
             float_out,
             probe,
             calib_method,
@@ -698,7 +703,7 @@ fn main() -> Result<()> {
             if ranges_out.is_some() {
                 ropts.table = Some(Default::default());
             }
-            let rgb = rgb.as_deref().map(dxcc::cnn::Rgb::parse).transpose()?;
+            let rgb = rgb.as_deref().map(dxcc::cnn::Rgb::parse).transpose()?.map(|r| dxcc::cnn::Rgb { im2col: !rgb_formatter, ..r });
             let cal = npy::read(&calib)?;
             if cal.shape.len() != 4 {
                 bail!("calibration images must be [N, C, H, W], got {:?}", cal.shape);

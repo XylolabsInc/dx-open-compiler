@@ -871,6 +871,9 @@ pub enum Import {
 pub struct Rgb {
     pub mean: [f32; 3],
     pub std: [f32; 3],
+    /// Let the device form the first convolution's patches when it qualifies (the host pads each
+    /// image row to 64 bytes, `PRE_IM2COL`); else the 64-byte formatter (`PRE_FORMATTER`).
+    pub im2col: bool,
 }
 
 impl Rgb {
@@ -881,7 +884,7 @@ impl Rgb {
             let v: Vec<f32> = t.split(',').map(|x| x.trim().parse::<f32>()).collect::<Result<_, _>>()?;
             v.try_into().map_err(|_| anyhow::anyhow!("three values expected in {t}"))
         };
-        Ok(Rgb { mean: three(m)?, std: three(sd)? })
+        Ok(Rgb { mean: three(m)?, std: three(sd)?, im2col: true })
     }
     /// The image bytes of a normalized NCHW float image, packed [H][W][3], as floats.
     pub fn bytes(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
@@ -1244,14 +1247,22 @@ pub fn lower_with(
     }
     let output_name = g.outputs.first().map(|v| v.name.clone()).unwrap_or_else(|| "y".into());
     if cut.is_empty() {
-        let graph = CnnGraph { images, inv: iq.inv, off: iq.off, ops, rgb: rgb.is_some(), bytes_in: false, outputs: Vec::new() };
+        let mut graph =
+            CnnGraph { images, inv: iq.inv, off: iq.off, ops, rgb: rgb.is_some(), bytes_in: false, im2col: None, outputs: Vec::new() };
+        if rgb.is_some_and(|r| r.im2col) {
+            dxcc_target::m1a_cnn::im2col_stem(&mut graph);
+        }
         let o = graph.output();
         let output_shape = vec![1, o.c, o.h, o.w];
         return Ok(Compiled { graph, input_shape: ishape, output_shape, output_name, parts: Vec::new() });
     }
     let outs: Vec<usize> = cut.outputs.iter().map(|v| get(&slot, v).map(|s| s.img)).collect::<Result<_>>()?;
     let host_in: Vec<usize> = cut.host_in.iter().map(|v| get(&slot, v).map(|s| s.img)).collect::<Result<_>>()?;
-    let full = CnnGraph { images, inv: iq.inv, off: iq.off, ops, rgb: rgb.is_some(), bytes_in: false, outputs: outs.clone() };
+    let mut full =
+        CnnGraph { images, inv: iq.inv, off: iq.off, ops, rgb: rgb.is_some(), bytes_in: false, im2col: None, outputs: outs.clone() };
+    if rgb.is_some_and(|r| r.im2col) {
+        dxcc_target::m1a_cnn::im2col_stem(&mut full);
+    }
     let parts = partition(&full, &slot, &outs, &host_in, &externals)?;
     let graph = parts[0].graph.clone();
     Ok(Compiled { graph, input_shape: ishape, output_shape: Vec::new(), output_name, parts })
@@ -1437,6 +1448,7 @@ fn partition(
         ops: ops_b,
         rgb: false,
         bytes_in: true,
+        im2col: None,
         outputs: b_outs.iter().map(|o| mb[o]).collect(),
     };
     let part_b = Part { values: values_of(&mb), graph: gb, imports: imported };

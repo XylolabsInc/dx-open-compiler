@@ -258,7 +258,9 @@ fn base_plan(spec: ConvSpec, int8_out: bool, gap: bool) -> Result<ConvPlan, Targ
     if !(k == 1 || k == 3 || stem && (k == 5 || k == 7)) || !(s == 1 || s == 2) {
         return unsupported(format!("{k}x{k} kernels with stride {s}"));
     }
-    if (c < 8 && !stem) || !(c.is_multiple_of(8) || stem) {
+    // the patches of a 3x3 or 7x7 RGB stem formed on the device (27 or 147 lanes) [R]
+    let patches = k == 1 && !depthwise && (c == 27 || c == 147);
+    if (c < 8 && !stem) || !(c.is_multiple_of(8) || stem || patches) {
         return unsupported(format!("{c} input channels"));
     }
     if n < 8 || !n.is_multiple_of(8) || (!int8_out && !n.is_multiple_of(LANES) && !(n.is_multiple_of(16) && n < LANES)) {

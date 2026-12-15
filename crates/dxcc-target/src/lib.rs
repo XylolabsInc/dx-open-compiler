@@ -89,6 +89,11 @@ pub struct TensorLayout {
 /// unchanged; the graph converts and formats them on the device.
 pub const PACKED_RGB: Option<(f64, f64)> = Some((0.0, 0.0));
 
+/// [`TensorLayout::formatted`] of an RGB image input whose rows the host pads to 64 bytes
+/// (`UINT8`, `PRE_IM2COL`): the graph converts the bytes and forms the first convolution's
+/// patches on the device.
+pub const PADDED_RGB: Option<(f64, f64)> = Some((1.0, 0.0));
+
 /// The chip-specific part of one compiled NPU graph.
 #[derive(Clone, Debug)]
 pub struct NpuGraph {

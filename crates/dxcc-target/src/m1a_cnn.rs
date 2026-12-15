@@ -179,6 +179,39 @@ impl Op {
     }
 }
 
+/// An RGB input whose first convolution reads patches the device forms [R]: the host pads each
+/// image row to 64 bytes (`PRE_IM2COL`), a byte conversion writes the codes to the OUTPUT region,
+/// and the formatter writes one pixel of `3 k^2` lanes (taps outer, colors inner, rounded up to
+/// 64) per output pixel of that convolution. Image 0 of the graph is then this patch image and
+/// the first convolution a 1x1 convolution over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Im2col {
+    /// the RGB image
+    pub h: usize,
+    pub w: usize,
+    /// the first convolution's kernel, stride and padding (each side)
+    pub k: usize,
+    pub s: usize,
+    pub pad: usize,
+}
+
+impl Im2col {
+    pub fn ho(&self) -> usize {
+        (self.h + 2 * self.pad - self.k) / self.s + 1
+    }
+    pub fn wo(&self) -> usize {
+        (self.w + 2 * self.pad - self.k) / self.s + 1
+    }
+    /// Bytes of one host row (three bytes per pixel, padded to 64).
+    pub fn pitch(&self) -> usize {
+        (3 * self.w).next_multiple_of(LANES)
+    }
+    /// Lanes of one patch pixel.
+    pub fn lanes(&self) -> usize {
+        (3 * self.k * self.k).next_multiple_of(LANES)
+    }
+}
+
 /// A graph on one image input: tensor 0 is the input after its conversion with (inv, off).
 #[derive(Clone, Debug)]
 pub struct CnnGraph {
@@ -193,6 +226,8 @@ pub struct CnnGraph {
     /// the device converts to codes `u - 128` in place; the tensors read from it are images
     /// stored inside image 0 (codes of another graph, passed through the host).
     pub bytes_in: bool,
+    /// With `rgb`: the device forms the first convolution's patches (image 0 is the patch image).
+    pub im2col: Option<Im2col>,
     /// Images written at the start of the OUTPUT region in this order, read back as one FP32
     /// `[1, words]` output (INT8 images as their bytes); empty: the last convolution's FP32
     /// result as an NCHW output.
@@ -773,6 +808,266 @@ fn rgb_input(cmds: &mut Vec<Command>, arena: &mut Arena, x0: &Image, img_at: u32
     Ok(())
 }
 
+/// Split `total` rows into the fewest runs of at most `max`, the first runs one row longer.
+fn split_rows(total: usize, max: usize) -> Vec<usize> {
+    let n = total.div_ceil(max.max(1));
+    (0..n).map(|i| total / n + usize::from(i < total % n)).collect()
+}
+
+/// Rewrite an RGB graph whose first convolution qualifies to read the patches of [`Im2col`]:
+/// a dense 3x3 or 7x7 convolution of the input alone, stride 1 or 2, on an image at least 96
+/// pixels wide with an even number of rows and output rows. DEEPX's compiler forms the patches
+/// on the device for such stems and keeps the 64-byte formatter for narrower images and 5x5
+/// kernels [R].
+pub fn im2col_stem(g: &mut CnnGraph) -> bool {
+    if !g.rgb || g.bytes_in || g.im2col.is_some() {
+        return false;
+    }
+    let x0 = g.images[0].clone();
+    let Some(Op::Conv(c)) = g.ops.first() else { return false };
+    let sp = c.spec;
+    if c.x != 0 || sp.depthwise || sp.c != 3 || !matches!(sp.k, 3 | 7) || !matches!(sp.s, 1 | 2) || c.residual.is_some() || c.gap {
+        return false;
+    }
+    if x0.w < 96 || !x0.h.is_multiple_of(2) || g.ops.iter().skip(1).any(|o| o.inputs().contains(&0)) {
+        return false;
+    }
+    let ic = Im2col { h: x0.h, w: x0.w, k: sp.k, s: sp.s, pad: sp.k / 2 };
+    if !ic.ho().is_multiple_of(2) || formatter_rows(&ic).is_err() {
+        return false;
+    }
+    let k2 = 3 * sp.k * sp.k;
+    g.images[0] = Image { c: k2, h: ic.ho(), w: ic.wo(), ..x0 };
+    if let Some(Op::Conv(c)) = g.ops.first_mut() {
+        c.spec = ConvSpec { c: k2, h: ic.ho(), w: ic.wo(), k: 1, s: 1, ..sp };
+    }
+    g.im2col = Some(ic);
+    true
+}
+
+/// Output rows of each formatter command (per PE): each PE forms half of the rows, in the fewest
+/// commands whose patches fit three banks [R].
+fn formatter_rows(ic: &Im2col) -> Result<Vec<usize>, TargetError> {
+    let bank = crate::m1a::BANK_BYTES;
+    let mut max = 3 * bank / (ic.wo() * ic.lanes());
+    while max > 0 && ((max - 1) * ic.s + ic.k) * ic.pitch() > bank {
+        max -= 1;
+    }
+    if max == 0 {
+        return unsupported("an RGB image whose patch rows do not fit the formatter's banks");
+    }
+    Ok(split_rows(ic.ho() / 2, max))
+}
+
+/// Constants of the uint8 conversion (word 13 `0x188`) for codes `u x inv + off`: the device
+/// computes `u x word 17 + word 16` on the raw byte, as the `0x88` conversion with words 17 and
+/// 18 (a multiplier of 255 saturated every code on a DX-M1); DEEPX's compiler repeats the pair
+/// in words 21 and 18 [R] [S].
+fn u8_conversion(inv: f32, off: f32) -> (f32, f32) {
+    (inv, off)
+}
+
+/// The host-padded RGB bytes converted to codes in the OUTPUT region at `dst` (rows of
+/// `pitch` bytes): class `0x808`, word 13 `0x188`, each PE converting half of the rows in
+/// double-buffered passes of at most two banks [R].
+fn byte_convert_rows(cmds: &mut Vec<Command>, ic: &Im2col, dst: u32, inv: f32, off: f32) {
+    let bank = crate::m1a::BANK_BYTES;
+    let (h, w, pu) = (ic.h, ic.w, (ic.pitch() / LANES) as u32);
+    let half = h / 2;
+    let runs = split_rows(half, 2 * bank / ic.pitch());
+    let b = crate::m1a::banks(runs[0] * ic.pitch()) as u32;
+    // set j, PE p: input at 2 b (2 j + p), output b banks above it
+    let bank_of = |j: usize, p: usize| 2 * b * (2 * j as u32 + p as u32);
+    let mut a = 0;
+    let mut prev: Option<(usize, usize)> = None;
+    for (i, &r) in runs.iter().enumerate() {
+        let (px, u) = ((r * w) as u32, r as u32 * pu);
+        let mut x = Command::default();
+        x.set(0, CLS_CONV_INT8);
+        x.set(1, 0x0040_2000);
+        x.set(13, 0x188);
+        x.set(14, 0x7F);
+        x.set(15, 0xFFFF_FF80);
+        x.set_f32(16, off);
+        x.set_f32(17, inv);
+        x.set_f32(18, off);
+        x.set_f32(21, inv);
+        for pe in 0..2 {
+            let o = 85 * pe;
+            let row0 = pe * half + a;
+            let ib = bank_of(i % 2, pe);
+            for (k, v) in [
+                (83, px * 64),
+                (85, u << 16),
+                (92, 0x8001_0004),
+                (94, 0x40_0040),
+                (95, ((r as u32) << 16) | w as u32),
+                (96, px),
+                (97, (3 << 16) | r as u32),
+                (98, (w as u32) << 16),
+                (101, 0x21),
+                (102, 0x41_0000),
+                (113, 0x2000_0000),
+                (116, u),
+                (118, 0x1E00),
+                (119, (1u32 << 30) / w as u32 + 1),
+                (125, 1),
+                (134, 0x4001_0000 | u),
+                (135, u),
+                (136, row0 as u32 * pu),
+                (137, u),
+                (138, sram(ib)),
+            ] {
+                x.set(k + o, v);
+            }
+            x.set(120 + o, 0x3F00_3F00 | ((ib + b) << 16) | ib);
+            if let Some((pa, pr)) = prev {
+                converted_rows_store(&mut x, o, pr as u32 * pu, dst + (pe * half + pa) as u32 * pu, bank_of((i + 1) % 2, pe) + b);
+            }
+        }
+        cmds.push(x);
+        prev = Some((a, r));
+        a += r;
+    }
+    let mut st = Command::default();
+    st.set(0, crate::m1a::CLS_STORE_INPUT);
+    let (pa, pr) = prev.unwrap();
+    for pe in 0..2 {
+        let o = 85 * pe;
+        st.set(94 + o, 0x40_0000);
+        st.set(120 + o, 0x3F3F_3F3F);
+        st.set(125 + o, 2);
+        converted_rows_store(&mut st, o, pr as u32 * pu, dst + (pe * half + pa) as u32 * pu, bank_of((runs.len() - 1) % 2, pe) + b);
+    }
+    cmds.push(st);
+}
+
+fn converted_rows_store(x: &mut Command, o: usize, u: u32, at: u32, bank: u32) {
+    x.set(139 + o, 0x4001_0000 | u);
+    x.set(140 + o, u);
+    x.set(141 + o, at);
+    x.set(142 + o, u);
+    x.set(143 + o, sram(bank));
+}
+
+/// The formatter that writes the patch image at `img_at` from the converted rows at `src`
+/// (class `0x8`, then `0x808` with the store of the previous command, layer 1): each PE forms half
+/// of the output rows, double-buffered, the patch pixels `lanes` bytes wide in blocks of 64 [R].
+fn im2col_format(cmds: &mut Vec<Command>, ic: &Im2col, src: u32, img_at: u32, pad_code: i8) -> Result<(), TargetError> {
+    let runs = formatter_rows(ic)?;
+    let (ho, wo, k, s, pad) = (ic.ho(), ic.wo(), ic.k, ic.s, ic.pad);
+    let (pu, lanes) = ((ic.pitch() / LANES) as u32, ic.lanes() as u32);
+    let segs = lanes / LANES as u32;
+    let half = ho / 2;
+    let in_rows = |a: usize, b: usize| {
+        let lo = (a * s) as isize - pad as isize;
+        let hi = ((b - 1) * s + k) as isize - pad as isize - 1;
+        let (c0, c1) = (lo.max(0) as usize, (hi.min(ic.h as isize - 1)) as usize);
+        (c0, c1 + 1 - c0, (-lo).max(0) as u32, (hi - (ic.h as isize - 1)).max(0) as u32)
+    };
+    let ib = crate::m1a::banks(((runs[0] - 1) * s + k) * ic.pitch()) as u32;
+    let ob = crate::m1a::banks(runs[0] * wo * lanes as usize) as u32;
+    let bank_of = |j: usize, p: usize| (ib + ob) * (2 * j as u32 + p as u32);
+    let right = (((wo - 1) * s + k) as isize - pad as isize - ic.w as isize).max(0) as u32;
+    // the row pitch in units, and a quarter of the bytes of a row's last unit [R]
+    let last = ((3 * ic.w - 1) % LANES + 1) as u32 / 4;
+    let w77 = ((0x8000 | (pu << 6) | last) << 16) | (pu << 5);
+    let store = |x: &mut Command, o: usize, a: usize, r: usize, bank: u32| {
+        let px = (r * wo) as u32;
+        x.set(139 + o, ((0x4000 | segs) << 16) | px);
+        x.set(140 + o, if segs > 1 { (ho * wo) as u32 } else { px });
+        x.set(141 + o, img_at + (a * wo) as u32);
+        x.set(142 + o, px);
+        x.set(143 + o, sram(bank));
+    };
+    let mut a = 0;
+    let mut prev: Option<(usize, usize)> = None;
+    for (i, &r) in runs.iter().enumerate() {
+        let px = (r * wo) as u32;
+        let mut x = Command::default();
+        x.set(0, if prev.is_some() { CLS_CONV_INT8 } else { 0x8 });
+        x.set(1, 0x2000_0000);
+        x.set_halves(2, 1, 0);
+        for pe in 0..2 {
+            let o = 85 * pe;
+            let oa = pe * half + a;
+            let (r0, nr, top, bottom) = in_rows(oa, oa + r);
+            let u = nr as u32 * pu;
+            let bi = bank_of(i % 2, pe);
+            for (j, v) in [
+                (77, w77),
+                (79, (px << 16) | (2 * px)),
+                (80, ((wo as u32) << 16) | r as u32),
+                (92, 0x8001_0007),
+                (94, (if prev.is_some() { lanes } else { 3 * (k * k) as u32 } << 16) | lanes),
+                (95, ((r as u32) << 16) | wo as u32),
+                (96, px),
+                (97, (3 << 16) | nr as u32),
+                (98, (ic.w as u32) << 16),
+                (99, (3 << 16) | ((k as u32) << 11) | ((k as u32) << 6)),
+                (100, ((pad_code as u8 as u32) << 24) | (right << 18) | ((pad as u32) << 12) | (bottom << 6) | top),
+                (101, ((2 * s as u32) << 4) | s as u32),
+                (102, 0x41_0000),
+                (113, 0x2000_0000),
+                (116, px * segs),
+                (125, 1),
+                (134, 0xC001_0000 | u),
+                (135, u),
+                (136, src + r0 as u32 * pu),
+                (137, u),
+                (138, sram(bi)),
+            ] {
+                x.set(j + o, v);
+            }
+            x.set(120 + o, 0x3F00_3F00 | ((bi + ib) << 16) | bi);
+            if let Some((pa, pr)) = prev {
+                store(&mut x, o, pe * half + pa, pr, bank_of((i + 1) % 2, pe) + ib);
+            }
+        }
+        cmds.push(x);
+        prev = Some((a, r));
+        a += r;
+    }
+    let (pa, pr) = prev.unwrap();
+    let mut st = Command::default();
+    st.set(0, crate::m1a::CLS_STORE_INPUT);
+    st.set_halves(2, 1, 0);
+    for pe in 0..2 {
+        let o = 85 * pe;
+        st.set(94 + o, lanes << 16);
+        st.set(120 + o, 0x3F3F_3F3F);
+        st.set(125 + o, 2);
+        store(&mut st, o, pe * half + pa, pr, bank_of((runs.len() - 1) % 2, pe) + ib);
+    }
+    cmds.push(st);
+    Ok(())
+}
+
+/// The patches of the first convolution from the codes of an `[h][w][3]` image: lane
+/// `(ky k + kx) 3 + color` of each output pixel, `pad` outside the image.
+pub fn im2col_host(ic: &Im2col, x: &[i8], pad: i8) -> Codes {
+    let (ho, wo, k) = (ic.ho(), ic.wo(), ic.k);
+    let c = 3 * k * k;
+    let mut v = vec![pad; ho * wo * c];
+    for oy in 0..ho {
+        for ox in 0..wo {
+            for ky in 0..k {
+                for kx in 0..k {
+                    let iy = (oy * ic.s + ky) as isize - ic.pad as isize;
+                    let ix = (ox * ic.s + kx) as isize - ic.pad as isize;
+                    if iy < 0 || ix < 0 || iy as usize >= ic.h || ix as usize >= ic.w {
+                        continue;
+                    }
+                    let src = (iy as usize * ic.w + ix as usize) * 3;
+                    let dst = (oy * wo + ox) * c + (ky * k + kx) * 3;
+                    v[dst..dst + 3].copy_from_slice(&x[src..src + 3]);
+                }
+            }
+        }
+    }
+    Codes { h: ho, w: wo, c, v }
+}
+
 /// First-fit allocation of the OUTPUT region in 64-byte units.
 struct Arena {
     free: Vec<(u32, u32)>,
@@ -940,6 +1235,13 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
     if g.bytes_in {
         // the bytes as rows of 64 three-byte pixels, converted in place
         byte_convert(&mut cmds, x0.w / 3, 64, at[0], g.inv, g.off)?;
+    } else if let Some(ic) = g.im2col {
+        let packed = (ic.h * ic.pitch() / LANES) as u32;
+        let packed_at = arena.alloc(packed);
+        let (inv, off) = u8_conversion(g.inv, g.off);
+        byte_convert_rows(&mut cmds, &ic, packed_at, inv, off);
+        im2col_format(&mut cmds, &ic, packed_at, at[0], x0.pad_code())?;
+        arena.release(packed_at, packed);
     } else if g.rgb {
         rgb_input(&mut cmds, &mut arena, x0, at[0], g.inv, g.off)?;
     } else if passes.len() == 1 {
@@ -955,7 +1257,8 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
         let last = *passes.last().unwrap();
         cmds.push(store_input_rows(&in_plan, last, (passes.len() - 1) % 2, row_at(last)));
     }
-    let mut layer = 3u32;
+    // DEEPX's compiler numbers the layer after the formatter 2 [R]
+    let mut layer = if g.im2col.is_some() { 2u32 } else { 3 };
     let mut ci = 0;
     for (i, op) in g.ops.iter().enumerate() {
         let y = op.output();
@@ -1074,6 +1377,8 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
     let n_cmds = cmds.len();
     let input_bytes = if g.bytes_in {
         64 * x0.w
+    } else if let Some(ic) = g.im2col {
+        ic.h * ic.pitch()
     } else if g.rgb {
         3 * x0.pixels()
     } else {
@@ -1114,13 +1419,23 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
         commands: n_cmds,
         layers: layer as usize,
         input: TensorLayout {
-            shape_encoded: if g.bytes_in { vec![1, x0.w / 3, 64, 3] } else { vec![1, x0.h, x0.w, x0.c] },
+            shape_encoded: match g.im2col {
+                Some(ic) => vec![1, ic.h, ic.w, 3],
+                None if g.bytes_in => vec![1, x0.w / 3, 64, 3],
+                None => vec![1, x0.h, x0.w, x0.c],
+            },
             align_unit: 64,
             transpose: if g.rgb || g.bytes_in { None } else { Some("CHANNEL_FIRST_TO_LAST") },
             size: input_bytes,
             name_encoded: "%arg0",
             region: "INPUT",
-            formatted: if g.rgb || g.bytes_in { crate::PACKED_RGB } else { None },
+            formatted: if g.im2col.is_some() {
+                crate::PADDED_RGB
+            } else if g.rgb || g.bytes_in {
+                crate::PACKED_RGB
+            } else {
+                None
+            },
         },
         output,
         rmap,
@@ -1296,6 +1611,13 @@ pub fn emulate_trace(g: &CnnGraph, x: &[f32]) -> Result<Trace, TargetError> {
         for i in g.input_leaves() {
             codes[i] = Some(from_blocks(&b[g.offset(i) as usize * 64..], &g.images[i]));
         }
+    } else if let Some(ic) = g.im2col {
+        // packed [H][W][3] bytes (given as floats), converted byte by byte, then the patches
+        if x.len() != 3 * ic.h * ic.w {
+            return Err(TargetError::Invalid(format!("input of {} values, expected {}", x.len(), 3 * ic.h * ic.w)));
+        }
+        let v: Vec<i8> = x.iter().map(|&u| quantize_input(u, g.inv, g.off)).collect();
+        codes[0] = Some(im2col_host(&ic, &v, x0.pad_code()));
     } else {
         if x.len() != x0.c * x0.pixels() {
             return Err(TargetError::Invalid(format!("input of {} values, expected {}", x.len(), x0.c * x0.pixels())));
@@ -1462,6 +1784,7 @@ mod tests {
             off: 0.0,
             ops: Vec::new(),
             rgb: false,
+            im2col: None,
             bytes_in: false,
             outputs: Vec::new(),
         };
@@ -1526,5 +1849,26 @@ mod tests {
             let xv = (i % 16) as f32 - 4.0;
             assert_eq!(v as f32, (xv - 10.0).max(-8.0), "output {i}");
         }
+    }
+
+    /// The patch image of a 3x3 stride-2 stem: lane `(ky 3 + kx) 3 + color`, the pad code outside.
+    #[test]
+    fn im2col_patches_and_formatter_rows() {
+        let ic = Im2col { h: 4, w: 4, k: 3, s: 2, pad: 1 };
+        let x: Vec<i8> = (0..48).map(|i| i as i8).collect();
+        let p = im2col_host(&ic, &x, -7);
+        assert_eq!((p.h, p.w, p.c), (2, 2, 27));
+        // output pixel (1, 1) reads rows 1..4 and columns 1..4: tap (0, 0) is input (1, 1)
+        let px = &p.v[3 * 27..4 * 27];
+        assert_eq!(&px[0..3], &x[(4 + 1) * 3..(4 + 1) * 3 + 3]);
+        // output pixel (0, 0): tap (0, 0) is above the image
+        assert_eq!(&p.v[0..3], &[-7, -7, -7]);
+        // rows per formatter command as in DEEPX's compiles of 640 x 480 and 7x7 stems [R]
+        let yolo = Im2col { h: 480, w: 640, k: 3, s: 2, pad: 1 };
+        assert_eq!(formatter_rows(&yolo).unwrap(), vec![18, 17, 17, 17, 17, 17, 17]);
+        let r50 = Im2col { h: 224, w: 224, k: 7, s: 2, pad: 3 };
+        assert_eq!((r50.pitch(), r50.lanes()), (704, 192));
+        assert_eq!(formatter_rows(&r50).unwrap(), vec![14; 4]);
+        assert_eq!(split_rows(320, 136), vec![107, 107, 106]);
     }
 }

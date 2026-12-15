@@ -119,6 +119,7 @@ pub fn graph_info(inputs: &[&str], outputs: &[&str], graph: &str) -> Vec<u8> {
 fn tensor(name: &str, shape: &[usize], t: &TensorLayout) -> Value {
     let (enc, layout, scale, bias) = match t.formatted {
         f if f == dxcc_target::PACKED_RGB => ("UINT8", "PRE_FORMATTER", Value::Null, Value::Null),
+        f if f == dxcc_target::PADDED_RGB => ("UINT8", "PRE_IM2COL", Value::Null, Value::Null),
         Some((s, b)) => ("INT8", "FORMATTED", json!(s), json!(b)),
         None => ("FLOAT32", "ALIGNED", Value::Null, Value::Null),
     };
