@@ -228,6 +228,9 @@ pub struct CnnGraph {
     pub bytes_in: bool,
     /// With `rgb`: the device forms the first convolution's patches (image 0 is the patch image).
     pub im2col: Option<Im2col>,
+    /// Keep images in SRAM between the one-command convolutions that write and read them,
+    /// instead of storing and loading them (DEEPX's compiler at its default level) [R].
+    pub resident: bool,
     /// Images written at the start of the OUTPUT region in this order, read back as one FP32
     /// `[1, words]` output (INT8 images as their bytes); empty: the last convolution's FP32
     /// result as an NCHW output.
@@ -1068,6 +1071,264 @@ pub fn im2col_host(ic: &Im2col, x: &[i8], pad: i8) -> Codes {
     Codes { h: ho, w: wo, c, v }
 }
 
+/// An image kept in SRAM between the convolutions that write and read it [R]: each PE's part in
+/// its own banks as `[blocks][rows][w][64]`, the rows a 3x3 reader of the other PE's rows needs
+/// copied around them (class 0 SRAM-to-SRAM copies) before that reader runs.
+#[derive(Clone, Debug)]
+struct Resident {
+    /// rows of each PE's part (its own rows and the copied ones)
+    rows: [(usize, usize); 2],
+    /// rows each PE writes
+    own: [(usize, usize); 2],
+    bank: [usize; 2],
+    nb: [usize; 2],
+}
+
+impl Resident {
+    fn stride(&self, pe: usize, w: usize) -> usize {
+        (self.rows[pe].1 - self.rows[pe].0) * w
+    }
+}
+
+/// SRAM banks of one convolution that reads or writes a resident image, or runs while one is
+/// live: the weights from bank 0, then the input, output and residual of each PE.
+#[derive(Clone, Copy, Debug)]
+struct OpBanks {
+    input: [usize; 2],
+    output: [usize; 2],
+    residual: [usize; 2],
+}
+
+/// A one-command convolution whose PEs split the output rows evenly (the form an SRAM-resident
+/// image is written and read by).
+fn resident_form(p: &ConvPlan) -> bool {
+    p.fetch
+        && p.load
+        && !p.prefetch
+        && !p.chan_split
+        && !p.own_weights
+        && !p.gap
+        && !p.single()
+        && p.out_rows[0].0 == 0
+        && p.out_rows[0].1 == p.out_rows[1].0
+        && p.out_rows[1].1 == p.ho
+}
+
+/// The free run of `n` banks nearest the top (or the bottom, from `floor`) of SRAM.
+fn free_run(used: &[bool; SRAM_BANKS], n: usize, top: bool, floor: usize) -> Option<usize> {
+    if n == 0 {
+        return Some(floor);
+    }
+    let fits = |a: usize| a + n <= SRAM_BANKS && (a..a + n).all(|b| !used[b]);
+    if top { (floor..=SRAM_BANKS.saturating_sub(n)).rev().find(|&a| fits(a)) } else { (floor..SRAM_BANKS).find(|&a| fits(a)) }
+}
+
+/// Which images stay in SRAM and the banks of the convolutions around them: every image a
+/// one-command convolution writes and only one-command convolutions read (as input or residual)
+/// with a layout all its readers share, while the banks fit; an image that does not fit is
+/// dropped and the plan repeated.
+fn plan_resident(
+    g: &CnnGraph,
+    single: &[Option<ConvPlan>],
+    roots: &[usize],
+    outputs: &[usize],
+) -> (Vec<Option<Resident>>, Vec<Option<OpBanks>>) {
+    let n_img = g.images.len();
+    let n_ops = g.ops.len();
+    let simple = |i: usize| -> Option<&ConvPlan> { single[i].as_ref() };
+    let mut banned = vec![false; n_img];
+    'again: loop {
+        let mut res: Vec<Option<Resident>> = vec![None; n_img];
+        for (i, op) in g.ops.iter().enumerate() {
+            let Op::Conv(c) = op else { continue };
+            let y = c.y;
+            if banned[y] || !c.int8_out || y == 0 || roots[y] != y || !g.children(y).is_empty() || outputs.contains(&y) {
+                continue;
+            }
+            let Some(p) = simple(i) else { continue };
+            let own = p.out_rows;
+            let mut rows = own;
+            let mut readers = Vec::new();
+            let mut ok = true;
+            for (j, oj) in g.ops.iter().enumerate() {
+                if !oj.inputs().contains(&y) {
+                    continue;
+                }
+                let (Op::Conv(cj), Some(q)) = (oj, simple(j)) else {
+                    ok = false;
+                    break;
+                };
+                let (as_x, as_r) = (cj.x == y, cj.residual.map(|r| r.0) == Some(y));
+                if as_x {
+                    for pe in 0..2 {
+                        rows[pe] = (rows[pe].0.min(q.in_rows[pe].0), rows[pe].1.max(q.in_rows[pe].1));
+                    }
+                }
+                if as_r && q.out_rows != own {
+                    ok = false;
+                }
+                readers.push((q, as_x, as_r));
+            }
+            // every reader starts at its part's first row, a residual reads parts without copied
+            // rows, and the copied rows are rows the other PE writes
+            ok &= !readers.is_empty()
+                && readers
+                    .iter()
+                    .all(|(q, as_x, as_r)| (!as_x || (0..2).all(|pe| q.in_rows[pe].0 == rows[pe].0)) && (!as_r || rows == own))
+                && rows[0].0 == own[0].0
+                && rows[1].1 == own[1].1
+                && rows[0].1 <= own[1].1
+                && rows[1].0 >= own[0].0
+                && rows[0].1 - own[0].1 <= 1
+                && own[1].0 - rows[1].0 <= 1;
+            if !ok {
+                continue;
+            }
+            let im = &g.images[y];
+            let nb = [0, 1].map(|pe| crate::m1a::banks(im.cp() * (rows[pe].1 - rows[pe].0) * im.w));
+            res[y] = Some(Resident { rows, own, bank: [0; 2], nb });
+        }
+        // banks over the schedule: weights from bank 0, resident images from the top, the
+        // loaded inputs and stored outputs of the other images from the bottom
+        let mut last = vec![0usize; n_img];
+        for (i, op) in g.ops.iter().enumerate() {
+            for x in op.inputs() {
+                last[x] = i;
+            }
+        }
+        let mut used = [false; SRAM_BANKS];
+        let mut live: Vec<usize> = Vec::new();
+        let mut ob: Vec<Option<OpBanks>> = vec![None; n_ops];
+        let ban = |banned: &mut Vec<bool>, y: usize| banned[y] = true;
+        for (i, op) in g.ops.iter().enumerate() {
+            let touches = op.inputs().iter().any(|&x| res[x].is_some()) || res[op.output()].is_some();
+            let Some(p) = simple(i).filter(|_| touches || !live.is_empty()) else {
+                if let Some(&y) = live.last() {
+                    ban(&mut banned, y);
+                    continue 'again;
+                }
+                continue;
+            };
+            let Op::Conv(c) = op else { unreachable!() };
+            let mut taken = used;
+            let wb = crate::m1a::banks(p.w_bytes(p.n16()));
+            if let Some(y) =
+                live.iter().copied().find(|&y| res[y].as_ref().is_some_and(|r| r.bank.iter().zip(r.nb).any(|(&b, n)| b < wb && n > 0)))
+            {
+                ban(&mut banned, y);
+                continue 'again;
+            }
+            for t in taken.iter_mut().take(wb) {
+                *t = true;
+            }
+            let temp = |taken: &mut [bool; SRAM_BANKS], bytes: usize| -> Option<usize> {
+                let n = crate::m1a::banks(bytes);
+                let a = free_run(taken, n, false, wb)?;
+                for t in taken.iter_mut().skip(a).take(n) {
+                    *t = true;
+                }
+                Some(a)
+            };
+            let out_res = res[c.y].is_some();
+            let fail = |banned: &mut Vec<bool>, live: &[usize]| {
+                let y = if out_res { c.y } else { *live.last().unwrap_or(&c.x) };
+                banned[y] = true;
+            };
+            let mut banks = OpBanks { input: [0; 2], output: [0; 2], residual: [0x3F; 2] };
+            for pe in 0..2 {
+                banks.input[pe] = match &res[c.x] {
+                    Some(r) => r.bank[pe],
+                    None => match temp(&mut taken, p.in_pixels(pe) * p.cp) {
+                        Some(a) => a,
+                        None => {
+                            fail(&mut banned, &live);
+                            continue 'again;
+                        }
+                    },
+                };
+                if let Some((rid, _)) = c.residual {
+                    banks.residual[pe] = match &res[rid] {
+                        Some(r) => r.bank[pe],
+                        None => match temp(&mut taken, p.pixels(pe) * p.pe_lanes(pe)) {
+                            Some(a) => a,
+                            None => {
+                                fail(&mut banned, &live);
+                                continue 'again;
+                            }
+                        },
+                    };
+                }
+            }
+            if let Some(r) = res[c.y].as_mut() {
+                for pe in 0..2 {
+                    let Some(a) = free_run(&taken, r.nb[pe], true, wb) else {
+                        banned[c.y] = true;
+                        continue 'again;
+                    };
+                    for b in a..a + r.nb[pe] {
+                        taken[b] = true;
+                        used[b] = true;
+                    }
+                    r.bank[pe] = a;
+                    banks.output[pe] = a;
+                }
+                live.push(c.y);
+            } else {
+                for (pe, out) in banks.output.iter_mut().enumerate() {
+                    let bytes = p.pixels(pe) * p.pe_lanes(pe) * if c.int8_out { 1 } else { 4 };
+                    let Some(a) = temp(&mut taken, bytes) else {
+                        fail(&mut banned, &live);
+                        continue 'again;
+                    };
+                    *out = a;
+                }
+            }
+            ob[i] = Some(banks);
+            // release the images this was the last reader of
+            for x in op.inputs() {
+                if last[x] == i
+                    && let Some(r) = &res[x]
+                {
+                    for pe in 0..2 {
+                        for u in used.iter_mut().skip(r.bank[pe]).take(r.nb[pe]) {
+                            *u = false;
+                        }
+                    }
+                    live.retain(|&l| l != x);
+                }
+            }
+        }
+        return (res, ob);
+    }
+}
+
+/// The class 0 SRAM-to-SRAM copies of the rows a resident image's parts take from each other
+/// (PE0's rows below its own, then PE1's rows above its own) [R].
+fn halo_copies(r: &Resident, im: &Image, layer: u32) -> Vec<Command> {
+    let w = im.w;
+    let blocks = (im.cp() / LANES) as u32;
+    let mut out = Vec::new();
+    // (destination PE, rows) copied from the other PE's part
+    let runs = [(0usize, (r.own[0].1, r.rows[0].1)), (1usize, (r.rows[1].0, r.own[1].0))];
+    for (pe, (a, b)) in runs {
+        if b <= a {
+            continue;
+        }
+        let src = 1 - pe;
+        let mut x = Command::default();
+        x.set_halves(2, layer, 0);
+        x.set(120, 0x3F3F_3F3F);
+        x.set(205, 0x3F3F_3F3F);
+        x.set(134, 0xD000_0000 | (blocks << 16) | ((b - a) * w) as u32);
+        x.set(135, r.stride(src, w) as u32);
+        x.set(136, sram(r.bank[src] as u32) + ((a - r.rows[src].0) * w) as u32);
+        x.set(137, r.stride(pe, w) as u32);
+        x.set(138, sram(r.bank[pe] as u32) + ((a - r.rows[pe].0) * w) as u32);
+        out.push(x);
+    }
+    out
+}
+
 /// First-fit allocation of the OUTPUT region in 64-byte units.
 struct Arena {
     free: Vec<(u32, u32)>,
@@ -1192,6 +1453,22 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
     }
     let out_units = top;
     let mut arena = Arena { free: Vec::new(), top };
+    // one-command plans of the convolutions that may read or write SRAM-resident images
+    let single: Vec<Option<ConvPlan>> = g
+        .ops
+        .iter()
+        .zip(&plans)
+        .map(|(op, st)| match (op, st) {
+            (Op::Conv(_), Some(st)) if st.len() == 1 && resident_form(&st[0]) => Some(st[0].clone()),
+            (Op::Conv(c), Some(_)) if !c.gap => {
+                m1a_conv::conv_plan_resident(c.spec, c.residual.is_some(), c.int8_out).ok().filter(resident_form)
+            }
+            _ => None,
+        })
+        .collect();
+    let (resident, op_banks) =
+        if g.resident && !keep { plan_resident(g, &single, &roots, &outputs) } else { (vec![None; n_img], vec![None; g.ops.len()]) };
+    let mut halo_done = vec![false; n_img];
     // the place of every image stored inside root r
     let place_parts = |at: &mut Vec<u32>, r: usize| {
         for i in 0..n_img {
@@ -1295,17 +1572,74 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                 if let ConvAct::Table(t) = &c.act {
                     t.check()?;
                 }
-                let mut prev: Option<&ConvPlan> = None;
-                for st in steps {
-                    if st.prefetch {
-                        cmds.push(prefetch_command(st, &io));
+                if let Some(ob) = op_banks[i] {
+                    // a one-command convolution around SRAM-resident images [R]
+                    let mut st = single[i].clone().unwrap();
+                    st.weight_bank = 0;
+                    st.in_bank = ob.input;
+                    st.out_bank = ob.output;
+                    if c.residual.is_some() {
+                        st.res_bank = ob.residual;
                     }
-                    cmds.push(conv_command(st, &io, prev.map(|q| (q, at[y]))));
-                    prev = Some(st);
+                    if let Some(r) = &resident[c.x]
+                        && !halo_done[c.x]
+                    {
+                        cmds.extend(halo_copies(r, &g.images[c.x], layer));
+                        halo_done[c.x] = true;
+                    }
+                    let mut x = conv_command(&st, &io, None);
+                    let w_in = g.images[c.x].w;
+                    for pe in 0..2 {
+                        let o = 85 * pe;
+                        if let Some(r) = &resident[c.x] {
+                            let base = if c.residual.is_some() { 126 + 85 * pe } else { 134 + o };
+                            let n = if c.residual.is_some() { 4 } else { 5 };
+                            for k in base..base + n {
+                                x.set(k, 0);
+                            }
+                            let skip = r.stride(pe, w_in) - st.in_pixels(pe);
+                            if skip > 0 {
+                                x.set(101 + o, ((skip as u32) << 16) | (x.get(101 + o) & 0xFFFF));
+                            }
+                        }
+                        if let Some((rid, _)) = c.residual
+                            && resident[rid].is_some()
+                        {
+                            for k in 134 + o..139 + o {
+                                x.set(k, 0);
+                            }
+                        }
+                        if let Some(r) = &resident[y] {
+                            x.set(125 + o, x.get(125 + o) | 4);
+                            let px = st.pixels(pe);
+                            let (stride, off) = (r.stride(pe, st.wo), (r.own[pe].0 - r.rows[pe].0) * st.wo);
+                            if stride != px || off > 0 {
+                                x.set(113 + o, 0x2000_0000 | px as u32);
+                                x.set(114 + o, stride as u32);
+                                if off > 0 {
+                                    x.set(104 + o, off as u32);
+                                }
+                            }
+                        }
+                    }
+                    cmds.push(x);
+                    if resident[y].is_none() {
+                        cmds.push(if c.int8_out { store_int8(&st, layer, at[y]) } else { store_f32(&st, layer, at[y]) });
+                    }
+                    ci += 1;
+                } else {
+                    let mut prev: Option<&ConvPlan> = None;
+                    for st in steps {
+                        if st.prefetch {
+                            cmds.push(prefetch_command(st, &io));
+                        }
+                        cmds.push(conv_command(st, &io, prev.map(|q| (q, at[y]))));
+                        prev = Some(st);
+                    }
+                    let last = steps.last().unwrap();
+                    cmds.push(if c.int8_out { store_int8(last, layer, at[y]) } else { store_f32(last, layer, at[y]) });
+                    ci += 1;
                 }
-                let last = steps.last().unwrap();
-                cmds.push(if c.int8_out { store_int8(last, layer, at[y]) } else { store_f32(last, layer, at[y]) });
-                ci += 1;
             }
             Op::Pool(pl) => {
                 let sx = &g.images[pl.x];
@@ -1785,6 +2119,7 @@ mod tests {
             ops: Vec::new(),
             rgb: false,
             im2col: None,
+            resident: false,
             bytes_in: false,
             outputs: Vec::new(),
         };
@@ -1870,5 +2205,69 @@ mod tests {
         assert_eq!((r50.pitch(), r50.lanes()), (704, 192));
         assert_eq!(formatter_rows(&r50).unwrap(), vec![14; 4]);
         assert_eq!(split_rows(320, 136), vec![107, 107, 106]);
+    }
+
+    fn conv_of(x: usize, y: usize, spec: ConvSpec, residual: Option<usize>) -> Op {
+        let row = spec.c * spec.k * spec.k;
+        Op::Conv(Box::new(Conv {
+            x,
+            y,
+            spec,
+            q: vec![1; spec.n * row],
+            scale: vec![1.0; spec.n],
+            bias: vec![0.0; spec.n],
+            act: ConvAct::None,
+            residual: residual.map(|r| (r, 1.0)),
+            post_add: false,
+            int8_out: true,
+            gap: false,
+        }))
+    }
+
+    /// A bottleneck on 14 x 14: with residency the middle images stay in SRAM (no store or load
+    /// between the convolutions) and the 3x3 input gets its two halo copies; the host model is
+    /// unchanged.
+    #[test]
+    fn resident_bottleneck() {
+        let im = |c: usize| Image { c, h: 14, w: 14, scale: 1.0, zp: 0.0, ..Default::default() };
+        let s1 = |c: usize, n: usize, k: usize| ConvSpec { c, n, h: 14, w: 14, k, s: 1, depthwise: false };
+        let mut last = conv_of(4, 5, s1(256, 64, 1), None);
+        if let Op::Conv(c) = &mut last {
+            c.int8_out = false;
+        }
+        let mut g = CnnGraph {
+            images: vec![im(256), im(64), im(64), im(256), im(256), Image { fp32: true, ..im(64) }],
+            inv: 1.0,
+            off: 0.0,
+            ops: vec![conv_of(0, 1, s1(256, 64, 1), None), conv_of(1, 2, s1(64, 64, 3), None), conv_of(2, 3, s1(64, 256, 1), None)],
+            rgb: false,
+            bytes_in: false,
+            im2col: None,
+            resident: false,
+            outputs: Vec::new(),
+        };
+        // image 3 plus the input as the residual, then an FP32 tail
+        if let Op::Conv(c) = &mut g.ops[2] {
+            c.residual = Some((0, 1.0));
+            c.y = 4;
+        }
+        g.images[3] = im(256);
+        g.ops.push(last);
+        let plain = compile(&g).unwrap();
+        g.resident = true;
+        let res = compile(&g).unwrap();
+        let classes = |n: &NpuGraph| -> Vec<u32> {
+            let cmds = dxcc_command::decode(&n.rmap).unwrap();
+            cmds.iter().map(|c| c.get(0)).collect()
+        };
+        let (a, b) = (classes(&plain), classes(&res));
+        let stores = |v: &[u32]| v.iter().filter(|&&c| c == crate::m1a::CLS_STORE_INPUT).count();
+        let copies = b.iter().filter(|&&c| c == 0).count();
+        assert!(stores(&b) < stores(&a), "{a:x?} / {b:x?}");
+        assert_eq!(copies, 2, "{b:x?}");
+        let x: Vec<f32> = (0..256 * 196).map(|i| ((i * 7919) % 255) as f32 / 255.0 - 0.5).collect();
+        let mut gp = g.clone();
+        gp.resident = false;
+        assert_eq!(emulate(&g, &x).unwrap(), emulate(&gp, &x).unwrap());
     }
 }
