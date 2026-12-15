@@ -74,6 +74,8 @@ struct ConvNode {
     gap: Option<String>,
     /// an addition of two images (`x + residual`) as an identity 1x1 convolution
     identity: bool,
+    /// the residual adds after a table activation (SiLU then Add) [R]
+    post_add: bool,
 }
 
 enum Layer {
@@ -318,7 +320,74 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                         v = v2;
                     }
                 }
+                // SiLU (or another table) and then an addition: the residual adds after the
+                // table (word 13 0x4000), as DEEPX's compiler fuses it [R]
+                let mut post_add = false;
+                if residual.is_none()
+                    && act.table()
+                    && let Some(ai) = single_user(&v)
+                    && g.nodes[ai].is("Add")
+                    && !done[ai]
+                    && !cut.outputs.contains(&v)
+                    && !cut.host_in.contains(&v)
+                {
+                    let add = &g.nodes[ai];
+                    let other = if add.inputs[0] == v { &add.inputs[1] } else { &add.inputs[0] };
+                    if shape.get(other) == Some(&vec![nout, ho, wo]) && single_user(&add.outputs[0]).is_none_or(|u| !g.nodes[u].is("Relu"))
+                    {
+                        done[ai] = true;
+                        residual = Some(other.clone());
+                        post_add = true;
+                        v = add.outputs[0].clone();
+                    }
+                }
                 shape.insert(v.clone(), vec![nout, ho, wo]);
+                // a convolution whose result only a Split reads: one convolution per part, each
+                // its own image (as DEEPX's compiler lowers C2f / C3k2 blocks) [R]
+                if residual.is_none()
+                    && let Some(si) = single_user(&v)
+                    && g.nodes[si].is("Split")
+                    && !done[si]
+                    && g.nodes[si].int("axis").unwrap_or(0) == 1
+                {
+                    let sn = &g.nodes[si];
+                    let sizes: Vec<usize> = match sn.inputs.get(1).filter(|x| !x.is_empty()) {
+                        Some(sv) => g
+                            .konst(sv)
+                            .and_then(|t| t.to_i64())
+                            .context("Split sizes must be constant")?
+                            .iter()
+                            .map(|&x| x as usize)
+                            .collect(),
+                        None => match sn.ints("split") {
+                            Some(x) => x.iter().map(|&x| x as usize).collect(),
+                            None => vec![nout / sn.outputs.len(); sn.outputs.len()],
+                        },
+                    };
+                    if sizes.iter().sum::<usize>() == nout && sizes.len() == sn.outputs.len() {
+                        done[si] = true;
+                        let kk = w.len() / nout;
+                        let mut a = 0;
+                        for (o, &cnt) in sn.outputs.iter().zip(&sizes) {
+                            shape.insert(o.clone(), vec![cnt, ho, wo]);
+                            out.push(Layer::Conv(ConvNode {
+                                x: x.clone(),
+                                pre: pre.clone(),
+                                out: o.clone(),
+                                spec: ConvSpec { n: cnt, ..spec },
+                                w: w[a * kk..(a + cnt) * kk].to_vec(),
+                                b: b[a..a + cnt].to_vec(),
+                                act,
+                                residual: None,
+                                gap: None,
+                                identity: false,
+                                post_add: false,
+                            }));
+                            a += cnt;
+                        }
+                        continue;
+                    }
+                }
                 // a global average pool fuses into the convolution before it
                 let mut gap = None;
                 if let Some(gi) = single_user(&v)
@@ -329,7 +398,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     shape.insert(go.clone(), vec![nout, 1, 1]);
                     gap = Some(go);
                 }
-                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual, gap, identity: false }));
+                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual, gap, identity: false, post_add }));
             }
             "Gemm" => {
                 // a fully connected layer on a one-pixel image: a 1x1 convolution
@@ -361,7 +430,19 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let (act, v) = act_after(&pre, &mut done)?;
                 let spec = ConvSpec { c, n: nout, h: 1, w: 1, k: 1, s: 1, depthwise: false };
                 shape.insert(v.clone(), vec![nout, 1, 1]);
-                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual: None, gap: None, identity: false }));
+                out.push(Layer::Conv(ConvNode {
+                    x,
+                    pre,
+                    out: v,
+                    spec,
+                    w,
+                    b,
+                    act,
+                    residual: None,
+                    gap: None,
+                    identity: false,
+                    post_add: false,
+                }));
             }
             "MaxPool" | "AveragePool" => {
                 let x = n.inputs[0].clone();
@@ -490,6 +571,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     residual: Some(b),
                     gap: None,
                     identity: true,
+                    post_add: false,
                 }));
             }
             other => bail!("{}: {other} is not lowered to the NPU yet", n.name),
@@ -920,7 +1002,7 @@ pub fn lower_with(
                 let rs = resname.as_ref().map(|rn| get(&slot, rn)).transpose()?;
                 let (n_l, out_map): (usize, Vec<usize>) = match &rs {
                     Some(rs) => (images[rs.img].c, rs.lanes.clone()),
-                    None if !depthwise && (n < 16 || !n.is_multiple_of(8)) => (n.next_multiple_of(16), (0..n).collect()),
+                    None if !depthwise && !n.is_multiple_of(8) => (n.next_multiple_of(16), (0..n).collect()),
                     None => (n, (0..n).collect()),
                 };
                 if depthwise && (xs.lanes != (0..cin).collect::<Vec<_>>() || out_map != (0..n).collect::<Vec<_>>() || xin.c != cin) {
@@ -966,8 +1048,8 @@ pub fn lower_with(
                 }
                 let qin: Vec<(f32, f32)> = xs.lanes.iter().map(|&l| lq[xi][l]).collect();
                 let uniform = qin.iter().all(|q| *q == qin[0]);
-                if !uniform && k > 1 {
-                    bail!("{}: a {k}x{k} convolution of an image whose parts are quantized differently", c.out);
+                if k > 1 && qin.iter().any(|q| q.1 != qin[0].1) {
+                    bail!("{}: a {k}x{k} convolution of an image whose parts have different zero points", c.out);
                 }
                 let mut q = vec![0i8; n_l * row];
                 let mut scale = Vec::with_capacity(n_l);
@@ -989,14 +1071,15 @@ pub fn lower_with(
                         br = bl[o] as f64 - sr * xz as f64 * sq as f64;
                     } else {
                         // per-lane steps fold into the weights, per-lane zero points into the bias
-                        let v: Vec<f64> = (0..row).map(|j| wl[o * row + j] as f64 * lq[xi][j % lanes_in].0 as f64).collect();
+                        let lane = |j: usize| if depthwise { o } else { j % lanes_in };
+                        let v: Vec<f64> = (0..row).map(|j| wl[o * row + j] as f64 * lq[xi][lane(j)].0 as f64).collect();
                         let amax = v.iter().fold(0f64, |a, x| a.max(x.abs()));
                         let ws = amax / 127.0 + EPS as f64;
                         let mut zsum = 0f64;
                         for (j, &x) in v.iter().enumerate() {
                             let qv = (x / ws).round_ties_even().clamp(-127.0, 127.0) as i8;
                             q[o * row + j] = qv;
-                            zsum += qv as f64 * lq[xi][j % lanes_in].1 as f64;
+                            zsum += qv as f64 * lq[xi][lane(j)].1 as f64;
                         }
                         sr = ws;
                         br = bl[o] as f64 - ws * zsum;
@@ -1006,7 +1089,7 @@ pub fn lower_with(
                         bias.push(r15(br as f32));
                     } else {
                         let mut bb = br / s_out as f64 + zp_out as f64;
-                        if let (Some(ri), Some(mm)) = (res, m) {
+                        if let (Some(ri), Some(mm), false) = (res, m, c.post_add) {
                             bb -= mm as f64 * images[ri].zp as f64;
                         }
                         scale.push(r15((sr / s_out as f64) as f32));
@@ -1029,7 +1112,14 @@ pub fn lower_with(
                         Act::Relu6 => ConvAct::Relu6 { floor: zp_out, ceil: 6.0 / s_out + zp_out },
                         a => {
                             let (plo, phi) = *r.get(&c.pre).with_context(|| format!("no range for {}", c.pre))?;
-                            ConvAct::Table(fit_table(|x| a.f(x), plo as f64, phi as f64, s_out as f64, zp_out as f64))
+                            let mut t = fit_table(|x| a.f(x), plo as f64, phi as f64, s_out as f64, zp_out as f64);
+                            if let (true, Some(ri), Some(mm)) = (c.post_add, res, m) {
+                                // the residual's zero point, as the table's output offset
+                                for v in t.icpt.iter_mut() {
+                                    *v = t15((*v as f64 - mm as f64 * images[ri].zp as f64) as f32);
+                                }
+                            }
+                            ConvAct::Table(t)
                         }
                     }
                 };
@@ -1051,7 +1141,19 @@ pub fn lower_with(
                 lq.push(vec![(s_out, zp_out); n_l]);
                 slot.insert(c.out.clone(), Slot { img: y, lanes: out_map });
                 let gap = c.gap.is_some();
-                ops.push(Op::Conv(Box::new(Conv { x: xi, y, spec, q, scale, bias, act, residual: res.zip(m), int8_out: !last, gap })));
+                ops.push(Op::Conv(Box::new(Conv {
+                    x: xi,
+                    y,
+                    spec,
+                    q,
+                    scale,
+                    bias,
+                    act,
+                    residual: res.zip(m),
+                    post_add: c.post_add,
+                    int8_out: !last,
+                    gap,
+                })));
                 if let Some(go) = &c.gap {
                     // the average keeps the convolution's quantization; requantize it to its own
                     // (narrower) range, as DEEPX's compiler does [R]
