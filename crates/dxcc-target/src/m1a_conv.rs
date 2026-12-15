@@ -334,7 +334,7 @@ pub fn store_input_at(p: &ConvPlan, at: u32) -> Command {
 /// Word 1. A 1x1 kernel batches pixels; with an INT8 result DEEPX's compiler batches only 16-channel
 /// inputs with 64 outputs, by 4 (the other INT8-result 1x1 layers of our references do not batch).
 /// A fused addition into more than 64 outputs batches by 4 as well (a DX-M1 stalled on such a
-/// layer without batching, S17).
+/// layer without batching, S23).
 fn mode_for(p: &ConvPlan, int8_out: bool, residual: bool) -> u32 {
     if p.chan_split {
         return 0x2000_0800;
@@ -469,14 +469,17 @@ pub fn conv_command(p: &ConvPlan, io: &ConvIo) -> Command {
         x.set(14, 0x7F);
         x.set(15, 0xFFFF_FF80);
     }
+    let pe1_requant = io.int8_out && io.residual.is_none() && !p.single();
     match &io.act {
         ConvAct::None => {}
+        // word 20 holds the floor; word 19 repeats it when PE1 requantizes through the second
+        // scale memories (two PEs, INT8 result, no addition) [R]
         ConvAct::Relu { floor } => {
-            x.set_f32(19, if io.residual.is_some() { 0.0 } else { *floor });
+            x.set_f32(19, if pe1_requant { *floor } else { 0.0 });
             x.set_f32(20, *floor);
         }
         ConvAct::Relu6 { floor, ceil } => {
-            x.set_f32(19, if io.residual.is_some() { 0.0 } else { *floor });
+            x.set_f32(19, if pe1_requant { *floor } else { 0.0 });
             x.set_f32(20, *floor);
             x.set_f32(23, *ceil);
         }
