@@ -37,7 +37,7 @@ impl Pwl {
     pub fn linear(slope: f32) -> Pwl {
         Pwl { breaks: std::array::from_fn(|i| i as f32 - 7.0), slope: [slope; 16], icpt: [0.0; 16] }
     }
-    fn write(&self, c: &mut Command) {
+    pub(crate) fn write(&self, c: &mut Command) {
         for (i, v) in self.breaks.iter().enumerate() {
             c.set_f32(24 + i, *v);
         }
@@ -46,7 +46,7 @@ impl Pwl {
             c.set_f32(55 + i, self.icpt[i]);
         }
     }
-    fn check(&self) -> Result<(), TargetError> {
+    pub(crate) fn check(&self) -> Result<(), TargetError> {
         let finite = self.breaks.iter().chain(&self.slope).chain(&self.icpt).all(|v| v.is_finite());
         if !finite || self.breaks.windows(2).any(|w| w[0] > w[1]) {
             return Err(TargetError::Invalid("activation table: breakpoints must be finite and ascending".into()));

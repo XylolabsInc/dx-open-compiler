@@ -153,12 +153,17 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 k.fail(format!("PE{pe} load lands in bank {bank}, which the command does not name"));
             }
         }
-        // second operand of an elementwise command or quantizer
-        if c.high(126) != 0 {
-            let units = u64::from(c.get(127));
-            k.dram("second operand", Region::Output, c.get(128), units);
-            k.sram("second operand", c.get(129), units);
-            if units != u64::from(c.get(135)) {
+        // second operand of an elementwise command or quantizer; a convolution with a fused
+        // addition reads its own input (with the rows around it) through this descriptor
+        let conv_add = c.get(130) != 0;
+        for (base, pe) in [(126, 0), (211, 1)] {
+            if c.high(base) == 0 {
+                continue;
+            }
+            let units = if conv_add { u64::from(c.low(base)) } else { u64::from(c.get(base + 1)) };
+            k.dram(&format!("PE{pe} second operand"), Region::Output, c.get(base + 2), units);
+            k.sram(&format!("PE{pe} second operand"), c.get(base + 3), units);
+            if pe == 0 && !conv_add && units != u64::from(c.get(135)) {
                 k.fail(format!("operands of different sizes ({units:#x} and {:#x} units)", c.get(135)));
             }
         }
