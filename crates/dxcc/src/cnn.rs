@@ -478,7 +478,7 @@ fn lower_with(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Co
     let mut iq = dxcc_quant::numerics::InputQuant::from_range(lo_in, hi_in)?;
     let mut images = vec![Image { c: ishape[1], h: ishape[2], w: ishape[3], scale: iq.scale, zp: iq.zero_point as f32 }];
     // an RGB input: codes are the bytes minus 128 (scale 1), padded with the code of the mean
-    // colour (exact zero padding when the means are equal)
+    // color (exact zero padding when the means are equal)
     let rgb_pad = rgb.map(|r| ((r.mean.iter().sum::<f32>() / 3.0 * 255.0).round() - 128.0).clamp(-128.0, 127.0));
     if let Some(p) = rgb_pad {
         if ishape[1] != 3 {

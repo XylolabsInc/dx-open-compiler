@@ -890,15 +890,14 @@ pub fn conv_host(c: &Conv, x: &Codes, pad: i8, residual: Option<&Codes>) -> (Opt
     let out = Codes { h: ho, w: wo, c: n, v: codes };
     if c.gap {
         // the fused average of every pixel's code, as a pooling window over the whole image
-        let avg = Pool { x: 0, y: 0, kind: PoolKind::Avg, k: 0, s: 1, p: 0 };
-        return (Some(average(&avg, &out)), f);
+        return (Some(average(&out)), f);
     }
     (Some(out), f)
 }
 
 /// The mean of every pixel's code per channel: the sum times the Q24 reciprocal of the pixel
 /// count, rounded half away from zero (as average pooling).
-fn average(_p: &Pool, x: &Codes) -> Codes {
+fn average(x: &Codes) -> Codes {
     let px = x.h * x.w;
     let recip = ((1u64 << 24) as f64 / px as f64).round() / (1u64 << 24) as f64;
     let v = (0..x.c)
@@ -1021,6 +1020,15 @@ mod tests {
         let m = Pool { kind: PoolKind::Max, k: 3, s: 1, p: 1, ..p };
         let r = pool_host(&m, &codes(2, 2, 1, vec![-5, 7, 3, -128]), -128);
         assert_eq!(r.v, vec![7, 7, 7, 7]);
+    }
+
+    /// A fused global average rounds the mean code half away from zero; the requantization
+    /// after it rounds half to even and clamps.
+    #[test]
+    fn fused_average_and_requantization() {
+        assert_eq!(average(&codes(2, 2, 2, vec![1, -1, 2, -2, 3, -3, 4, -4])).v, vec![3, -3]);
+        let r = Requant { x: 0, y: 1, scale: 2.0, off: -10.0 };
+        assert_eq!(requant_host(&r, &codes(1, 1, 3, vec![10, 100, -128])).v, vec![10, 127, -128]);
     }
 
     /// A 1x1 convolution with an INT8 result: scale, bias, ReLU floor and rounding as on the device.
