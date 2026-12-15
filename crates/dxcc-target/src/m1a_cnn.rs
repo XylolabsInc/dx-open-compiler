@@ -1797,7 +1797,9 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
     g.check()?;
     let out_c = g.output().c;
     // an FP32 result whose last 64-channel group is partial computes whole groups (zero weights,
-    // scale and bias); the output keeps its channel count with rows of whole groups
+    // scale and bias); the output keeps its channel count with rows of whole groups. A graph
+    // output of more than 64 dense channels (multiples of 16) instead fetches the partial group
+    // behind a prefetch command, as DEEPX's compiler does for YOLO11n's class heads [R]
     let mut padded = g.clone();
     for op in &padded.ops {
         if let Op::Conv(c) = op
@@ -1811,6 +1813,7 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
             && !c.int8_out
             && !c.spec.n.is_multiple_of(LANES)
             && (i + 1 == g.ops.len() || g.outputs.contains(&c.y))
+            && !(g.outputs.contains(&c.y) && c.spec.n > LANES && c.spec.n.is_multiple_of(16) && !c.spec.depthwise)
         {
             let np = c.spec.n.next_multiple_of(LANES);
             let row = c.q.len() / c.spec.n;
@@ -2883,6 +2886,29 @@ mod tests {
             p.iter().map(|q| (q.in_rows, q.out_rows, q.banks)).collect::<Vec<_>>(),
             vec![([(0, 10), (20, 30)], [(0, 20), (40, 60)], [0, 1, 3, 4]), ([(10, 20), (30, 40)], [(20, 40), (60, 80)], [6, 7, 9, 10]),]
         );
+    }
+
+    /// An FP32 graph output of 80 channels: a prefetch command fetches the full group and the
+    /// convolution the partial one (16 channels, word 125 `0x841`) behind it [R].
+    #[test]
+    fn fp32_output_with_a_partial_group() {
+        let im = |c: usize| Image { c, h: 8, w: 8, scale: 1.0, zp: 0.0, ..Default::default() };
+        let mut head = conv_of(1, 2, ConvSpec { c: 64, n: 80, h: 8, w: 8, k: 1, s: 1, depthwise: false }, None);
+        if let Op::Conv(c) = &mut head {
+            c.int8_out = false;
+        }
+        let mut g = graph(
+            vec![im(64), im(64), Image { fp32: true, ..im(80) }],
+            vec![conv_of(0, 1, ConvSpec { c: 64, n: 64, h: 8, w: 8, k: 1, s: 1, depthwise: false }, None), head],
+        );
+        g.resident = false;
+        g.outputs = vec![2];
+        let cmds = words(&compile(&g).unwrap());
+        let layer = |c: &Command| c.high(2);
+        let head: Vec<&Command> = cmds.iter().filter(|c| layer(c) == 4).collect();
+        assert_eq!(head[0].get(0), 0, "prefetch first");
+        let conv = head.iter().find(|c| c.get(0) == crate::m1a::CLS_LINEAR).unwrap();
+        assert_eq!(conv.get(125), 0x841);
     }
 
     /// A residual after a table activation adds to the table's output (word 13 0x4000).
