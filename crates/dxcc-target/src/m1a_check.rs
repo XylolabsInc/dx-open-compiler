@@ -139,6 +139,17 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             if h == 0 {
                 continue;
             }
+            if h >> 8 == 0xD0 {
+                // an SRAM-to-SRAM copy (class 0xD0): `count` segments, source and destination
+                // strides at words +1 and +3, both addresses in SRAM [R]
+                let (count, seg) = (u64::from(h & 0xFF).max(1), u64::from(c.low(base)));
+                k.sram(&format!("PE{pe} copy source"), c.get(base + 2), (count - 1) * u64::from(c.get(base + 1)) + seg);
+                k.sram(&format!("PE{pe} copy destination"), c.get(base + 4), (count - 1) * u64::from(c.get(base + 3)) + seg);
+                if compute {
+                    k.fail(format!("PE{pe} SRAM copy on a compute command"));
+                }
+                continue;
+            }
             let count = u64::from(h & 0x3FFF);
             let (extent, sram_units) = if count > 1 {
                 let seg = u64::from(c.low(base));

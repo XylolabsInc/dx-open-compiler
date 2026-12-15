@@ -199,6 +199,10 @@ enum Cmd {
         /// patches of the first convolution (PRE_IM2COL input, rows padded to 64 bytes)
         #[arg(long)]
         rgb_formatter: bool,
+        /// Keep images in SRAM between the one-command convolutions that write and read them
+        /// (no store and load in between)
+        #[arg(long)]
+        resident: bool,
         /// With --emulate: also run the float model on the same images and write its outputs here
         #[arg(long)]
         float_out: Option<PathBuf>,
@@ -680,6 +684,7 @@ fn main() -> Result<()> {
             check,
             rgb,
             rgb_formatter,
+            resident,
             float_out,
             probe,
             calib_method,
@@ -711,7 +716,11 @@ fn main() -> Result<()> {
             let per: usize = cal.shape[1..].iter().product();
             let samples: Vec<Vec<f32>> = cal.data.chunks(per).map(<[f32]>::to_vec).collect();
             let cut = dxcc::cnn::Cut { outputs, host_in, host_out };
-            let c = dxcc::cnn::lower_with(&model, &samples, rgb, method, &mut ropts, &cut)?;
+            let mut c = dxcc::cnn::lower_with(&model, &samples, rgb, method, &mut ropts, &cut)?;
+            c.graph.resident = resident;
+            for part in c.parts.iter_mut() {
+                part.graph.resident = resident;
+            }
             if let (Some(p), Some(t)) = (&ranges_out, &ropts.table) {
                 std::fs::write(p, serde_json::to_string(t)?)?;
             }

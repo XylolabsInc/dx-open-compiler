@@ -164,7 +164,7 @@ impl ConvPlan {
     }
     /// Weight bytes in SRAM of a PE's channels (whole 64-lane groups; the last group of a dense
     /// layer only its channels rounded up to 16).
-    fn w_bytes(&self, ch: usize) -> usize {
+    pub fn w_bytes(&self, ch: usize) -> usize {
         self.k_bytes() * fetched(self, ch.next_multiple_of(16))
     }
 }
@@ -305,10 +305,17 @@ pub fn conv_plan_with(spec: ConvSpec, residual: bool, int8_out: bool) -> Result<
 
 /// [`conv_plan_with`] with a global average pool fused after the convolution (`gap`).
 pub fn conv_plan_gap(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool) -> Result<ConvPlan, TargetError> {
-    conv_plan_rows(spec, residual, int8_out, gap, true)
+    conv_plan_rows(spec, residual, int8_out, gap, true, false)
 }
 
-fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, allow43: bool) -> Result<ConvPlan, TargetError> {
+/// A one-command plan whose PE buffers need not fit four banks: the form a convolution between
+/// SRAM-resident images takes, whose banks the graph assigns (DEEPX's compiler runs such layers in
+/// one command at its default level) [R].
+pub fn conv_plan_resident(spec: ConvSpec, residual: bool, int8_out: bool) -> Result<ConvPlan, TargetError> {
+    conv_plan_rows(spec, residual, int8_out, false, false, true)
+}
+
+fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, allow43: bool, relax: bool) -> Result<ConvPlan, TargetError> {
     let mut p = base_plan(spec, int8_out, gap)?;
     let ConvSpec { n, depthwise, .. } = spec;
     let (ho, n16) = (p.ho, p.n16());
@@ -352,7 +359,7 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
             p.weight_bank1 = 2 * ib + 2 * ob + wb;
         }
         if ib + ob > 4 || 2 * (ib + ob + wb) > SRAM_BANKS || p.w_bytes(n16) > TILE_WEIGHT_BYTES {
-            return conv_plan_rows(spec, residual, int8_out, gap, false);
+            return conv_plan_rows(spec, residual, int8_out, gap, false, relax);
         }
         return Ok(p);
     }
@@ -424,7 +431,7 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
     let (inb, outb) = (banks(insz), banks(outsz));
     let resb = if residual { banks((0..2).map(|i| p.res_bytes(i)).max().unwrap()) } else { 0 };
     // one command when a PE's buffers fit four banks [R]
-    if inb + outb + resb > 4 || p.w_bytes(n16) > TILE_WEIGHT_BYTES {
+    if (inb + outb + resb > 4 && !relax) || p.w_bytes(n16) > TILE_WEIGHT_BYTES {
         return unsupported("buffers larger than two SRAM banks (passes or tiles)");
     }
     // the weights (at 64 lanes even when fewer outputs are valid) go first unless they are larger
@@ -460,7 +467,7 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
     }
     let top = p.out_bank[1].max(p.out_bank[0]) + outb;
     let top = top.max(p.weight_bank + wb).max(if residual { p.res_bank[1] + resb } else { 0 });
-    if top > SRAM_BANKS {
+    if top > SRAM_BANKS && !relax {
         return unsupported("buffers that do not fit SRAM in one command");
     }
     Ok(p)
