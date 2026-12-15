@@ -48,7 +48,7 @@ Full numbers: [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/bl
 | Conv 1x1 / 3x3 / depthwise 3x3 | works | 74/78 identical; cosine ≥ 0.99995 |
 | CNN graphs (`dxcc cnn`): conv chains, residual Add, pools, GAP + Gemm, large maps and weights in passes and tiles | works | 198/254 probes identical; on DX-M1 every probed image matches the host model bit for bit |
 | Whole ResNet-50 and MobileNetV2 with RGB input (`dxcc cnn --rgb`) | works | DX-M1 top-1 on 5000 ImageNet images 81.14% / 73.28% with `tools/cnn/gptq_cnn.py` weights (DEEPX Q-Pro 81.12% / 73.04%); logits match the host model bit for bit |
-| RGB stem patches formed on the device (`--rgb`, `PRE_IM2COL`) and images kept in SRAM between layers (`--resident`) | works | Stem commands identical to DX-COM on 14 stems; bit-exact on DX-M1; 3-core FPS ResNet-50 962.4 (DEEPX Q-Lite 1047.3 to 1077.1), MobileNetV2 2969.2 to 3048.7 (DEEPX 3587.6 to 3590.1) |
+| RGB stem patches formed on the device (`--rgb`, `PRE_IM2COL`) and images kept in SRAM between layers (default with `--rgb`), with in-place residuals and fused 1x1-3x3 passes | works | Stem commands identical to DX-COM on 14 stems; bit-exact on DX-M1; 3-core FPS ResNet-50 1159.9 to 1163.4 (DEEPX Q-Lite 1048.1 to 1077.0), MobileNetV2 4001.4 to 4002.1 (DEEPX 3479.4 to 3590.3) |
 | Concat, Split, nearest Resize; graphs cut around a host part (`--outputs`, `--host-in`, `--host-out`) | works | Probes and a cut graph bit-exact on DX-M1; YOLO11n host model mAP 41.94 on 500 COCO images (DEEPX Q-Lite 41.97); its first NPU graph bit-exact on DX-M1 |
 
 ## Build and Usage
@@ -63,7 +63,7 @@ cargo build --release
 | `dxcc compile` | Compile ONNX with `minmax`/`mse`/`gptq`/`--plus` quantizer |
 | `dxcc ffn2` / `sconv` | Fused two-plane gated FFN or LFM3 ShortConv (`--rows N`, `--bits W`) |
 | `dxcc pack` | Repack weights to 6/4/2-bit (`--unpack` restores INT8) |
-| `dxcc cnn` | Compile INT8 CNN graphs and whole models (`--rgb MEAN:STD`, `--rgb-formatter`, `--resident`, `--calib-method`, `--outputs`/`--host-in`/`--host-out`, `--probe`, `--emulate`) |
+| `dxcc cnn` | Compile INT8 CNN graphs and whole models (`--rgb MEAN:STD`, `--rgb-formatter`, `--no-resident`, `--calib-method`, `--outputs`/`--host-in`/`--host-out`, `--probe`, `--emulate`) |
 | `dxcc rewrite` | ONNX rewrites (`pow2`, `div-const`, `softmax`, `rmsnorm`, `rotate-half`) |
 | `dxcc inspect` / `sim` / `check` / `validate` | Inspect, host-simulate, and validate DXNN command streams |
 
