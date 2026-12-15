@@ -13,7 +13,8 @@ use anyhow::{Context, Result, bail};
 use dxcc_calib::FloatModel;
 use dxcc_ir::Graph;
 use dxcc_target::ConvSpec;
-use dxcc_target::m1a_cnn::{CnnGraph, Conv, Image, Op, Pool, PoolKind, Requant, r15, t15};
+use dxcc_target::m1a::LANES;
+use dxcc_target::m1a_cnn::{CnnGraph, Conv, Image, Op, Pool, PoolKind, Requant, Resize, r15, t15};
 use dxcc_target::m1a_conv::ConvAct;
 use dxcc_target::m1a_graph::Pwl;
 use std::collections::BTreeMap;
@@ -71,11 +72,100 @@ struct ConvNode {
     residual: Option<String>,
     /// a GlobalAveragePool after the convolution, and its output
     gap: Option<String>,
+    /// an addition of two images (`x + residual`) as an identity 1x1 convolution
+    identity: bool,
 }
 
 enum Layer {
     Conv(ConvNode),
-    Pool { x: String, out: String, kind: PoolKind, k: usize, s: usize, p: usize },
+    Pool {
+        x: String,
+        out: String,
+        kind: PoolKind,
+        k: usize,
+        s: usize,
+        p: usize,
+    },
+    /// channel ranges (start, count) of an image
+    Split {
+        x: String,
+        outs: Vec<(String, usize, usize)>,
+    },
+    /// images side by side along the channels
+    Concat {
+        parts: Vec<String>,
+        out: String,
+    },
+    /// nearest-neighbour upsampling by two
+    Resize {
+        x: String,
+        out: String,
+    },
+    /// an image the host computes and the next graph reads, `[c, h, w]`
+    External {
+        name: String,
+        shape: Vec<usize>,
+    },
+}
+
+/// Where a network is cut: FP32 outputs of the NPU graphs, and a part the host computes from
+/// `host_in` (values the first graph writes) to `host_out` (values the second graph reads).
+#[derive(Clone, Debug, Default)]
+pub struct Cut {
+    pub outputs: Vec<String>,
+    pub host_in: Vec<String>,
+    pub host_out: Vec<String>,
+}
+
+impl Cut {
+    pub fn is_empty(&self) -> bool {
+        self.outputs.is_empty() && self.host_in.is_empty() && self.host_out.is_empty()
+    }
+}
+
+/// Nodes to lower: ancestors of the outputs (every node without outputs), less the host part
+/// (descendants of `host_in` that `host_out` depends on).
+fn selected(g: &Graph, cut: &Cut) -> Result<Vec<bool>> {
+    let n = g.nodes.len();
+    let ancestors = |vals: &[String]| -> Vec<bool> {
+        let mut keep = vec![false; n];
+        let mut stack: Vec<String> = vals.to_vec();
+        while let Some(v) = stack.pop() {
+            if let Some(p) = g.producer(&v)
+                && !keep[p]
+            {
+                keep[p] = true;
+                stack.extend(g.nodes[p].inputs.iter().cloned());
+            }
+        }
+        keep
+    };
+    let mut keep = if cut.outputs.is_empty() { vec![true; n] } else { ancestors(&cut.outputs) };
+    for v in cut.outputs.iter().chain(&cut.host_in).chain(&cut.host_out) {
+        if g.producer(v).is_none() {
+            bail!("{v} is not a value of the model");
+        }
+    }
+    if !cut.host_out.is_empty() {
+        // descendants of host_in
+        let mut down = vec![false; n];
+        let mut stack: Vec<String> = cut.host_in.clone();
+        while let Some(v) = stack.pop() {
+            for u in g.users(&v) {
+                if !down[u] {
+                    down[u] = true;
+                    stack.extend(g.nodes[u].outputs.iter().cloned());
+                }
+            }
+        }
+        let up = ancestors(&cut.host_out);
+        for i in 0..n {
+            if down[i] && up[i] {
+                keep[i] = false;
+            }
+        }
+    }
+    Ok(keep)
 }
 
 fn attr_ints(n: &dxcc_ir::Node, k: &str) -> Option<Vec<i64>> {
@@ -83,7 +173,7 @@ fn attr_ints(n: &dxcc_ir::Node, k: &str) -> Option<Vec<i64>> {
 }
 
 /// Parse the graph into layers (fusing activations and residual additions).
-fn layers(g: &Graph) -> Result<(String, Vec<usize>, Vec<Layer>)> {
+fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
     let input = g.inputs.iter().find(|v| g.konst(&v.name).is_none()).context("no graph input")?;
     if input.shape.len() != 4 || input.shape[0] != 1 {
         bail!("input {} of shape {:?}: one NCHW image expected", input.name, input.shape);
@@ -95,8 +185,16 @@ fn layers(g: &Graph) -> Result<(String, Vec<usize>, Vec<Layer>)> {
     };
     let mut shape: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     shape.insert(input.name.clone(), input.shape[1..].to_vec());
-    let mut done = vec![false; g.nodes.len()];
+    let mut done: Vec<bool> = selected(g, cut)?.iter().map(|k| !k).collect();
     let mut out = Vec::new();
+    for v in &cut.host_out {
+        let sh = g.shape_of(v).with_context(|| format!("no shape for {v} (run shape inference on the model)"))?;
+        if sh.len() != 4 || sh[0] != 1 {
+            bail!("{v}: host values must be one NCHW image, not {sh:?}");
+        }
+        shape.insert(v.clone(), sh[1..].to_vec());
+        out.push(Layer::External { name: v.clone(), shape: sh[1..].to_vec() });
+    }
     // an activation that follows value v (single user), and the value after it
     let act_after = |v: &str, done: &mut Vec<bool>| -> Result<(Act, String)> {
         let Some(i) = single_user(v) else { return Ok((Act::None, v.to_string())) };
@@ -202,7 +300,10 @@ fn layers(g: &Graph) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let mut residual = None;
                 if let Some(ai) = single_user(&v)
                     && g.nodes[ai].is("Add")
+                    && !done[ai]
                     && act == Act::None
+                    && !cut.outputs.contains(&v)
+                    && !cut.host_in.contains(&v)
                 {
                     let add = &g.nodes[ai];
                     let other = if add.inputs[0] == v { &add.inputs[1] } else { &add.inputs[0] };
@@ -228,7 +329,7 @@ fn layers(g: &Graph) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     shape.insert(go.clone(), vec![nout, 1, 1]);
                     gap = Some(go);
                 }
-                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual, gap }));
+                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual, gap, identity: false }));
             }
             "Gemm" => {
                 // a fully connected layer on a one-pixel image: a 1x1 convolution
@@ -260,7 +361,7 @@ fn layers(g: &Graph) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let (act, v) = act_after(&pre, &mut done)?;
                 let spec = ConvSpec { c, n: nout, h: 1, w: 1, k: 1, s: 1, depthwise: false };
                 shape.insert(v.clone(), vec![nout, 1, 1]);
-                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual: None, gap: None }));
+                out.push(Layer::Conv(ConvNode { x, pre, out: v, spec, w, b, act, residual: None, gap: None, identity: false }));
             }
             "MaxPool" | "AveragePool" => {
                 let x = n.inputs[0].clone();
@@ -299,28 +400,284 @@ fn layers(g: &Graph) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     }
                 }
             }
+            "Split" => {
+                let x = n.inputs[0].clone();
+                let xs = shape.get(&x).cloned().with_context(|| format!("{}: input {x} is not an image we produce", n.name))?;
+                if n.int("axis").unwrap_or(0) != 1 {
+                    bail!("{}: Split along an axis other than the channels", n.name);
+                }
+                let sizes: Vec<usize> = match n.inputs.get(1).filter(|v| !v.is_empty()) {
+                    Some(sv) => {
+                        g.konst(sv).and_then(|t| t.to_i64()).context("Split sizes must be constant")?.iter().map(|&v| v as usize).collect()
+                    }
+                    None => match n.ints("split") {
+                        Some(v) => v.iter().map(|&v| v as usize).collect(),
+                        None => vec![xs[0] / n.outputs.len(); n.outputs.len()],
+                    },
+                };
+                if sizes.iter().sum::<usize>() != xs[0] || sizes.len() != n.outputs.len() {
+                    bail!("{}: Split sizes {sizes:?} of {} channels", n.name, xs[0]);
+                }
+                let mut outs = Vec::new();
+                let mut a = 0;
+                for (o, &c) in n.outputs.iter().zip(&sizes) {
+                    shape.insert(o.clone(), vec![c, xs[1], xs[2]]);
+                    outs.push((o.clone(), a, c));
+                    a += c;
+                }
+                out.push(Layer::Split { x, outs });
+            }
+            "Concat" => {
+                let parts = n.inputs.clone();
+                let ps: Vec<Vec<usize>> = parts
+                    .iter()
+                    .map(|v| shape.get(v).cloned().with_context(|| format!("{}: input {v} is not an image we produce", n.name)))
+                    .collect::<Result<_>>()?;
+                let axis = n.int("axis").unwrap_or(0);
+                if axis != 1 || ps.iter().any(|p| p[1..] != ps[0][1..]) {
+                    bail!("{}: Concat along an axis other than the channels", n.name);
+                }
+                let o = n.outputs[0].clone();
+                shape.insert(o.clone(), vec![ps.iter().map(|p| p[0]).sum(), ps[0][1], ps[0][2]]);
+                out.push(Layer::Concat { parts, out: o });
+            }
+            "Resize" | "Upsample" => {
+                let x = n.inputs[0].clone();
+                let xs = shape.get(&x).cloned().with_context(|| format!("{}: input {x} is not an image we produce", n.name))?;
+                let scales = n
+                    .inputs
+                    .iter()
+                    .skip(1)
+                    .filter(|v| !v.is_empty())
+                    .find_map(|v| g.konst(v).and_then(|t| t.to_f32()).filter(|t| t.len() == 4));
+                let mode = n.attrs.get("mode").map(|a| format!("{a:?}")).unwrap_or_default();
+                if scales.as_deref() != Some(&[1.0, 1.0, 2.0, 2.0][..]) || !mode.contains("nearest") {
+                    bail!("{}: only nearest upsampling by 2 is lowered", n.name);
+                }
+                let o = n.outputs[0].clone();
+                shape.insert(o.clone(), vec![xs[0], 2 * xs[1], 2 * xs[2]]);
+                out.push(Layer::Resize { x, out: o });
+            }
+            "Add" => {
+                // an addition of two images we have: an identity 1x1 convolution with the second
+                // image as its residual
+                let (a, b) = (n.inputs[0].clone(), n.inputs[1].clone());
+                let (sa, sb) = (shape.get(&a).cloned(), shape.get(&b).cloned());
+                let (Some(sa), Some(sb)) = (sa, sb) else { bail!("{}: Add of values that are not images we produce", n.name) };
+                if sa != sb {
+                    bail!("{}: Add of images of shapes {sa:?} and {sb:?}", n.name);
+                }
+                let c = sa[0];
+                let pre = n.outputs[0].clone();
+                let (act, v) = act_after(&pre, &mut done)?;
+                if !matches!(act, Act::None | Act::Relu | Act::Relu6) {
+                    bail!("{}: only ReLU or ReLU6 after an addition", n.name);
+                }
+                let mut w = vec![0f32; c * c];
+                for o in 0..c {
+                    w[o * c + o] = 1.0;
+                }
+                let spec = ConvSpec { c, n: c, h: sa[1], w: sa[2], k: 1, s: 1, depthwise: false };
+                shape.insert(v.clone(), sa.clone());
+                out.push(Layer::Conv(ConvNode {
+                    x: a,
+                    pre,
+                    out: v,
+                    spec,
+                    w,
+                    b: vec![0.0; c],
+                    act,
+                    residual: Some(b),
+                    gap: None,
+                    identity: true,
+                }));
+            }
             other => bail!("{}: {other} is not lowered to the NPU yet", n.name),
         }
     }
     Ok((input.name.clone(), input.shape.clone(), out))
 }
 
-/// min / max of every captured value over the calibration samples.
-fn ranges(model: &Path, input_shape: &[usize], names: &[String], samples: &[Vec<f32>]) -> Result<BTreeMap<String, (f32, f32)>> {
-    let fm = FloatModel::load(model, input_shape, names)?;
-    let outs = fm.output_names().to_vec();
-    let mut r: BTreeMap<String, (f32, f32)> = BTreeMap::new();
-    for s in samples {
-        let vals = fm.run(s)?;
-        for (name, v) in outs.iter().zip(vals) {
-            let e = r.entry(name.clone()).or_insert((f32::INFINITY, f32::NEG_INFINITY));
-            for x in v {
-                e.0 = e.0.min(x);
-                e.1 = e.1.max(x);
+/// How the range of each quantized image comes from the calibration samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Calib {
+    /// smallest and largest value over every sample
+    MinMax,
+    /// the given percentile at the top and its complement at the bottom (for example 99.99)
+    Percentile(f64),
+    /// the range whose INT8 quantization has the least squared error over the samples'
+    /// histogram (rounding error inside, clipping error outside)
+    Mse,
+}
+
+impl Calib {
+    /// `minmax`, `pP` (for example `p99.99`) or `mse`.
+    pub fn parse(s: &str) -> Result<Calib> {
+        Ok(match s {
+            "minmax" => Calib::MinMax,
+            "mse" => Calib::Mse,
+            _ => match s.strip_prefix('p').and_then(|v| v.parse::<f64>().ok()) {
+                Some(p) if p > 50.0 && p <= 100.0 => Calib::Percentile(p),
+                _ => bail!("--calib-method minmax, mse or pP (50 < P <= 100), not {s}"),
+            },
+        })
+    }
+}
+
+const BINS: usize = 2048;
+
+/// Range of one tensor from its histogram over [lo, hi].
+fn pick_range(h: &[u64], lo: f32, hi: f32, method: Calib) -> (f32, f32) {
+    let total: u64 = h.iter().sum();
+    if total == 0 || hi <= lo {
+        return (lo, hi);
+    }
+    let w = (hi - lo) as f64 / BINS as f64;
+    let edge = |i: usize| lo as f64 + i as f64 * w;
+    match method {
+        Calib::MinMax => (lo, hi),
+        Calib::Percentile(p) => {
+            let cut = ((1.0 - p / 100.0) * total as f64).floor() as u64;
+            let (mut a, mut acc) = (0, 0u64);
+            while a < BINS && acc + h[a] <= cut {
+                acc += h[a];
+                a += 1;
             }
+            let (mut b, mut acc) = (BINS, 0u64);
+            while b > 0 && acc + h[b - 1] <= cut {
+                acc += h[b - 1];
+                b -= 1;
+            }
+            let l = if lo >= 0.0 { lo } else { edge(a) as f32 };
+            (l.min(0.0).max(lo), (edge(b) as f32).max(l))
+        }
+        Calib::Mse => {
+            // candidate ends on bin edges; a non-negative tensor keeps its bottom
+            let centers: Vec<f64> = (0..BINS).map(|i| edge(i) + w / 2.0).collect();
+            let err = |l: f64, u: f64| -> f64 {
+                let (l, u) = (l.min(0.0), u.max(0.0));
+                let s = ((u - l) / 255.0).max(1e-12);
+                let mut e = 0.0;
+                for (i, &c) in centers.iter().enumerate() {
+                    if h[i] == 0 {
+                        continue;
+                    }
+                    let d = if c < l {
+                        l - c
+                    } else if c > u {
+                        c - u
+                    } else {
+                        c - (((c - l) / s).round() * s + l)
+                    };
+                    e += h[i] as f64 * d * d;
+                }
+                e
+            };
+            let lows: Vec<usize> = if lo >= 0.0 { vec![0] } else { (0..BINS / 2).step_by(8).collect() };
+            let mut best = (f64::INFINITY, lo as f64, hi as f64);
+            for &a in &lows {
+                for b in (BINS / 8..=BINS).rev().step_by(8) {
+                    if b <= a {
+                        continue;
+                    }
+                    let (l, u) = (if lo >= 0.0 { lo as f64 } else { edge(a) }, edge(b));
+                    let e = err(l, u);
+                    if e < best.0 {
+                        best = (e, l, u);
+                    }
+                }
+            }
+            (best.1 as f32, best.2 as f32)
         }
     }
-    Ok(r)
+}
+
+/// Ranges each method gives, for `--ranges-out` (per value name: method -> [lo, hi]).
+pub type RangeTable = BTreeMap<String, BTreeMap<String, (f32, f32)>>;
+
+/// Explicit ranges of some values (`--ranges-in`), and where to record every method's ranges.
+#[derive(Default)]
+pub struct RangeOpts {
+    pub fixed: BTreeMap<String, (f32, f32)>,
+    pub table: Option<RangeTable>,
+}
+
+const TABLE_METHODS: [(&str, Calib); 5] = [
+    ("minmax", Calib::MinMax),
+    ("p99.999", Calib::Percentile(99.999)),
+    ("p99.99", Calib::Percentile(99.99)),
+    ("p99.9", Calib::Percentile(99.9)),
+    ("mse", Calib::Mse),
+];
+
+/// The range of every captured value over the calibration samples (`exact` names keep their
+/// min / max, such as the inputs of activation tables; `opts.fixed` names keep their given range).
+fn ranges(
+    model: &Path,
+    input_shape: &[usize],
+    names: &[String],
+    samples: &[Vec<f32>],
+    method: Calib,
+    exact: &[String],
+    opts: &mut RangeOpts,
+) -> Result<BTreeMap<String, (f32, f32)>> {
+    use rayon::prelude::*;
+    let todo: Vec<String> =
+        if opts.table.is_some() { names.to_vec() } else { names.iter().filter(|n| !opts.fixed.contains_key(*n)).cloned().collect() };
+    let mut out: BTreeMap<String, (f32, f32)> = names.iter().filter_map(|n| opts.fixed.get(n).map(|r| (n.clone(), *r))).collect();
+    if todo.is_empty() {
+        return Ok(out);
+    }
+    let fm = FloatModel::load(model, input_shape, &todo)?;
+    let outs = fm.output_names().to_vec();
+    let mm: Vec<(f32, f32)> = samples
+        .par_iter()
+        .map(|s| -> Result<Vec<(f32, f32)>> {
+            Ok(fm.run(s)?.iter().map(|v| v.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x)))).collect())
+        })
+        .try_reduce(
+            || vec![(f32::INFINITY, f32::NEG_INFINITY); outs.len()],
+            |a, b| Ok(a.iter().zip(&b).map(|(x, y)| (x.0.min(y.0), x.1.max(y.1))).collect()),
+        )?;
+    let skip = fm.output_names().len() - todo.len();
+    if method == Calib::MinMax && opts.table.is_none() {
+        for (n, r) in outs.into_iter().zip(mm).skip(skip) {
+            out.entry(n).or_insert(r);
+        }
+        return Ok(out);
+    }
+    let hist: Vec<Vec<u64>> = samples
+        .par_iter()
+        .map(|s| -> Result<Vec<Vec<u64>>> {
+            Ok(fm
+                .run(s)?
+                .iter()
+                .zip(&mm)
+                .map(|(v, &(lo, hi))| {
+                    let mut h = vec![0u64; BINS];
+                    let k = BINS as f32 / (hi - lo).max(f32::MIN_POSITIVE);
+                    for &x in v {
+                        h[(((x - lo) * k) as usize).min(BINS - 1)] += 1;
+                    }
+                    h
+                })
+                .collect())
+        })
+        .try_reduce(
+            || vec![vec![0u64; BINS]; outs.len()],
+            |a, b| Ok(a.into_iter().zip(b).map(|(x, y)| x.iter().zip(&y).map(|(p, q)| p + q).collect()).collect()),
+        )?;
+    for ((n, (lo, hi)), h) in outs.into_iter().zip(mm).zip(hist).skip(skip) {
+        if let Some(t) = opts.table.as_mut() {
+            let e = t.entry(n.clone()).or_default();
+            for (k, m) in TABLE_METHODS {
+                e.insert(k.to_string(), if exact.contains(&n) { (lo, hi) } else { pick_range(&h, lo, hi, m) });
+            }
+        }
+        let r = if exact.contains(&n) { (lo, hi) } else { pick_range(&h, lo, hi, method) };
+        out.entry(n).or_insert(r);
+    }
+    Ok(out)
 }
 
 /// Step and zero point of a range, as the reference compiles compute them (FORMAT.md section 5).
@@ -405,6 +762,24 @@ pub struct Compiled {
     pub input_shape: Vec<usize>,
     pub output_shape: Vec<usize>,
     pub output_name: String,
+    /// With a cut: the NPU graphs in order and how their tensors map to the model's values.
+    pub parts: Vec<Part>,
+}
+
+/// One NPU graph of a cut network.
+pub struct Part {
+    pub graph: CnnGraph,
+    /// Where the model's values are in this graph: (value, image, lane of each channel).
+    pub values: Vec<(String, usize, Vec<usize>)>,
+    /// For a byte input: each imported image and where it comes from (an image of the previous
+    /// graph, or a value the host computes).
+    pub imports: Vec<(usize, Import)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Import {
+    Image(usize),
+    Host(String),
 }
 
 /// Lower an ONNX CNN with calibration samples (NCHW FP32, one per entry).
@@ -440,33 +815,51 @@ impl Rgb {
 
 /// Lower an ONNX CNN with calibration samples (NCHW FP32, one per entry); with `rgb` the graph
 /// reads packed uint8 RGB images and its first convolution takes the normalization.
-pub fn lower_rgb(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Compiled> {
-    lower_with(model, samples, rgb)
+pub fn lower_rgb(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>, method: Calib, opts: &mut RangeOpts) -> Result<Compiled> {
+    lower_with(model, samples, rgb, method, opts, &Cut::default())
 }
 
 pub fn lower(model: &Path, samples: &[Vec<f32>]) -> Result<Compiled> {
-    lower_with(model, samples, None)
+    lower_with(model, samples, None, Calib::MinMax, &mut RangeOpts::default(), &Cut::default())
 }
 
-fn lower_with(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Compiled> {
+/// Where a value's channels are: an image and the lane of each channel.
+#[derive(Clone, Debug)]
+struct Slot {
+    img: usize,
+    lanes: Vec<usize>,
+}
+
+pub fn lower_with(
+    model: &Path,
+    samples: &[Vec<f32>],
+    rgb: Option<Rgb>,
+    method: Calib,
+    opts: &mut RangeOpts,
+    cut: &Cut,
+) -> Result<Compiled> {
     let g = dxcc_onnx::load(model)?;
-    let (input, ishape, ls) = layers(&g)?;
+    let (input, ishape, ls) = layers(&g, cut)?;
     let mut names: Vec<String> = Vec::new();
+    let mut exact: Vec<String> = Vec::new();
     for l in &ls {
         match l {
             Layer::Conv(c) => {
                 names.push(c.out.clone());
                 if c.act.table() {
                     names.push(c.pre.clone());
+                    exact.push(c.pre.clone());
                 }
                 names.extend(c.gap.clone());
             }
             Layer::Pool { out, .. } => names.push(out.clone()),
+            Layer::External { name, .. } => names.push(name.clone()),
+            Layer::Split { .. } | Layer::Concat { .. } | Layer::Resize { .. } => {}
         }
     }
     names.sort();
     names.dedup();
-    let r = ranges(model, &ishape, &names, samples)?;
+    let r = ranges(model, &ishape, &names, samples, method, &exact, opts)?;
     let mut lo_in = f32::INFINITY;
     let mut hi_in = f32::NEG_INFINITY;
     for s in samples {
@@ -476,7 +869,8 @@ fn lower_with(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Co
         }
     }
     let mut iq = dxcc_quant::numerics::InputQuant::from_range(lo_in, hi_in)?;
-    let mut images = vec![Image { c: ishape[1], h: ishape[2], w: ishape[3], scale: iq.scale, zp: iq.zero_point as f32 }];
+    let mut images =
+        vec![Image { c: ishape[1], h: ishape[2], w: ishape[3], scale: iq.scale, zp: iq.zero_point as f32, ..Default::default() }];
     // an RGB input: codes are the bytes minus 128 (scale 1), padded with the code of the mean
     // color (exact zero padding when the means are equal)
     let rgb_pad = rgb.map(|r| ((r.mean.iter().sum::<f32>() / 3.0 * 255.0).round() - 128.0).clamp(-128.0, 127.0));
@@ -488,35 +882,59 @@ fn lower_with(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Co
         images[0].scale = 1.0;
         images[0].zp = p;
     }
-    let mut id: BTreeMap<String, usize> = BTreeMap::new();
-    id.insert(input, 0);
+    // the quantization (scale, zero point) of every lane of every image
+    let mut lq: Vec<Vec<(f32, f32)>> = vec![vec![(images[0].scale, images[0].zp); ishape[1]]];
+    let mut slot: BTreeMap<String, Slot> = BTreeMap::new();
+    slot.insert(input, Slot { img: 0, lanes: (0..ishape[1]).collect() });
+    let get = |slot: &BTreeMap<String, Slot>, v: &str| slot.get(v).cloned().with_context(|| format!("{v} is not an image"));
     let mut ops = Vec::new();
+    let mut externals = Vec::new();
     let n_layers = ls.len();
     for (li, l) in ls.into_iter().enumerate() {
-        let last = li + 1 == n_layers;
         match l {
             Layer::Conv(c) => {
-                let xi = *id.get(&c.x).with_context(|| format!("{} is not an image", c.x))?;
+                let last = if cut.outputs.is_empty() { li + 1 == n_layers } else { cut.outputs.contains(&c.out) };
+                // an identity addition reads one image and adds the other: the residual is the
+                // one whose channels fill its image from lane 0 (its lanes become the output's)
+                let (mut xname, mut resname) = (c.x.clone(), c.residual.clone());
+                if c.identity {
+                    let rs = get(&slot, resname.as_ref().unwrap())?;
+                    let plain = |s: &Slot| s.lanes.iter().enumerate().all(|(i, &l)| i == l) && s.lanes.len() == images[s.img].c;
+                    if !plain(&rs) && plain(&get(&slot, &xname)?) {
+                        (xname, resname) = (resname.unwrap(), Some(xname));
+                    }
+                }
+                let xs = get(&slot, &xname)?;
+                let xi = xs.img;
                 let xin = images[xi].clone();
-                let ConvSpec { n, k, s, .. } = c.spec;
+                let ConvSpec { n, k, s, depthwise, .. } = c.spec;
                 let ho = (c.spec.h + 2 * (k / 2) - k) / s + 1;
                 let wo = (c.spec.w + 2 * (k / 2) - k) / s + 1;
-                let kk = c.w.len() / n;
+                let cin = c.spec.c;
+                let taps = k * k;
                 let (lo, hi) = *r.get(&c.out).with_context(|| format!("no range for {}", c.out))?;
                 let (s_out, zp_out) = qparams(lo, hi);
-                let mut q = vec![0i8; c.w.len()];
-                let mut scale = Vec::with_capacity(n);
-                let mut bias = Vec::with_capacity(n);
                 let table = c.act.table();
                 let real = last || table; // scale and bias left in real units
-                let res = c.residual.as_ref().map(|rn| id[rn]);
+                // output lanes: the residual's lanes, else the channels (at least 16)
+                let rs = resname.as_ref().map(|rn| get(&slot, rn)).transpose()?;
+                let (n_l, out_map): (usize, Vec<usize>) = match &rs {
+                    Some(rs) => (images[rs.img].c, rs.lanes.clone()),
+                    None if !depthwise && (n < 16 || !n.is_multiple_of(8)) => (n.next_multiple_of(16), (0..n).collect()),
+                    None => (n, (0..n).collect()),
+                };
+                if depthwise && (xs.lanes != (0..cin).collect::<Vec<_>>() || out_map != (0..n).collect::<Vec<_>>() || xin.c != cin) {
+                    bail!("{}: a depthwise convolution of part of an image", c.out);
+                }
+                let res = rs.as_ref().map(|r| r.img);
                 let m = res.map(|ri| r15(images[ri].scale / s_out));
                 // the RGB normalization folds into the convolution that reads the image: with
                 // x' = code - pad, x_c = a_c x' + a_c (pad + 128) - mean_c / std_c, a_c = 1 / (255 std_c)
                 let mut cw = c.w.clone();
                 let mut cb = c.b.clone();
+                let kk = c.w.len() / n;
                 if let (Some(r), Some(p), 0) = (rgb, rgb_pad, xi) {
-                    if c.spec.depthwise {
+                    if depthwise {
                         bail!("a depthwise convolution on the RGB input");
                     }
                     for o in 0..n {
@@ -528,19 +946,61 @@ fn lower_with(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Co
                         }
                     }
                 }
-                let c = ConvNode { w: cw, b: cb, ..c };
+                // weights over the image's lanes ([n_l][taps][lanes], [n_l][taps] depthwise)
+                let lanes_in = if depthwise { 1 } else { xin.c };
+                let row = taps * lanes_in;
+                let mut wl = vec![0f32; n_l * row];
+                let mut bl = vec![0f32; n_l];
                 for o in 0..n {
-                    let row = &c.w[o * kk..(o + 1) * kk];
-                    let amax = row.iter().fold(0f32, |a, v| a.max(v.abs()));
-                    let ws = amax / 127.0 + EPS;
-                    let mut sq = 0i64;
-                    for (j, &v) in row.iter().enumerate() {
-                        let qv = (v / ws).round_ties_even().clamp(-127.0, 127.0) as i8;
-                        q[o * kk + j] = qv;
-                        sq += qv as i64;
+                    let ol = out_map[o];
+                    bl[ol] = cb[o];
+                    for t in 0..taps {
+                        if depthwise {
+                            wl[ol * row + t] = cw[o * kk + t];
+                        } else {
+                            for ch in 0..cin {
+                                wl[ol * row + t * lanes_in + xs.lanes[ch]] = cw[o * kk + t * cin + ch];
+                            }
+                        }
                     }
-                    let sr = ws as f64 * xin.scale as f64;
-                    let br = c.b[o] as f64 - sr * xin.zp as f64 * sq as f64;
+                }
+                let qin: Vec<(f32, f32)> = xs.lanes.iter().map(|&l| lq[xi][l]).collect();
+                let uniform = qin.iter().all(|q| *q == qin[0]);
+                if !uniform && k > 1 {
+                    bail!("{}: a {k}x{k} convolution of an image whose parts are quantized differently", c.out);
+                }
+                let mut q = vec![0i8; n_l * row];
+                let mut scale = Vec::with_capacity(n_l);
+                let mut bias = Vec::with_capacity(n_l);
+                for o in 0..n_l {
+                    let (sr, br);
+                    if uniform {
+                        let (xs_, xz) = qin[0];
+                        let rw = &wl[o * row..(o + 1) * row];
+                        let amax = rw.iter().fold(0f32, |a, v| a.max(v.abs()));
+                        let ws = amax / 127.0 + EPS;
+                        let mut sq = 0i64;
+                        for (j, &v) in rw.iter().enumerate() {
+                            let qv = (v / ws).round_ties_even().clamp(-127.0, 127.0) as i8;
+                            q[o * row + j] = qv;
+                            sq += qv as i64;
+                        }
+                        sr = ws as f64 * xs_ as f64;
+                        br = bl[o] as f64 - sr * xz as f64 * sq as f64;
+                    } else {
+                        // per-lane steps fold into the weights, per-lane zero points into the bias
+                        let v: Vec<f64> = (0..row).map(|j| wl[o * row + j] as f64 * lq[xi][j % lanes_in].0 as f64).collect();
+                        let amax = v.iter().fold(0f64, |a, x| a.max(x.abs()));
+                        let ws = amax / 127.0 + EPS as f64;
+                        let mut zsum = 0f64;
+                        for (j, &x) in v.iter().enumerate() {
+                            let qv = (x / ws).round_ties_even().clamp(-127.0, 127.0) as i8;
+                            q[o * row + j] = qv;
+                            zsum += qv as f64 * lq[xi][j % lanes_in].1 as f64;
+                        }
+                        sr = ws;
+                        br = bl[o] as f64 - ws * zsum;
+                    }
                     if real {
                         scale.push(r15(sr as f32));
                         bias.push(r15(br as f32));
@@ -553,13 +1013,15 @@ fn lower_with(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Co
                         bias.push(r15(bb as f32));
                     }
                 }
-                let act = if last {
+                let act = if real && !table {
                     match c.act {
                         Act::None => ConvAct::None,
                         Act::Relu => ConvAct::Relu { floor: 0.0 },
                         Act::Relu6 => ConvAct::Relu6 { floor: 0.0, ceil: 6.0 },
-                        a => bail!("{}: a table activation on the last layer is not lowered yet ({a:?})", c.out),
+                        a => bail!("{}: a table activation on an FP32 result is not lowered yet ({a:?})", c.out),
                     }
+                } else if last {
+                    bail!("{}: a table activation on an FP32 result is not lowered yet", c.out);
                 } else {
                     match c.act {
                         Act::None => ConvAct::None,
@@ -576,21 +1038,20 @@ fn lower_with(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Co
                 }
                 let y = images.len();
                 let (oh, ow) = if c.gap.is_some() { (1, 1) } else { (ho, wo) };
-                images.push(Image { c: n, h: oh, w: ow, scale: s_out, zp: zp_out });
-                id.insert(c.out.clone(), y);
+                let spec = ConvSpec { c: if depthwise { n_l } else { xin.c }, n: n_l, ..c.spec };
+                images.push(Image {
+                    c: n_l,
+                    h: oh,
+                    w: ow,
+                    scale: s_out,
+                    zp: zp_out,
+                    fp32: last && !cut.outputs.is_empty(),
+                    ..Default::default()
+                });
+                lq.push(vec![(s_out, zp_out); n_l]);
+                slot.insert(c.out.clone(), Slot { img: y, lanes: out_map });
                 let gap = c.gap.is_some();
-                ops.push(Op::Conv(Box::new(Conv {
-                    x: xi,
-                    y,
-                    spec: c.spec,
-                    q,
-                    scale,
-                    bias,
-                    act,
-                    residual: res.zip(m),
-                    int8_out: !last,
-                    gap,
-                })));
+                ops.push(Op::Conv(Box::new(Conv { x: xi, y, spec, q, scale, bias, act, residual: res.zip(m), int8_out: !last, gap })));
                 if let Some(go) = &c.gap {
                     // the average keeps the convolution's quantization; requantize it to its own
                     // (narrower) range, as DEEPX's compiler does [R]
@@ -598,26 +1059,345 @@ fn lower_with(model: &Path, samples: &[Vec<f32>], rgb: Option<Rgb>) -> Result<Co
                     let (s2, zp2) = qparams(glo, ghi);
                     let k = s_out / s2;
                     let y2 = images.len();
-                    images.push(Image { c: n, h: 1, w: 1, scale: s2, zp: zp2 });
-                    id.insert(go.clone(), y2);
+                    images.push(Image { c: n_l, h: 1, w: 1, scale: s2, zp: zp2, ..Default::default() });
+                    lq.push(vec![(s2, zp2); n_l]);
+                    slot.insert(go.clone(), Slot { img: y2, lanes: (0..n).collect() });
                     ops.push(Op::Requant(Requant { x: y, y: y2, scale: r15(k), off: r15(zp2 - zp_out * k) }));
                 }
             }
             Layer::Pool { x, out, kind, k, s, p } => {
-                let xi = *id.get(&x).with_context(|| format!("{x} is not an image"))?;
-                let xin = images[xi].clone();
+                let xs = get(&slot, &x)?;
+                let xin = images[xs.img].clone();
                 let ho = (xin.h + 2 * p - k) / s + 1;
                 let wo = (xin.w + 2 * p - k) / s + 1;
                 let y = images.len();
-                images.push(Image { h: ho, w: wo, ..xin });
-                id.insert(out.clone(), y);
-                ops.push(Op::Pool(Pool { x: xi, y, kind, k, s, p }));
+                images.push(Image { h: ho, w: wo, parent: None, ..xin });
+                lq.push(lq[xs.img].clone());
+                slot.insert(out.clone(), Slot { img: y, lanes: xs.lanes });
+                ops.push(Op::Pool(Pool { x: xs.img, y, kind, k, s, p }));
+            }
+            Layer::Resize { x, out } => {
+                let xs = get(&slot, &x)?;
+                let xin = images[xs.img].clone();
+                let y = images.len();
+                images.push(Image { h: 2 * xin.h, w: 2 * xin.w, parent: None, ..xin });
+                lq.push(lq[xs.img].clone());
+                slot.insert(out.clone(), Slot { img: y, lanes: xs.lanes });
+                ops.push(Op::Resize(Resize { x: xs.img, y }));
+            }
+            Layer::Split { x, outs } => {
+                let xs = get(&slot, &x)?;
+                for (o, a, c) in outs {
+                    slot.insert(o, Slot { img: xs.img, lanes: xs.lanes[a..a + c].to_vec() });
+                }
+            }
+            Layer::Concat { parts, out } => {
+                // the parts' images side by side in whole 64-channel blocks of a new image
+                let mut kids: Vec<usize> = Vec::new();
+                let mut lanes = Vec::new();
+                let mut base = 0;
+                for pn in &parts {
+                    let ps = get(&slot, pn)?;
+                    if kids.last() != Some(&ps.img) {
+                        if kids.contains(&ps.img) || images[ps.img].parent.is_some() || ps.img == 0 {
+                            bail!("{out}: an image in two concatenations or twice in one ({pn})");
+                        }
+                        if let Some(&k) = kids.last() {
+                            base += images[k].cp();
+                        }
+                        kids.push(ps.img);
+                    }
+                    lanes.extend(ps.lanes.iter().map(|l| base + l));
+                }
+                let (h, w) = (images[kids[0]].h, images[kids[0]].w);
+                let y = images.len();
+                let c = base + images[*kids.last().unwrap()].c;
+                let mut q = vec![(1.0f32, 0.0f32); c];
+                let mut b0 = 0;
+                for &k in &kids {
+                    if (images[k].h, images[k].w) != (h, w) {
+                        bail!("{out}: parts of different sizes");
+                    }
+                    images[k].parent = Some((y, (b0 / LANES * h * w) as u32));
+                    for (j, &v) in lq[k].iter().enumerate() {
+                        q[b0 + j] = v;
+                    }
+                    b0 += images[k].cp();
+                }
+                let (s0, z0) = q[lanes[0]];
+                images.push(Image { c, h, w, scale: s0, zp: z0, ..Default::default() });
+                lq.push(q);
+                slot.insert(out, Slot { img: y, lanes });
+            }
+            Layer::External { name, shape } => {
+                let (lo, hi) = *r.get(&name).with_context(|| format!("no range for {name}"))?;
+                let (sc, zp) = qparams(lo, hi);
+                let y = images.len();
+                images.push(Image { c: shape[0], h: shape[1], w: shape[2], scale: sc, zp, ..Default::default() });
+                lq.push(vec![(sc, zp); shape[0]]);
+                slot.insert(name.clone(), Slot { img: y, lanes: (0..shape[0]).collect() });
+                externals.push((y, name));
             }
         }
     }
-    let graph = CnnGraph { images, inv: iq.inv, off: iq.off, ops, rgb: rgb.is_some() };
-    let o = graph.output();
-    let output_shape = vec![1, o.c, o.h, o.w];
     let output_name = g.outputs.first().map(|v| v.name.clone()).unwrap_or_else(|| "y".into());
-    Ok(Compiled { graph, input_shape: ishape, output_shape, output_name })
+    if cut.is_empty() {
+        let graph = CnnGraph { images, inv: iq.inv, off: iq.off, ops, rgb: rgb.is_some(), bytes_in: false, outputs: Vec::new() };
+        let o = graph.output();
+        let output_shape = vec![1, o.c, o.h, o.w];
+        return Ok(Compiled { graph, input_shape: ishape, output_shape, output_name, parts: Vec::new() });
+    }
+    let outs: Vec<usize> = cut.outputs.iter().map(|v| get(&slot, v).map(|s| s.img)).collect::<Result<_>>()?;
+    let host_in: Vec<usize> = cut.host_in.iter().map(|v| get(&slot, v).map(|s| s.img)).collect::<Result<_>>()?;
+    let full = CnnGraph { images, inv: iq.inv, off: iq.off, ops, rgb: rgb.is_some(), bytes_in: false, outputs: outs.clone() };
+    let parts = partition(&full, &slot, &outs, &host_in, &externals)?;
+    let graph = parts[0].graph.clone();
+    Ok(Compiled { graph, input_shape: ishape, output_shape: Vec::new(), output_name, parts })
+}
+
+/// Split a lowered network at the images the host computes (`externals`): operations that
+/// depend on them form the second graph, the rest the first. The first graph writes the images
+/// the second one reads and the host's inputs; the second reads them as one byte input.
+fn partition(
+    full: &CnnGraph,
+    slot: &BTreeMap<String, Slot>,
+    outs: &[usize],
+    host_in: &[usize],
+    externals: &[(usize, String)],
+) -> Result<Vec<Part>> {
+    let n = full.images.len();
+    let leaves = |i: usize| -> Vec<usize> {
+        let mut v = Vec::new();
+        let mut st = vec![i];
+        while let Some(j) = st.pop() {
+            let ch = full.children(j);
+            if ch.is_empty() {
+                v.push(j);
+            } else {
+                st.extend(ch);
+            }
+        }
+        v
+    };
+    let mut tainted = vec![false; n];
+    for (e, _) in externals {
+        tainted[*e] = true;
+    }
+    let mut in_b = vec![false; full.ops.len()];
+    for (k, op) in full.ops.iter().enumerate() {
+        if op.inputs().iter().any(|&x| leaves(x).iter().any(|&l| tainted[l])) {
+            in_b[k] = true;
+            tainted[op.output()] = true;
+        }
+    }
+    let producer: BTreeMap<usize, usize> = full.ops.iter().enumerate().map(|(k, o)| (o.output(), k)).collect();
+    let made_in = |i: usize, b: bool| producer.get(&i).is_some_and(|&k| in_b[k] == b);
+    // images each graph reads (whole images: the groups and their parts)
+    let reads = |b: bool| -> Vec<usize> {
+        let mut v: Vec<usize> = full.ops.iter().enumerate().filter(|(k, _)| in_b[*k] == b).flat_map(|(_, o)| o.inputs()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    // exports: images of graph A that graph B or the host reads
+    let mut exports: Vec<usize> = Vec::new();
+    for x in reads(true) {
+        for l in leaves(x) {
+            if made_in(l, false) && !exports.contains(&l) {
+                exports.push(l);
+            }
+        }
+    }
+    for &h in host_in {
+        if !made_in(h, false) {
+            bail!("a host input is not written by the first graph");
+        }
+        if !exports.contains(&h) {
+            exports.push(h);
+        }
+    }
+    let a_outs: Vec<usize> = outs.iter().copied().filter(|&o| made_in(o, false)).collect();
+    let b_outs: Vec<usize> = outs.iter().copied().filter(|&o| made_in(o, true)).collect();
+    let values_of = |map: &BTreeMap<usize, usize>| -> Vec<(String, usize, Vec<usize>)> {
+        slot.iter().filter_map(|(v, s)| map.get(&s.img).map(|&i| (v.clone(), i, s.lanes.clone()))).collect()
+    };
+    // graph A: the input, its operations' images, the groups it reads; exports are roots
+    let mut keep_a: Vec<usize> = vec![0];
+    for (k, op) in full.ops.iter().enumerate() {
+        if !in_b[k] {
+            keep_a.push(op.output());
+        }
+    }
+    for x in reads(false) {
+        let mut st = vec![x];
+        while let Some(j) = st.pop() {
+            keep_a.push(j);
+            st.extend(full.children(j));
+        }
+    }
+    keep_a.sort_unstable();
+    keep_a.dedup();
+    let ma: BTreeMap<usize, usize> = keep_a.iter().enumerate().map(|(i, &j)| (j, i)).collect();
+    let mut ia: Vec<Image> = keep_a.iter().map(|&j| full.images[j].clone()).collect();
+    for (i, &j) in keep_a.iter().enumerate() {
+        ia[i].parent = full.images[j].parent.and_then(|(p, u)| ma.get(&p).map(|&pi| (pi, u)));
+        if exports.contains(&j) && ia[i].parent.is_some() {
+            bail!("an image passed to the next graph is part of a concatenation in the first");
+        }
+    }
+    let remap = |op: &Op, m: &BTreeMap<usize, usize>| -> Op {
+        let mut o = op.clone();
+        match &mut o {
+            Op::Conv(c) => {
+                c.x = m[&c.x];
+                c.y = m[&c.y];
+                if let Some((r, _)) = c.residual.as_mut() {
+                    *r = m[r];
+                }
+            }
+            Op::Pool(p) => (p.x, p.y) = (m[&p.x], m[&p.y]),
+            Op::Requant(r) => (r.x, r.y) = (m[&r.x], m[&r.y]),
+            Op::Resize(r) => (r.x, r.y) = (m[&r.x], m[&r.y]),
+        }
+        o
+    };
+    let ops_a: Vec<Op> = full.ops.iter().enumerate().filter(|(k, _)| !in_b[*k]).map(|(_, o)| remap(o, &ma)).collect();
+    let mut a_list: Vec<usize> = exports.iter().map(|e| ma[e]).collect();
+    a_list.extend(a_outs.iter().map(|o| ma[o]));
+    let ga = CnnGraph { images: ia, ops: ops_a, outputs: a_list, ..full.clone() };
+    let part_a = Part { values: values_of(&ma), graph: ga, imports: Vec::new() };
+    if externals.is_empty() {
+        return Ok(vec![part_a]);
+    }
+    // graph B: a byte input holding the imported images (inside the groups B reads)
+    let mut keep_b: Vec<usize> = Vec::new();
+    for (k, op) in full.ops.iter().enumerate() {
+        if in_b[k] {
+            keep_b.push(op.output());
+        }
+    }
+    for x in reads(true) {
+        let mut st = vec![x];
+        while let Some(j) = st.pop() {
+            keep_b.push(j);
+            st.extend(full.children(j));
+        }
+    }
+    keep_b.sort_unstable();
+    keep_b.dedup();
+    let mb: BTreeMap<usize, usize> = keep_b.iter().enumerate().map(|(i, &j)| (j, i + 1)).collect();
+    let mut ib: Vec<Image> = vec![Image::default()];
+    ib.extend(keep_b.iter().map(|&j| full.images[j].clone()));
+    for (i, &j) in keep_b.iter().enumerate() {
+        ib[i + 1].parent = full.images[j].parent.and_then(|(p, u)| mb.get(&p).map(|&pi| (pi, u)));
+    }
+    let root_b = |ib: &Vec<Image>, mut i: usize| {
+        while let Some((p, _)) = ib[i].parent {
+            i = p;
+        }
+        i
+    };
+    let imported: Vec<(usize, Import)> = keep_b
+        .iter()
+        .filter(|&&j| !made_in(j, true) && full.children(j).is_empty())
+        .map(|&j| {
+            (
+                mb[&j],
+                externals
+                    .iter()
+                    .find(|e| e.0 == j)
+                    .map_or(Import::Image(ma.get(&j).copied().unwrap_or(usize::MAX)), |e| Import::Host(e.1.clone())),
+            )
+        })
+        .collect();
+    let mut top = 0u32;
+    let mut placed: Vec<usize> = Vec::new();
+    for (i, _) in &imported {
+        let rt = root_b(&ib, *i);
+        if !placed.contains(&rt) {
+            ib[rt].parent = Some((0, top));
+            top += ib[rt].units();
+            placed.push(rt);
+        }
+    }
+    let units = (top as usize).div_ceil(3) * 3;
+    ib[0] = Image { c: LANES, h: 1, w: units, scale: 1.0, zp: 0.0, ..Default::default() };
+    for (_, im) in imported.iter() {
+        if let Import::Image(usize::MAX) = im {
+            bail!("the second graph reads an image the first does not write");
+        }
+    }
+    let ops_b: Vec<Op> = full.ops.iter().enumerate().filter(|(k, _)| in_b[*k]).map(|(_, o)| remap(o, &mb)).collect();
+    let gb = CnnGraph {
+        images: ib,
+        inv: 1.0,
+        off: -128.0,
+        ops: ops_b,
+        rgb: false,
+        bytes_in: true,
+        outputs: b_outs.iter().map(|o| mb[o]).collect(),
+    };
+    let part_b = Part { values: values_of(&mb), graph: gb, imports: imported };
+    Ok(vec![part_a, part_b])
+}
+
+/// Each image's place (64-byte units of the OUTPUT region), shape and quantization, and each
+/// operation's inputs and output, for reading a probe graph's output (`dxcc cnn --probe`).
+pub fn probe_map(g: &CnnGraph, at: &[u32]) -> serde_json::Value {
+    use serde_json::json;
+    let images: Vec<_> = g
+        .images
+        .iter()
+        .enumerate()
+        .map(|(i, im)| json!({"id": i, "at": at[i], "c": im.c, "cp": im.cp(), "h": im.h, "w": im.w, "scale": im.scale, "zp": im.zp, "fp32": im.fp32}))
+        .collect();
+    let ops: Vec<_> = g
+        .ops
+        .iter()
+        .map(|op| match op {
+            Op::Conv(c) => json!({
+                "op": "conv", "x": c.x, "y": c.y, "k": c.spec.k, "s": c.spec.s, "n": c.spec.n, "dw": c.spec.depthwise,
+                "residual": c.residual.map(|(r, m)| json!([r, m])), "int8": c.int8_out, "gap": c.gap,
+                "act": match &c.act { ConvAct::Table(_) => "table".to_string(), a => format!("{a:?}") },
+            }),
+            Op::Pool(p) => json!({"op": "pool", "x": p.x, "y": p.y, "kind": format!("{:?}", p.kind), "k": p.k, "s": p.s, "p": p.p}),
+            Op::Requant(r) => json!({"op": "requant", "x": r.x, "y": r.y, "scale": r.scale, "off": r.off}),
+            Op::Resize(r) => json!({"op": "resize", "x": r.x, "y": r.y}),
+        })
+        .collect();
+    json!({"images": images, "ops": ops, "rgb": g.rgb})
+}
+
+/// The map of a cut network's graphs (`dxcc cnn --host-in/--host-out/--outputs`): each image's
+/// place and quantization, the region each graph outputs, where the model's values are, and
+/// where the second graph's imported images come from.
+pub fn parts_map(parts: &[Part], placed: &[Vec<u32>]) -> serde_json::Value {
+    use serde_json::json;
+    let graphs: Vec<_> = parts
+        .iter()
+        .zip(placed)
+        .map(|(p, at)| {
+            let g = &p.graph;
+            let images: Vec<_> = g
+                .images
+                .iter()
+                .enumerate()
+                .map(|(i, im)| {
+                    json!({"id": i, "at": at[i], "c": im.c, "cp": im.cp(), "h": im.h, "w": im.w, "scale": im.scale, "zp": im.zp,
+                           "fp32": im.fp32, "parent": im.parent.map(|(q, u)| json!([q, u]))})
+                })
+                .collect();
+            let region: u32 = g.outputs.iter().map(|&o| g.images[o].units()).sum();
+            json!({
+                "input": if g.bytes_in { json!({"kind": "bytes", "units": g.images[0].w}) } else { json!({"kind": if g.rgb { "rgb" } else { "float" }}) },
+                "outputs": g.outputs, "region_units": region, "images": images,
+                "values": p.values.iter().map(|(v, i, l)| json!({"name": v, "img": i, "lanes": l})).collect::<Vec<_>>(),
+                "imports": p.imports.iter().map(|(i, src)| match src {
+                    Import::Image(k) => json!({"img": i, "image": k}),
+                    Import::Host(n) => json!({"img": i, "host": n}),
+                }).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({ "graphs": graphs })
 }

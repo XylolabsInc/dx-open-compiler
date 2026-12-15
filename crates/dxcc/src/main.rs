@@ -198,6 +198,37 @@ enum Cmd {
         /// With --emulate: also run the float model on the same images and write its outputs here
         #[arg(long)]
         float_out: Option<PathBuf>,
+        /// Also write a probe graph to DIR/g.dxnn whose output is every image of the graph (the
+        /// whole OUTPUT region), DIR/map.json (each image's place and quantization), and with
+        /// --emulate the host model's codes of every image (DIR/img_I.npy, [N, H, W, C]) and each
+        /// convolution's values before rounding (DIR/pre_I.npy)
+        #[arg(long)]
+        probe: Option<PathBuf>,
+        /// Activation ranges from the calibration images: minmax, mse (least squared INT8 error)
+        /// or pP (the P-th percentile, for example p99.99)
+        #[arg(long, default_value = "minmax")]
+        calib_method: String,
+        /// Explicit ranges of some values, JSON {"name": [lo, hi]} (others use --calib-method)
+        #[arg(long)]
+        ranges_in: Option<PathBuf>,
+        /// Write every method's range of each value, JSON {"name": {"method": [lo, hi]}}
+        #[arg(long)]
+        ranges_out: Option<PathBuf>,
+        /// Values the graphs write as FP32 outputs (comma-separated); with this, --host-in or
+        /// --host-out, -o is a directory: g0.dxnn (g1.dxnn), map.json
+        #[arg(long, value_delimiter = ',')]
+        outputs: Vec<String>,
+        /// Values the first graph writes for the host (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        host_in: Vec<String>,
+        /// Values the host computes from --host-in, read by the second graph (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        host_out: Vec<String>,
+        /// With a cut: the graph whose inputs --emulate gives (0 the image, 1 the byte input
+        /// as float32 [N, bytes]); writes the codes of its exported images (img_I.npy) and its
+        /// FP32 outputs (fp_I.npy) into DIR/emuK
+        #[arg(long, default_value_t = 0)]
+        emu_part: usize,
     },
     /// Build an LFM3 ShortConv operator (in_proj, B*x, causal depthwise conv over the state, C*conv,
     /// out_proj) as one graph with two-plane INT8 inputs to both linear layers (tools/llm/sconv.py prep)
@@ -635,7 +666,38 @@ fn main() -> Result<()> {
             };
             println!("{}: d={d} f={f} commands={} layers={} weight_bytes={}", output.display(), g.commands, g.layers, g.weight.len());
         }
-        Cmd::Cnn { model, calib, output, profile, emulate, emu_out, check, rgb, float_out } => {
+        Cmd::Cnn {
+            model,
+            calib,
+            output,
+            profile,
+            emulate,
+            emu_out,
+            check,
+            rgb,
+            float_out,
+            probe,
+            calib_method,
+            ranges_in,
+            ranges_out,
+            outputs,
+            host_in,
+            host_out,
+            emu_part,
+        } => {
+            let method = dxcc::cnn::Calib::parse(&calib_method)?;
+            let mut ropts = dxcc::cnn::RangeOpts::default();
+            if let Some(p) = &ranges_in {
+                let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p)?)?;
+                for (k, r) in v.as_object().context("--ranges-in: a JSON object")? {
+                    let lo = r[0].as_f64().context("--ranges-in: [lo, hi]")?;
+                    let hi = r[1].as_f64().context("--ranges-in: [lo, hi]")?;
+                    ropts.fixed.insert(k.clone(), (lo as f32, hi as f32));
+                }
+            }
+            if ranges_out.is_some() {
+                ropts.table = Some(Default::default());
+            }
             let rgb = rgb.as_deref().map(dxcc::cnn::Rgb::parse).transpose()?;
             let cal = npy::read(&calib)?;
             if cal.shape.len() != 4 {
@@ -643,7 +705,70 @@ fn main() -> Result<()> {
             }
             let per: usize = cal.shape[1..].iter().product();
             let samples: Vec<Vec<f32>> = cal.data.chunks(per).map(<[f32]>::to_vec).collect();
-            let c = dxcc::cnn::lower_rgb(&model, &samples, rgb)?;
+            let cut = dxcc::cnn::Cut { outputs, host_in, host_out };
+            let c = dxcc::cnn::lower_with(&model, &samples, rgb, method, &mut ropts, &cut)?;
+            if let (Some(p), Some(t)) = (&ranges_out, &ropts.table) {
+                std::fs::write(p, serde_json::to_string(t)?)?;
+            }
+            if !cut.is_empty() {
+                std::fs::create_dir_all(&output)?;
+                let mut placed = Vec::new();
+                for (k, part) in c.parts.iter().enumerate() {
+                    let (pg, at) = dxcc_target::m1a_cnn::compile_placed(&part.graph)?;
+                    let ishape = if part.graph.bytes_in {
+                        pg.input.shape_encoded.clone()
+                    } else if rgb.is_some() {
+                        vec![1, c.input_shape[2], c.input_shape[3], 3]
+                    } else {
+                        c.input_shape.clone()
+                    };
+                    let path = output.join(format!("g{k}.dxnn"));
+                    write_graph_shaped(&pg, "cnn", &profile, &path, (ishape, vec![1, pg.output.size / 4]))?;
+                    println!(
+                        "{}: {} ops, {} commands, weight {} B, OUTPUT {} B, output {} B",
+                        path.display(),
+                        part.graph.ops.len(),
+                        pg.commands,
+                        pg.weight.len(),
+                        pg.memory.iter().find(|m| m.name == "OUTPUT").map_or(0, |m| m.size),
+                        pg.output.size
+                    );
+                    placed.push(at);
+                }
+                std::fs::write(output.join("map.json"), dxcc::cnn::parts_map(&c.parts, &placed).to_string())?;
+                if let Some(inp) = emulate {
+                    use rayon::prelude::*;
+                    let part = c.parts.get(emu_part).context("--emu-part: no such graph")?;
+                    let a = npy::read(&inp)?;
+                    let per: usize = a.shape[1..].iter().product();
+                    let xs: Vec<Vec<f32>> = a.data.chunks(per).map(<[f32]>::to_vec).collect();
+                    let traces: Vec<_> =
+                        xs.par_iter().map(|x| dxcc_target::m1a_cnn::emulate_trace(&part.graph, x)).collect::<Result<_, _>>()?;
+                    let dir = output.join(format!("emu{emu_part}"));
+                    std::fs::create_dir_all(&dir)?;
+                    for &o in &part.graph.outputs {
+                        let im = &part.graph.images[o];
+                        if im.fp32 {
+                            let f: Vec<f32> = traces.iter().flat_map(|t| t.fp32[o].clone().unwrap_or_default()).collect();
+                            npy::write_f32(
+                                dir.join(format!("fp_{o}.npy")),
+                                &[xs.len(), im.pixels(), f.len() / xs.len() / im.pixels().max(1)],
+                                &f,
+                            )?;
+                        } else {
+                            let v: Vec<f32> = traces
+                                .iter()
+                                .flat_map(|t| {
+                                    t.codes[o].as_ref().map(|k| k.v.iter().map(|&x| x as f32).collect::<Vec<_>>()).unwrap_or_default()
+                                })
+                                .collect();
+                            npy::write_f32(dir.join(format!("img_{o}.npy")), &[xs.len(), im.h, im.w, im.c], &v)?;
+                        }
+                    }
+                    println!("{}: host model of graph {emu_part} on {} inputs", dir.display(), xs.len());
+                }
+                return Ok(());
+            }
             let g = dxcc_target::m1a_cnn::compile(&c.graph)?;
             let ishape = match rgb {
                 Some(_) => vec![1, c.input_shape[2], c.input_shape[3], 3],
@@ -674,10 +799,48 @@ fn main() -> Result<()> {
                     println!("sample {i}: cosine to float {:.6}, rel rms {:.5}", dxcc::cosine(e, f), dxcc::rel_rms(e, f));
                 }
             }
+            if let Some(dir) = &probe {
+                std::fs::create_dir_all(dir)?;
+                let (pg, at) = dxcc_target::m1a_cnn::compile_probe(&c.graph)?;
+                let words = pg.output.size / 4;
+                let ishape = match rgb {
+                    Some(_) => vec![1, c.input_shape[2], c.input_shape[3], 3],
+                    None => c.input_shape.clone(),
+                };
+                write_graph_shaped(&pg, "cnn", &profile, &dir.join("g.dxnn"), (ishape, vec![1, words]))?;
+                std::fs::write(dir.join("map.json"), dxcc::cnn::probe_map(&c.graph, &at).to_string())?;
+                for op in &c.graph.ops {
+                    if let dxcc_target::m1a_cnn::Op::Conv(cv) = op {
+                        let n = cv.spec.n;
+                        let q: Vec<f32> = cv.q.iter().map(|&v| v as f32).collect();
+                        npy::write_f32(dir.join(format!("w_{}.npy", cv.y)), &[n, q.len() / n], &q)?;
+                        let sb: Vec<f32> = cv.scale.iter().chain(&cv.bias).copied().collect();
+                        npy::write_f32(dir.join(format!("sb_{}.npy", cv.y)), &[2, n], &sb)?;
+                    }
+                }
+                println!("{}: probe of {} images, OUTPUT {} B", dir.join("g.dxnn").display(), at.len(), pg.output.size);
+            }
             if let Some(inp) = emulate {
                 let a = npy::read(&inp)?;
                 let per: usize = a.shape[1..].iter().product();
                 let xs: Vec<Vec<f32>> = a.data.chunks(per).map(<[f32]>::to_vec).collect();
+                if let Some(dir) = &probe {
+                    use rayon::prelude::*;
+                    let traces: Vec<_> =
+                        xs.par_iter().map(|x| dxcc_target::m1a_cnn::emulate_trace(&c.graph, x)).collect::<Result<_, _>>()?;
+                    for (i, im) in c.graph.images.iter().enumerate() {
+                        let codes: Vec<f32> =
+                            traces.iter().filter_map(|t| t.codes[i].as_ref()).flat_map(|k| k.v.iter().map(|&v| v as f32)).collect();
+                        if codes.len() == xs.len() * im.c * im.pixels() {
+                            npy::write_f32(dir.join(format!("img_{i}.npy")), &[xs.len(), im.h, im.w, im.c], &codes)?;
+                        }
+                        let pre: Vec<f32> = traces.iter().filter_map(|t| t.pre[i].clone()).flatten().collect();
+                        if !pre.is_empty() {
+                            let per = pre.len() / xs.len();
+                            npy::write_f32(dir.join(format!("pre_{i}.npy")), &[xs.len(), per], &pre)?;
+                        }
+                    }
+                }
                 let ys = run(&xs)?;
                 let flat: Vec<f32> = ys.concat();
                 let mut shape = vec![xs.len()];
