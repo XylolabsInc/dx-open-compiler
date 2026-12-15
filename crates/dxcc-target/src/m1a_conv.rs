@@ -263,8 +263,8 @@ fn base_plan(spec: ConvSpec, int8_out: bool, gap: bool) -> Result<ConvPlan, Targ
     if (c < 8 && !stem) || !(c.is_multiple_of(8) || stem || patches) {
         return unsupported(format!("{c} input channels"));
     }
-    if n < 8 || !n.is_multiple_of(8) || (!int8_out && !n.is_multiple_of(LANES) && !(n.is_multiple_of(16) && n < LANES)) {
-        return unsupported(format!("{n} output channels (an FP32 result takes 16, 32, 48 or multiples of 64)"));
+    if n < 8 || !n.is_multiple_of(8) || (!int8_out && !n.is_multiple_of(16)) {
+        return unsupported(format!("{n} output channels (an FP32 result takes multiples of 16)"));
     }
     if depthwise && n < LANES && !n.is_multiple_of(16) {
         return unsupported(format!("a depthwise convolution over {n} channels"));
