@@ -641,3 +641,52 @@ pub fn emulate(g: &CnnGraph, x: &[f32]) -> Result<Vec<f32>, TargetError> {
     }
     Ok(y)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn codes(h: usize, w: usize, c: usize, v: Vec<i8>) -> Codes {
+        Codes { h, w, c, v }
+    }
+
+    /// The device rounds the average half away from zero (silicon, FORMAT.md section 4d).
+    #[test]
+    fn average_pool_rounds_half_away_from_zero() {
+        let p = Pool { x: 0, y: 1, kind: PoolKind::Avg, k: 2, s: 2, p: 0 };
+        let up = pool_host(&p, &codes(2, 2, 1, vec![1, 1, 0, 0]), 0);
+        let down = pool_host(&p, &codes(2, 2, 1, vec![-1, -1, 0, 0]), 0);
+        assert_eq!((up.v[0], down.v[0]), (1, -1));
+        let m = Pool { kind: PoolKind::Max, k: 3, s: 1, p: 1, ..p };
+        let r = pool_host(&m, &codes(2, 2, 1, vec![-5, 7, 3, -128]), -128);
+        assert_eq!(r.v, vec![7, 7, 7, 7]);
+    }
+
+    /// A 1x1 convolution with an INT8 result: scale, bias, ReLU floor and rounding as on the device.
+    #[test]
+    fn int8_convolution_clamps_in_the_code_domain() {
+        let spec = ConvSpec { c: 16, n: 16, h: 2, w: 2, k: 1, s: 1, depthwise: false };
+        let mut q = vec![0i8; 16 * 16];
+        for o in 0..16 {
+            q[o * 16 + o] = 2; // y[o] = 2 x[o]
+        }
+        let c = Conv {
+            x: 0,
+            y: 1,
+            spec,
+            q,
+            scale: vec![0.5; 16],
+            bias: vec![-10.0; 16],
+            act: ConvAct::Relu { floor: -8.0 },
+            residual: None,
+            int8_out: true,
+        };
+        let x = codes(2, 2, 16, (0..64).map(|i| (i % 16) as i8 - 4).collect());
+        let (y, _) = conv_host(&c, &x, 0, None);
+        let y = y.unwrap();
+        for (i, &v) in y.v.iter().enumerate() {
+            let xv = (i % 16) as f32 - 4.0;
+            assert_eq!(v as f32, (xv - 10.0).max(-8.0), "output {i}");
+        }
+    }
+}
