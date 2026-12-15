@@ -287,7 +287,8 @@ fn base_plan(spec: ConvSpec, int8_out: bool, gap: bool) -> Result<ConvPlan, Targ
     Ok(p)
 }
 
-fn rows_for(p: &ConvPlan, (a, b): (usize, usize)) -> (usize, usize) {
+/// Input rows [start, end) the output rows [a, b) of a plan read (its padding excluded).
+pub fn rows_for(p: &ConvPlan, (a, b): (usize, usize)) -> (usize, usize) {
     if b == 0 {
         return (0, 0);
     }
