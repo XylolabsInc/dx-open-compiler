@@ -100,6 +100,13 @@ def cases() -> list[dict]:
                           (64, 128, 3, 2, 56), (128, 128, 3, 1, 28), (256, 256, 3, 1, 14), (512, 512, 3, 1, 7), (256, 512, 1, 1, 14),
                           (1024, 2048, 1, 1, 7), (2048, 512, 1, 1, 7), (512, 1024, 1, 2, 14)):
         out.append(case(f"big_k{k}s{s}_c{c}_n{n}_h{h}", c, h, [("conv", n, k, s, 1, "relu"), tail]))
+    # 9. output widths that are not a multiple of 64, and weights larger than SRAM (output-channel tiles)
+    for n in (24, 80, 96, 144, 160, 320, 960):
+        for k, s_, h in ((1, 1, 14), (3, 1, 14), (1, 1, 7), (3, 2, 14)):
+            out.append(case(f"pn_k{k}s{s_}_n{n}_h{h}", 64, h, [("conv", n, k, s_, 1, "relu"), tail]))
+    for c, n, k, h in ((512, 512, 3, 14), (256, 512, 3, 14), (1024, 1024, 1, 14), (2048, 512, 1, 8), (512, 2048, 1, 8),
+                       (960, 320, 1, 8), (320, 1280, 1, 8)):
+        out.append(case(f"tile_k{k}_c{c}_n{n}_h{h}", c, h, [("conv", n, k, 1, 1, "relu"), ("conv", 64, 1, 1, 1, "relu"), tail]))
     out.append(case("big_stem_resnet", 3, 224, [("conv", 64, 7, 2, 1, "relu"), ("max", 3, 2, 1), tail]))
     out.append(case("big_stem_mbv2", 3, 224, [("conv", 32, 3, 2, 1, "relu6"), tail]))
     out.append(case("big_stem_yolo", 3, 320, [("conv", 16, 3, 2, 1, "silu"), ("conv", 32, 3, 2, 1, "silu"), tail]))
