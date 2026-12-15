@@ -47,8 +47,8 @@ Full numbers: [BENCHMARKS.md](BENCHMARKS.md) · Format spec: [FORMAT.md](FORMAT.
 | Packed 6/4/2-bit weights (`pack`, `--bits`) | works | LFM3-1.7B W6: 24.2 cool / 23.7 warm tokens per second |
 | Conv 1x1 / 3x3 / depthwise 3x3 | works | 74/78 identical; cosine ≥ 0.99995 |
 | CNN graphs (`dxcc cnn`): conv chains, residual Add, pools, GAP + Gemm, large maps and weights in passes and tiles | works | 198/254 probes identical; on DX-M1 every probed image matches the host model bit for bit |
-| Whole ResNet-50 and MobileNetV2 with RGB input (`dxcc cnn --rgb`) | works | DX-M1 top-1 on 5000 ImageNet images 81.14% / 72.60% (DEEPX Q-Lite 81.06% / 72.64%); logits match the host model bit for bit |
-| RGB stem patches formed on the device (`--rgb`, `PRE_IM2COL`) and images kept in SRAM between convolutions (`--resident`) | works | Stem commands identical to DX-COM on 14 stems; bit-exact on DX-M1; 3-core FPS ResNet-50 879.5 (DEEPX Q-Lite 1047.6), MobileNetV2 2212.6 (DEEPX 3487.4) |
+| Whole ResNet-50 and MobileNetV2 with RGB input (`dxcc cnn --rgb`) | works | DX-M1 top-1 on 5000 ImageNet images 81.14% / 73.28% with `tools/cnn/gptq_cnn.py` weights (DEEPX Q-Pro 81.12% / 73.04%); logits match the host model bit for bit |
+| RGB stem patches formed on the device (`--rgb`, `PRE_IM2COL`) and images kept in SRAM between layers (`--resident`) | works | Stem commands identical to DX-COM on 14 stems; bit-exact on DX-M1; 3-core FPS ResNet-50 962.4 (DEEPX Q-Lite 1047.3 to 1077.1), MobileNetV2 2969.2 to 3048.7 (DEEPX 3587.6 to 3590.1) |
 | Concat, Split, nearest Resize; graphs cut around a host part (`--outputs`, `--host-in`, `--host-out`) | works | Probes and a cut graph bit-exact on DX-M1; YOLO11n host model mAP 41.94 on 500 COCO images (DEEPX Q-Lite 41.97); its first NPU graph bit-exact on DX-M1 |
 
 ## Build and Usage
