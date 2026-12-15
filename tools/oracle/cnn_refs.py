@@ -13,7 +13,7 @@ the directory holds m.onnx, calib.npy, case.json and DX-COM's m.dxnn.
 Layer list entries (applied in order to the current tensor):
     ("conv", n, k, s[, group[, act[, dil]]])   Conv with padding (k-1)/2 * dil, optional activation
     ("act", name)                               relu, relu6, sigmoid, silu, hswish, leaky, gelu
-    ("tap", name) / ("add", name) / ("concat", name)
+    ("tap", name) / ("add", name) / ("concat", name) / ("from", name)   from: continue from a tapped tensor
     ("max", k, s, p) / ("avg", k, s, p) / ("gap",) / ("gemm", n)
     ("resize", scale) / ("split", parts)        split keeps part 0, and taps the others as split1..
 """
@@ -107,6 +107,35 @@ def cases() -> list[dict]:
     for c, n, k, h in ((512, 512, 3, 14), (256, 512, 3, 14), (1024, 1024, 1, 14), (2048, 512, 1, 8), (512, 2048, 1, 8),
                        (960, 320, 1, 8), (320, 1280, 1, 8)):
         out.append(case(f"tile_k{k}_c{c}_n{n}_h{h}", c, h, [("conv", n, k, 1, 1, "relu"), ("conv", 64, 1, 1, 1, "relu"), tail]))
+    # 10. blocks of the target models at their real sizes (ResNet-50 bottlenecks with and without
+    # downsampling, MobileNetV2 inverted residuals) and depthwise layers on large maps
+    r = "relu"
+    out.append(case("m_r50_l1", 64, 56, [("conv", 256, 1, 1, 1, r), ("tap", "a"), ("conv", 64, 1, 1, 1, r), ("conv", 64, 3, 1, 1, r),
+                                         ("conv", 256, 1, 1, 1, "none"), ("add", "a"), ("act", r), tail]))
+    for c, h, m in ((64, 56, 128), (128, 28, 256), (256, 14, 512)):
+        out.append(case(f"m_r50_ds{h}", c, h, [("conv", 4 * c, 1, 1, 1, r), ("tap", "x"), ("conv", m, 1, 1, 1, r), ("conv", m, 3, 2, 1, r),
+                                               ("conv", 4 * m, 1, 1, 1, "none"), ("tap", "m"), ("from", "x"),
+                                               ("conv", 4 * m, 1, 2, 1, "none"), ("add", "m"), ("act", r), tail]))
+    out.append(case("m_r50_l2", 128, 28, [("conv", 512, 1, 1, 1, r), ("tap", "a"), ("conv", 128, 1, 1, 1, r), ("conv", 128, 3, 1, 1, r),
+                                          ("conv", 512, 1, 1, 1, "none"), ("add", "a"), ("act", r), tail]))
+    out.append(case("m_r50_l3", 256, 14, [("conv", 1024, 1, 1, 1, r), ("tap", "a"), ("conv", 256, 1, 1, 1, r), ("conv", 256, 3, 1, 1, r),
+                                          ("conv", 1024, 1, 1, 1, "none"), ("add", "a"), ("act", r), tail]))
+    out.append(case("m_r50_l4", 512, 7, [("conv", 2048, 1, 1, 1, r), ("tap", "a"), ("conv", 512, 1, 1, 1, r), ("conv", 512, 3, 1, 1, r),
+                                         ("conv", 2048, 1, 1, 1, "none"), ("add", "a"), ("act", r), ("gap",), ("gemm", 1000)]))
+    r6 = "relu6"
+    def ir(c, e, s_, o, res):  # MobileNetV2 inverted residual: expand, depthwise, project (+ add)
+        body = [("conv", c * e, 1, 1, 1, r6), ("conv", c * e, 3, s_, c * e, r6), ("conv", o, 1, 1, 1, "none")]
+        return [("tap", "a")] + body + [("add", "a")] if res else body
+    out.append(case("m_mb_b1", 64, 112, [("conv", 32, 1, 1, 1, r6), ("conv", 32, 3, 1, 32, r6), ("conv", 16, 1, 1, 1, "none")]
+                    + ir(16, 6, 2, 24, False) + [tail]))
+    out.append(case("m_mb_b2", 64, 56, [("conv", 24, 1, 1, 1, "none")] + ir(24, 6, 1, 24, True) + ir(24, 6, 2, 32, False) + [tail]))
+    out.append(case("m_mb_b3", 64, 28, [("conv", 32, 1, 1, 1, "none")] + ir(32, 6, 1, 32, True) + ir(32, 6, 2, 64, False) + [tail]))
+    out.append(case("m_mb_b4", 64, 14, [("conv", 64, 1, 1, 1, "none")] + ir(64, 6, 1, 64, True) + ir(64, 6, 1, 96, False)
+                    + ir(96, 6, 1, 96, True) + ir(96, 6, 2, 160, False) + [tail]))
+    out.append(case("m_mb_b5", 64, 7, [("conv", 160, 1, 1, 1, "none")] + ir(160, 6, 1, 160, True) + ir(160, 6, 1, 320, False)
+                    + [("conv", 1280, 1, 1, 1, r6), ("gap",), ("gemm", 1000)]))
+    for c, s_, h in ((32, 1, 112), (96, 2, 112), (144, 1, 56), (144, 2, 56), (192, 1, 28), (960, 1, 7), (576, 2, 14), (384, 1, 14)):
+        out.append(case(f"dwbig_c{c}_s{s_}_h{h}", 64, h, [("conv", c, 1, 1, 1, r6), ("conv", c, 3, s_, c, r6), tail]))
     out.append(case("big_stem_resnet", 3, 224, [("conv", 64, 7, 2, 1, "relu"), ("max", 3, 2, 1), tail]))
     out.append(case("big_stem_mbv2", 3, 224, [("conv", 32, 3, 2, 1, "relu6"), tail]))
     out.append(case("big_stem_yolo", 3, 320, [("conv", 16, 3, 2, 1, "silu"), ("conv", 32, 3, 2, 1, "silu"), tail]))
@@ -182,6 +211,8 @@ def build(c: dict, path: Path) -> None:
             cur = act(cur, L[1])
         elif op == "tap":
             taps[L[1]] = cur
+        elif op == "from":
+            cur = taps[L[1]]
         elif op in ("add", "concat"):
             y = fresh(op)
             if op == "add":
