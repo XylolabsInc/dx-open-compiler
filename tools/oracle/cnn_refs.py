@@ -8,7 +8,7 @@ convolution (an INT8 result), each ONNX activation on that result, residual addi
 resize, concatenation and split on INT8 tensors, 3-channel stems, and large images. For every case
 the directory holds m.onnx, calib.npy, case.json and DX-COM's m.dxnn.
 
-    python cnn_refs.py OUT_DIR [--jobs 4] [--threads 2] [--only REGEX] [--list]
+    python cnn_refs.py OUT_DIR [--jobs 4] [--threads 2] [--only REGEX] [--list] [--opt-level 0|1]
 
 Layer list entries (applied in order to the current tensor):
     ("conv", n, k, s[, group[, act[, dil]]])   Conv with padding (k-1)/2 * dil, optional activation
@@ -139,6 +139,16 @@ def cases() -> list[dict]:
     out.append(case("big_stem_resnet", 3, 224, [("conv", 64, 7, 2, 1, "relu"), ("max", 3, 2, 1), tail]))
     out.append(case("big_stem_mbv2", 3, 224, [("conv", 32, 3, 2, 1, "relu6"), tail]))
     out.append(case("big_stem_yolo", 3, 320, [("conv", 16, 3, 2, 1, "silu"), ("conv", 32, 3, 2, 1, "silu"), tail]))
+    # 11. 3-channel stems over image widths, kernels and strides (the im2col formatter: rows per
+    # command, the row-pitch words, padding) and the uint8 input conversion in passes
+    for k, s, n, sizes in ((3, 2, 16, (64, 96, 128, 160, 192, 256, 384, 416, 512)), (7, 2, 64, (64, 128, 160, 256, 320)),
+                           (3, 1, 32, (32, 64, 112)), (6, 2, 16, (320, 640)), (5, 2, 32, (128,))):
+        for hw in sizes:
+            out.append(case(f"stem_k{k}s{s}_w{hw}_n{n}", 3, hw, [("conv", n, k, s, 1, "relu"), tail]))
+    for h, w_ in ((384, 640), (480, 640), (224, 320)):
+        out.append(case(f"stem_k3s2_h{h}_w{w_}_n16", 3, h, [("conv", 16, 3, 2, 1, "relu"), tail], w=w_))
+    out.append(case("stem_k7s2_w224_n32", 3, 224, [("conv", 32, 7, 2, 1, "relu"), tail]))
+    out.append(case("stem_k3s2_w224_n64", 3, 224, [("conv", 64, 3, 2, 1, "relu"), tail]))
     return out
 
 
@@ -276,7 +286,7 @@ def build(c: dict, path: Path) -> None:
     onnx.save(m, str(path))
 
 
-def compile_case(c: dict, root: str, threads: int) -> dict:
+def compile_case(c: dict, root: str, threads: int, opt_level: int = 0) -> dict:
     import torch
     from torch.utils.data import DataLoader
 
@@ -299,7 +309,7 @@ def compile_case(c: dict, root: str, threads: int) -> dict:
     try:
         dx_com.compile(model=str(d / "m.onnx"), output_dir=str(d), use_gpu=False,
                        dataloader=DataLoader(torch.from_numpy(x), batch_size=1), calibration_method="minmax",
-                       calibration_num=CALIB_SAMPLES, opt_level=0, gen_log=True)
+                       calibration_num=CALIB_SAMPLES, opt_level=opt_level, gen_log=True)
     except BaseException as e:  # noqa: BLE001 - record any compiler failure as data
         status = f"error {type(e).__name__}: {str(e)[:200]}"
     rec = dict(c, status=status, seconds=round(time.time() - t0, 2))
@@ -314,6 +324,7 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--only")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--opt-level", type=int, default=0, help="DX-COM opt_level (0 matches the golden tables; 1 is its default)")
     a = ap.parse_args()
     cs = cases()
     if a.only:
@@ -325,7 +336,7 @@ def main() -> None:
     Path(a.out).mkdir(parents=True, exist_ok=True)
     print(f"{len(cs)} cases", flush=True)
     with ProcessPoolExecutor(a.jobs) as ex:
-        for f in as_completed([ex.submit(compile_case, c, a.out, a.threads) for c in cs]):
+        for f in as_completed([ex.submit(compile_case, c, a.out, a.threads, a.opt_level) for c in cs]):
             print(json.dumps(f.result()), flush=True)
 
 
