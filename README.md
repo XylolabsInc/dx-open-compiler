@@ -82,3 +82,7 @@ No DEEPX binary was disassembled and no DEEPX code is included. `tools/oracle/` 
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by DEEPX Co., Ltd. DEEPX and DX-M1 are trademarks or registered trademarks of DEEPX Co., Ltd.
