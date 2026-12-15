@@ -74,7 +74,7 @@ Qwen3-0.6B with its 28 feed-forward blocks as two-plane graphs (one slice; its 3
 
 | 128 rows, one core | Device time | Transfer per call | Per-row cosine to FP32 (min) |
 | --- | ---: | ---: | ---: |
-| Two-plane block, one graph | 11.35 ms | 1.5 MB | 0.99954 |
+| Two-plane block, one graph | 10.77 ms | 1.5 MB | 0.99954 |
 | DX-COM gate/up and down graphs (5 output-channel tiles) | 4.80 ms | 13.25 MB | |
 
-The block does twice the multiplies of the single-plane graphs (both planes through both projections); its linear commands use DX-COM's many-pixel tiling (FORMAT.md section 4c). Of the 11.35 ms, the gate and up projections take 3.73 ms, the elementwise chain 2.21 ms and the residual, the plane conversions and the 7680-wide down projection 5.16 ms.
+The block does twice the multiplies of the single-plane graphs (both planes through both projections); its linear commands use DX-COM's many-pixel tiling (FORMAT.md section 4c). The FFN width runs in chunks of 512 channels, which keeps the graph's OUTPUT region at 5.0 MB; with whole-width rows (29 MB) the same block took 11.35 ms, of which the gate and up projections took 3.73 ms, the elementwise chain 2.21 ms and the residual, the plane conversions and the 7680-wide down projection 5.16 ms.

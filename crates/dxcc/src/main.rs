@@ -164,6 +164,9 @@ enum Cmd {
         /// With --rows: describe the input and output as rank-2 FP32 vectors of the same bytes
         #[arg(long)]
         raw_io: bool,
+        /// With --rows: FFN channels per chunk (the scratch holds one chunk's rows)
+        #[arg(long, default_value_t = 512)]
+        chunk: usize,
     },
     /// Build an LFM3 ShortConv operator (in_proj, B*x, causal depthwise conv over the state, C*conv,
     /// out_proj) as one graph with two-plane INT8 inputs to both linear layers (tools/llm/sconv.py prep)
@@ -505,7 +508,7 @@ fn main() -> Result<()> {
             }
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
-        Cmd::Ffn2 { dir, output, profile, until, device_split, rows, raw_io } => {
+        Cmd::Ffn2 { dir, output, profile, until, device_split, rows, raw_io, chunk } => {
             use dxcc_target::m1a_graph::{FfnStage, Pwl, RowsIo, TwoPlaneFfn, ffn_rows_shapes, two_plane_ffn_rows, two_plane_ffn_until};
             let stop = match until.as_deref() {
                 None => FfnStage::Out,
@@ -553,7 +556,7 @@ fn main() -> Result<()> {
             let g = match rows {
                 Some(r) => {
                     let io = if raw_io { RowsIo::Raw } else { RowsIo::Formatted };
-                    let g = two_plane_ffn_rows(&m, r, stop, io)?;
+                    let g = two_plane_ffn_rows(&m, r, chunk, stop, io)?;
                     let out_ch = g.output.size / 4;
                     write_graph_shaped(&g, "ffn2", &profile, &output, ffn_rows_shapes(d, r, io, out_ch))?;
                     g
