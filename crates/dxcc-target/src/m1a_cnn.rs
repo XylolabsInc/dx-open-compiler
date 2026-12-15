@@ -544,6 +544,44 @@ pub fn resize_plan(x: &Image) -> Result<PoolPlan, TargetError> {
     })
 }
 
+/// Passes of a nearest x2 upsampling: one command when each PE's input and output fit four banks,
+/// else the fewest passes over each PE's half of the input rows whose two bank sets (input, then
+/// output, of each PE) fit SRAM, the first passes one row longer; each pass stores the previous
+/// one's rows, as a pooling's passes do [R].
+pub fn resize_passes(x: &Image) -> Result<Vec<PoolPlan>, TargetError> {
+    let one = resize_plan(x)?;
+    let banks = crate::m1a::banks;
+    let (w, cp) = (x.w, x.cp());
+    let need = |rows: usize| (banks(rows * w * cp), banks(4 * rows * w * cp));
+    let half = x.h / 2;
+    let (ib, ob) = need(half);
+    if ib + ob <= 4 {
+        return Ok(vec![one]);
+    }
+    for np in 2..=half {
+        let runs = split_rows(half, half.div_ceil(np));
+        let (ib, ob) = need(runs[0]);
+        let set = 2 * (ib + ob);
+        if 2 * set > SRAM_BANKS || ib + ob > 4 {
+            continue;
+        }
+        let mut a = 0;
+        let mut out = Vec::new();
+        for (i, &r) in runs.iter().enumerate() {
+            let mut q = one.clone();
+            q.in_rows = [(a, a + r), (half + a, half + a + r)];
+            q.out_rows = q.in_rows.map(|(lo, hi)| (2 * lo, 2 * hi));
+            let b0 = ((i % 2) * set) as u32;
+            let (ib, ob) = (ib as u32, ob as u32);
+            q.banks = [b0, b0 + ib, b0 + ib + ob, b0 + 2 * ib + ob];
+            out.push(q);
+            a += r;
+        }
+        return Ok(out);
+    }
+    unsupported("upsampling an image too large for passes")
+}
+
 /// One nearest x2 upsampling command: class `0x808`, word 1 `0x2040_2080`, word 13 `0x188` with
 /// scale 1 (words 17 and 21) and offset 0 (16 and 18), a 2x2 window of stride 2 over the output
 /// rows (words 95-99), and the input rows of each PE as a pooling's [R].
@@ -2368,9 +2406,15 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                 if (img.c, img.h, img.w) != (sx.c, 2 * sx.h, 2 * sx.w) {
                     return Err(TargetError::Invalid(format!("resize {sx:?} -> {img:?}")));
                 }
-                let rp = resize_plan(sx)?;
-                cmds.push(resize_command(&rp, layer, at[r.x]));
-                cmds.push(pool_store(&rp, layer, at[y]));
+                let passes = resize_passes(sx)?;
+                for (k, rp) in passes.iter().enumerate() {
+                    let mut x = resize_command(rp, layer, at[r.x]);
+                    if k > 0 {
+                        pool_store_words(&mut x, &passes[k - 1], at[y]);
+                    }
+                    cmds.push(x);
+                }
+                cmds.push(pool_store(passes.last().unwrap(), layer, at[y]));
             }
         }
         // a part of a concatenation that only the whole image is read through: the stores of a
@@ -2825,6 +2869,20 @@ mod tests {
         k[3] = Some(codes(1, 2, 16, (0..32).map(|i| -(i as i8)).collect()));
         let c = gather(&g, &k, 1);
         assert_eq!((c.c, c.v[5], c.v[64 + 5], c.v[20], c.v[80 + 64 + 3]), (80, 5, -5, 0, -19));
+    }
+
+    /// Upsampling 40 x 40 x 128 to 80 x 80 needs five banks per PE in one command: two passes of
+    /// 10 input rows per PE, two alternating bank sets (input, output of each PE), as DEEPX's
+    /// compiler runs YOLO11n's 80 x 80 upsampling [R]; 20 x 20 x 256 stays one command.
+    #[test]
+    fn upsampling_passes() {
+        let im = |c: usize, h: usize| Image { c, h, w: h, scale: 1.0, zp: 0.0, ..Default::default() };
+        assert_eq!(resize_passes(&im(256, 20)).unwrap().len(), 1);
+        let p = resize_passes(&im(128, 40)).unwrap();
+        assert_eq!(
+            p.iter().map(|q| (q.in_rows, q.out_rows, q.banks)).collect::<Vec<_>>(),
+            vec![([(0, 10), (20, 30)], [(0, 20), (40, 60)], [0, 1, 3, 4]), ([(10, 20), (30, 40)], [(20, 40), (60, 80)], [6, 7, 9, 10]),]
+        );
     }
 
     /// A residual after a table activation adds to the table's output (word 13 0x4000).
