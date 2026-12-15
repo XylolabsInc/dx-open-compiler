@@ -46,9 +46,9 @@ Full numbers: [BENCHMARKS.md](BENCHMARKS.md) · Format spec: [FORMAT.md](FORMAT.
 | Fused FFN & ShortConv (`ffn2`, `sconv`) | works | 1.09 to 1.10× faster, 2.5 to 3.5× lower KL |
 | Packed 6/4/2-bit weights (`pack`, `--bits`) | works | LFM3-1.7B W6: 24.2 cool / 23.7 warm tokens per second |
 | Conv 1x1 / 3x3 / depthwise 3x3 | works | 74/78 identical; cosine ≥ 0.99995 |
-| CNN graphs (`dxcc cnn`): conv chains, residual Add, pools, GAP + Gemm, large maps and weights in passes and tiles | works | 188/209 probes identical; 54 graphs on DX-M1: 42 match the host model, 12 within 1.1e-2 of the output range |
-| Whole ResNet-50 and MobileNetV2 with RGB input (`dxcc cnn --rgb`) | compiles | Host top-1 84.4% / 75.0% on 500 imagenette images (float 84.2% / 75.2%); device runs pending |
-| Concat/Split/Resize, attention | pending | - |
+| CNN graphs (`dxcc cnn`): conv chains, residual Add, pools, GAP + Gemm, large maps and weights in passes and tiles | works | 198/254 probes identical; on DX-M1 every probed image matches the host model bit for bit |
+| Whole ResNet-50 and MobileNetV2 with RGB input (`dxcc cnn --rgb`) | works | DX-M1 top-1 on 5000 ImageNet images 81.14% / 72.60% (DEEPX Q-Lite 81.06% / 72.64%); logits match the host model bit for bit |
+| Concat, Split, nearest Resize; graphs cut around a host part (`--outputs`, `--host-in`, `--host-out`) | works | Probes and a cut graph bit-exact on DX-M1; YOLO11n host model mAP 41.94 on 500 COCO images (DEEPX Q-Lite 41.97), device run pending |
 
 ## Build and Usage
 
@@ -62,7 +62,7 @@ cargo build --release
 | `dxcc compile` | Compile ONNX with `minmax`/`mse`/`gptq`/`--plus` quantizer |
 | `dxcc ffn2` / `sconv` | Fused two-plane gated FFN or LFM3 ShortConv (`--rows N`, `--bits W`) |
 | `dxcc pack` | Repack weights to 6/4/2-bit (`--unpack` restores INT8) |
-| `dxcc cnn` | Compile INT8 conv/pool/residual graphs and whole classifiers (`--rgb MEAN:STD`, `--check`, `--emulate`, `--float-out`) |
+| `dxcc cnn` | Compile INT8 CNN graphs and whole models (`--rgb MEAN:STD`, `--calib-method`, `--outputs`/`--host-in`/`--host-out`, `--probe`, `--emulate`) |
 | `dxcc rewrite` | ONNX rewrites (`pow2`, `div-const`, `softmax`, `rmsnorm`, `rotate-half`) |
 | `dxcc inspect` / `sim` / `check` / `validate` | Inspect, host-simulate, and validate DXNN command streams |
 
