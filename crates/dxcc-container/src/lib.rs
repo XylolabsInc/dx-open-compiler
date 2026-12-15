@@ -238,6 +238,26 @@ impl Dxnn {
         }
     }
 
+    /// Remove a section if present, cleaning up its descriptor under `data` and payload order.
+    pub fn remove_section(&mut self, path: &[&str]) -> bool {
+        let target: SectionPath = path.iter().map(|s| s.to_string()).collect();
+        let before = self.sections.len();
+        self.sections.retain(|(p, _)| *p != target);
+        self.order.retain(|p| *p != target);
+        if let Some(data) = self.header.as_object_mut().and_then(|h| h.get_mut("data"))
+            && let Some((last, parents)) = target.split_last()
+        {
+            let mut node = Some(data);
+            for k in parents {
+                node = node.and_then(|v| v.as_object_mut()).and_then(|m| m.get_mut(k));
+            }
+            if let Some(map) = node.and_then(|v| v.as_object_mut()) {
+                map.remove(last);
+            }
+        }
+        self.sections.len() != before
+    }
+
     /// Ensure an (empty) object exists at `path` under `data` without a section in it.
     pub fn set_object(&mut self, path: &[&str]) {
         let data = self.header.as_object_mut().unwrap().entry("data").or_insert_with(|| Value::Object(Map::new()));

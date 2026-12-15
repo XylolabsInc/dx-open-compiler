@@ -21,6 +21,7 @@ dxcc-target.workspace = true
 dxcc-onnx.workspace = true
 dxcc-calib.workspace = true
 dxcc-emit.workspace = true
+dxcc-pack.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true

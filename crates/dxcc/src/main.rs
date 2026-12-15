@@ -291,6 +291,68 @@ enum Cmd {
         #[arg(long)]
         verbose: bool,
     },
+    /// Attach an optional xylo_ext JSON extension section to a standard .dxnn v9 file
+    ExtAttach {
+        input: PathBuf,
+        /// Path to xylo_ext JSON specification
+        #[arg(long)]
+        ext: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Inspect the optional xylo_ext JSON section inside a .dxnn v9 file
+    ExtInspect { file: PathBuf },
+    /// Build a unified .dxpack (DXPK v1) multi-graph shared-weight bundle
+    Bundle {
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Declarative ArchSpec JSON file
+        #[arg(long)]
+        arch: PathBuf,
+        /// Graph entries in `name=path.dxnn` format (repeatable)
+        #[arg(long = "graph")]
+        graphs: Vec<String>,
+        /// Optional host tensor entries in `name=path.bin` format (repeatable)
+        #[arg(long = "host-tensor")]
+        host_tensors: Vec<String>,
+        /// Optional tokenizer.json path
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// Optional chat_template.jinja path
+        #[arg(long)]
+        chat_template: Option<PathBuf>,
+        /// Optional HybridDag JSON file
+        #[arg(long)]
+        hybrid_dag: Option<PathBuf>,
+        /// Optional ExecChainSpec JSON file
+        #[arg(long)]
+        exec_chain: Option<PathBuf>,
+        /// Bundle name (defaults to output file stem)
+        #[arg(long)]
+        name: Option<String>,
+        /// Section compression: none, lz4, or zstd
+        #[arg(long, default_value = "none")]
+        compress: String,
+    },
+    /// Convert a standard pack/ + graphs/ directory layout into a single .dxpack bundle
+    ConvertDir {
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Optional ArchSpec JSON override
+        #[arg(long)]
+        arch: Option<PathBuf>,
+        /// Section compression: none, lz4, or zstd
+        #[arg(long, default_value = "none")]
+        compress: String,
+    },
+    /// Inspect a .dxpack (DXPK v1) bundle and optionally verify CRC-32 and SHA-256 digests
+    InspectBundle {
+        file: PathBuf,
+        /// Verify every section's CRC-32 and SHA-256 digest
+        #[arg(long)]
+        verify: bool,
+    },
 }
 
 /// Problems `dxcc_target::m1a_check` finds in every NPU graph of a file.
@@ -1110,6 +1172,166 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::ExtAttach { input, ext, output } => {
+            let ext_spec: dxcc_pack::XyloExt = serde_json::from_slice(&std::fs::read(&ext).with_context(|| format!("reading {}", ext.display()))?)
+                .with_context(|| format!("parsing {}", ext.display()))?;
+            let mut d = Dxnn::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            dxcc_pack::attach_xylo_ext(&mut d, &ext_spec)?;
+            let out_bytes = d.to_bytes();
+            std::fs::write(&output, &out_bytes)?;
+            println!(
+                "{}: attached xylo_ext v{} ({} B total)",
+                output.display(),
+                ext_spec.version,
+                out_bytes.len()
+            );
+        }
+        Cmd::ExtInspect { file } => {
+            let d = Dxnn::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            match dxcc_pack::read_xylo_ext(&d)? {
+                Some(ext) => println!("{}", serde_json::to_string_pretty(&ext)?),
+                None => println!("{}: no xylo_ext section", file.display()),
+            }
+        }
+        Cmd::Bundle {
+            out,
+            arch,
+            graphs,
+            host_tensors,
+            tokenizer,
+            chat_template,
+            hybrid_dag,
+            exec_chain,
+            name,
+            compress,
+        } => {
+            let codec = dxcc_pack::Compression::parse(&compress)?;
+            let arch_spec: dxcc_pack::ArchSpec = serde_json::from_slice(&std::fs::read(&arch).with_context(|| format!("reading {}", arch.display()))?)
+                .with_context(|| format!("parsing {}", arch.display()))?;
+            let bundle_name = name.unwrap_or_else(|| {
+                out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| arch_spec.model_name.clone())
+            });
+            let mut builder = dxcc_pack::DxPackBuilder::new(bundle_name, arch_spec).compression(codec);
+            if graphs.is_empty() {
+                bail!("bundle requires at least one --graph name=file.dxnn");
+            }
+            for item in &graphs {
+                let (gname, gpath) = item.split_once('=').with_context(|| format!("expected --graph name=file.dxnn, got '{item}'"))?;
+                let role = dxcc_pack::infer_graph_role(gname);
+                builder.add_dxnn_file(gname, role, gpath)?;
+            }
+            for item in &host_tensors {
+                let (tname, tpath) =
+                    item.split_once('=').with_context(|| format!("expected --host-tensor name=file.bin, got '{item}'"))?;
+                let bytes = std::fs::read(tpath).with_context(|| format!("reading {tpath}"))?;
+                let dtype = if tpath.ends_with(".f32") {
+                    dxcc_pack::HostDType::F32
+                } else if tpath.ends_with(".f16") {
+                    dxcc_pack::HostDType::F16
+                } else if tpath.ends_with(".bf16") {
+                    dxcc_pack::HostDType::Bf16
+                } else if tpath.ends_with(".i8") {
+                    dxcc_pack::HostDType::I8
+                } else {
+                    dxcc_pack::HostDType::Raw
+                };
+                let elems = bytes.len() / dtype.elem_size().max(1);
+                builder.add_host_tensor(tname, dtype, vec![elems], dxcc_pack::HostTensorRole::Generic, bytes)?;
+            }
+            if let Some(p) = tokenizer {
+                builder.set_tokenizer(std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?);
+            }
+            if let Some(p) = chat_template {
+                builder.set_chat_template(std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?);
+            }
+            if let Some(p) = hybrid_dag {
+                let dag: dxcc_pack::HybridDag = serde_json::from_slice(&std::fs::read(&p)?)?;
+                builder.set_hybrid_dag(dag)?;
+            }
+            if let Some(p) = exec_chain {
+                let chain: dxcc_pack::ExecChainSpec = serde_json::from_slice(&std::fs::read(&p)?)?;
+                builder.set_exec_chain(chain)?;
+            }
+            let report = builder.write_to_file(&out)?;
+            println!(
+                "{}: {} graphs, {} host tensors, {} B total (weights {} -> {} B pooled, saved {} B dedup / {} B direct alias)",
+                out.display(),
+                report.graph_count,
+                report.host_tensor_count,
+                report.total_bytes,
+                report.logical_weight_bytes,
+                report.pooled_weight_bytes,
+                report.dedup_saved_bytes,
+                report.direct_alias_saved_bytes
+            );
+        }
+        Cmd::ConvertDir { dir, output, arch, compress } => {
+            let codec = dxcc_pack::Compression::parse(&compress)?;
+            let arch_override = match arch {
+                Some(p) => Some(serde_json::from_slice(&std::fs::read(&p)?)?),
+                None => None,
+            };
+            let opts = dxcc_pack::ConvertOptions { bundle_name: None, arch_override, compression: codec };
+            let report = dxcc_pack::convert_dir_to_dxpack(&dir, &output, &opts)?;
+            println!(
+                "{}: converted {} ({} graphs, {} host tensors, {} B total, saved {} B dedup)",
+                output.display(),
+                dir.display(),
+                report.graph_count,
+                report.host_tensor_count,
+                report.total_bytes,
+                report.dedup_saved_bytes
+            );
+        }
+        Cmd::InspectBundle { file, verify } => {
+            let reader = dxcc_pack::DxPackReader::open(&file).with_context(|| format!("reading {}", file.display()))?;
+            let h = reader.header();
+            let m = reader.manifest();
+            println!(
+                "{}: DXPK v{} bundle='{}' arch={:?} ({}) sections={} graphs={} host_tensors={} total={} B",
+                file.display(),
+                h.version,
+                m.bundle_name,
+                m.arch.family,
+                m.arch.model_name,
+                reader.toc().len(),
+                m.graphs.len(),
+                m.host_tensors.len(),
+                h.total_size
+            );
+            for p in &m.weight_pools {
+                println!(
+                    "  pool[{}] '{}': stored={} B logical={} B saved={} B (direct_alias_saved={} B) bits={:?}",
+                    p.pool_id, p.name, p.total_bytes, p.logical_bytes, p.dedup_saved_bytes, p.direct_alias_saved_bytes, p.bitwidths
+                );
+            }
+            for g in &m.graphs {
+                println!(
+                    "  graph {:24} role={:?} cmds={} rmap={} B weight={} B slices={}{}",
+                    g.name,
+                    g.role,
+                    g.commands,
+                    g.rmap_bytes,
+                    g.weight_bytes,
+                    g.weight_refs.len(),
+                    if g.xylo_ext.is_some() { " [xylo_ext]" } else { "" }
+                );
+            }
+            for t in &m.host_tensors {
+                println!("  tensor {:23} {:?} {:?} role={:?} bytes={}", t.name, t.dtype, t.shape, t.role, t.byte_len);
+            }
+            if verify {
+                let rep = dxcc_pack::DxPackValidator::validate(&reader, true);
+                if rep.ok {
+                    println!("verify: OK ({} sections CRC-32 + SHA-256 verified)", rep.sections_checked);
+                } else {
+                    for issue in &rep.issues {
+                        println!("verify: FAIL: {issue}");
+                    }
+                    bail!("bundle verification failed with {} issue(s)", rep.issues.len());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1136,5 +1358,34 @@ mod tests {
         assert_eq!(parse(&[]), Some(false));
         assert_eq!(parse(&["--resident"]), Some(true));
         assert_eq!(parse(&["--resident", "--no-resident"]), None);
+    }
+
+    #[test]
+    fn pack_subcommands_parse() {
+        assert!(Cli::try_parse_from(["dxcc", "ext-attach", "in.dxnn", "--ext", "e.json", "-o", "out.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "ext-inspect", "out.dxnn"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "dxcc",
+                "bundle",
+                "--out",
+                "m.dxpack",
+                "--arch",
+                "arch.json",
+                "--graph",
+                "prefill=p.dxnn",
+                "--graph",
+                "decode=d.dxnn",
+                "--host-tensor",
+                "embed=e.bin",
+                "--tokenizer",
+                "tok.json",
+                "--compress",
+                "zstd",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["dxcc", "convert-dir", "model_dir", "-o", "m.dxpack", "--compress", "lz4"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "inspect-bundle", "m.dxpack", "--verify"]).is_ok());
     }
 }
