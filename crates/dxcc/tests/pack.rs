@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Packed weights at the file level: `dxcc pack` against our earlier Python packer
 //! (tests/fixtures/pack: a two-plane feed-forward graph and a ShortConv graph built by `dxcc ffn2`
 //! and `dxcc sconv` from seeded weights on 4- and 6-bit grids, and that packer's outputs), and a

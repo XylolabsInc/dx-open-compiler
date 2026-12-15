@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! The per-group quantizer against our reference implementation's outputs (tests/fixtures/quant:
 //! 1024 calibration tokens, 64 inputs, 48 outputs).
 

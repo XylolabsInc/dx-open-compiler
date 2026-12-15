@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Binary wire codec for `.dxpack` (`DXPK` v1) headers, TOC entries, alignment, and compression.
 
 use crate::{Error, Result};

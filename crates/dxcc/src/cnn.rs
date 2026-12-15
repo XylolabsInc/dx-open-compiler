@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! ONNX front end for convolutional networks: a chain of Conv (dense or depthwise), activations
 //! (Relu, Clip 0..6, Sigmoid, SiLU as Sigmoid * x, HardSwish, LeakyRelu), residual Add,
 //! MaxPool and AveragePool becomes one [`CnnGraph`].

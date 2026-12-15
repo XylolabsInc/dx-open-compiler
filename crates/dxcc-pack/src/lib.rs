@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Open format extensions for DEEPX DX-M1:
 //! - Optional `xylo_ext` JSON section inside standard `.dxnn` v9 files (100% backward-compatible).
 //! - Unified `.dxpack` (`DXPK` v1) multi-graph shared-weight bundle format.

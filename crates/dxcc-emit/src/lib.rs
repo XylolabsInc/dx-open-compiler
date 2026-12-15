@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! From IR to a DXNN v9 file: quantize, lower with a target, write the container and metadata.
 //!
 //! * [`emit_linear`] writes one linear layer from already-quantized tensors (also used to check

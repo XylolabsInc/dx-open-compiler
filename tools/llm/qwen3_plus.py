@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Build a Qwen3 pack for dx-open-runtime with `dxcc compile --plus`, and measure packs.
 
   build   FP32 checkpoint -> one ONNX model and one calibration set per projection group, the

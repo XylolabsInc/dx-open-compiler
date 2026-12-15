@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """gptq_cnn.py MODEL.onnx CALIB.npy OUT.onnx [N] [--bc] [--skip-first]: GPTQ weight rounding for dxcc's INT8 per-channel
 weights (step absmax / 127 + eps, round half to even, clamp 127), written back as float weights q x step that dxcc
 quantizes to exactly q (each row keeps its largest weight at +-127). Hessians from the float model's layer inputs on the

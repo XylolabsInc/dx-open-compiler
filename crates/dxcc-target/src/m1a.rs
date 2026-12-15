@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! DX-M1, chip version "M1A" in its 4K-MAC configuration ("M1A_4K").
 //!
 //! Every value here comes from black-box comparison of reference files we compiled from our own

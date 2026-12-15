@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Calibration: run the float ONNX model with tract (pure Rust) and capture named activations, so
 //! the quantizers see the inputs each layer really gets. tract covers the ops our graphs use
 //! (Conv, MatMul, Gemm, elementwise, normalization, Softmax); onnxruntime would add a C++ runtime

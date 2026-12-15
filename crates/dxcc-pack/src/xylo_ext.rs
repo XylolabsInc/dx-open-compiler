@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Read, attach, strip, and validate the optional `xylo_ext` section inside `.dxnn` v9 files.
 
 use crate::schema::{DagOp, ExecChainSpec, HybridDag, IoHints, QuantExt, XYLO_EXT_VERSION, XyloExt};

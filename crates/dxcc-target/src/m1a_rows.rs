@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Linear layers and input conversions over many pixels on M1A (`[1, K, 1, P]` tensors with P
 //! above 2), the tiling of DEEPX's batched-prefill compiles (FORMAT.md section 4c).
 //!

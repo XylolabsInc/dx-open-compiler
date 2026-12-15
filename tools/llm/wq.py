@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Narrow-grid weights for the fused graphs: GPTQ rows on the signed 2-, 4-, 6- or 8-bit grid.
 
 Rewrites the weight rows of a prep directory of ffn2.py or sconv.py onto the signed b-bit grid

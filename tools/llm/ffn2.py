@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Two-plane INT8 gated feed-forward block y = W2 (SiLU(W1 x) * W3 x) as one DX-M1 graph.
 
 Each linear layer reads its input as two INT8 planes, x_hi = step * round(x / step) and the

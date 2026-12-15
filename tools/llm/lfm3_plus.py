@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Build LiquidAI LFM3-1.7B graphs and scales for dx-open-runtime with `dxcc compile --plus`.
 
 The runtime's LFM3 engine reads embed.bf16, host.f32 and layout.txt from a pack folder; this tool

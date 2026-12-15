@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! The five ONNX rewrites against the fixtures of our reference implementation
 //! (tests/fixtures/rewrite/<case>: in.onnx, out.onnx, x.npy, y_in.npy, y_out.npy, applied.txt).
 //! Each case must apply the same rewrites, give the same graph up to value names, and compute the

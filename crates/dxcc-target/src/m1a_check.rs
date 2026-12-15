@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Static checks of an M1A command stream before it runs on a device. A malformed command can
 //! leave the NPU waiting forever (one with an unset PE1 bank word did), so every graph we build
 //! by hand passes these first. The rules hold for every reference compile we have

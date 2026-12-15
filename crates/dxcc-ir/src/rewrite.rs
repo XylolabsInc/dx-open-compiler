@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Rewrites that turn patterns DEEPX's compiler (2.5.1) splits off to the CPU into equivalents
 //! it keeps on the NPU. Each is an identity in real arithmetic; replacing a division by a
 //! constant with a product changes results by at most one FP32 unit in the last place.
