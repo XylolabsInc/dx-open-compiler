@@ -75,7 +75,7 @@ The device computes `qx = clamp(round_half_even(r15(r15(t15(x) * inv) + off)), -
 | 107, 108 / 192, 193 | position of the tile's first channel in scale memory, 32-channel units | [R] |
 | 114, 116 / 199, 201 | channels / 16 | [R] |
 | 120 / 205 | bytes: input bank, first weight bank, output bank, 0x3f | [R] |
-| 125 / 210 | 0x41 normally; 0x45 on the last tile before a scale reload | [R] |
+| 125 / 210 | 0x41 normally; 0x45 on the last tile before a scale reload; bits 4-7 hold the weight width / 2 (section 3a) | [R] [S] |
 | 130-133 / 215-218 | weight fetch: `0x4001`; length in 64-byte units (both halves); source in 64-byte units from the weight base; SRAM destination | [R] [S] |
 | 134-138 | INT8 input load from the OUTPUT region (first tile only) | [R] |
 | 139-143 / 224-228 | store of the previous tile (double-buffered plans) | [R] |
@@ -95,9 +95,56 @@ Words 139-143 (PE0) and 224-228 (PE1): `0x4001 << 16 | units`, units, DRAM offse
 [FP32 scale  x N][FP32 bias x N][INT8 weights]
 ```
 
-The INT8 weights come in groups of 64 output channels (the last group zero-padded); inside a group the bytes are input-row-major, 64 consecutive bytes per input row. Rows per channel: the input width rounded up to 64, or the input width itself below 64 channels (at least 9). Output channels are numbered PE0 first, then PE1. [R] [S]
+The INT8 weights come in groups of 64 output channels (the last group zero-padded); inside a group the bytes are input-row-major, 64 consecutive bytes per input row. Section 3a gives the packed form. Rows per channel: the input width rounded up to 64, or the input width itself below 64 channels (at least 9). Output channels are numbered PE0 first, then PE1. [R] [S]
 
 The device computes, per output channel n, `y[n] = r15(r15(t15(S[n]) * r15(acc[n])) + t15(B[n]))` where `acc` is the integer dot product, `r15` rounds and `t15` truncates to 15 mantissa bits. With the input conversion above, silicon outputs match this model to within 3e-5 of the output range, and the identity-weight frames match bit for bit. [S]
+
+## 3a. Packed weights
+
+A DX-M1 also reads weights stored with 6, 4 or 2 bits each. DEEPX's compiler (2.5.1) writes them in none of our compiles, and its undocumented `wbit` argument changes no command word [R]. We found the mode by editing the command streams of our own compiles and running them on our own DX-M1 modules (ORIGINS.md, S17 to S21). Only the weight tiles, one control field and the fetch lengths change: scales, biases, the input conversion and the output step of section 3 stay those of the INT8 graph, and on a DX-M1 a packed graph's outputs equal, byte for byte, those of the same values stored as INT8 [S].
+
+| Word (PE0 / PE1) | Content | Evidence |
+| --- | --- | --- |
+| 125 / 210, bits 4-7 | weight width / 2 on a command that fetches weights: 4 for INT8 (what both compilers write), 3 for 6 bits, 2 for 4 bits, 1 for 2 bits | [S] |
+| 131 / 216 | fetch length in 64-byte units, both halves: the INT8 length times width / 8 | [S] |
+| 132 / 217 | tile source in 64-byte units from the weight base | [S] |
+| 94 / 179, low half | output channels n of the tile | [R] |
+| 99 / 184, high half | input rows K of the tile (an INT8 tile is n K bytes) | [R] |
+| 146, 148 | scale and bias sources of a scale and bias load (word 144 set), 64-byte units | [R] [S] |
+| 237 | XOR of words 0 to 236, recomputed after every edit | [R] [S] |
+
+A tile holds n / 64 groups of 64 output channels. Each group is K rows, one per input row, of 8 x w bytes for width w, and the groups follow each other K x 8 x w bytes apart from the tile source. In a row, lane l (output channel l of the group) holds bits [l w, (l + 1) w), least significant bit first, as a signed two's-complement value from -2^(w-1) to 2^(w-1) - 1. An INT8 tile has the same layout with w = 8.
+
+```text
+w = 4, 32 bytes per row:  byte 0 = lane 1 << 4 | lane 0, byte 1 = lane 3 << 4 | lane 2, ...
+w = 6, 48 bytes per row:  lane 0 in bits 0-5 of byte 0, lane 1 in bits 6-7 of byte 0 and 0-3 of byte 1, ...
+w = 2, 16 bytes per row:  byte 0 = lane 3 << 6 | lane 2 << 4 | lane 1 << 2 | lane 0, ...
+```
+
+- Only the command that fetches a tile carries its width. In many-pixel plans (section 4c) the later pixel groups reuse the tile in SRAM with 0 in bits 4-7, as DEEPX's compiler writes them, and they compute with the packed tile [S].
+- The device computes with whatever SRAM holds: a fetch shorter than the tile gives wrong outputs from stale SRAM, not an error (S1), so the fetch length must match the packed tile.
+- In the search for this mode, about 3% of the edited commands hung the NPU until it was reset [S]. Every packed graph we build passes `dxcc validate` before it runs.
+
+`dxcc pack` stores a file's weights this way. Per command it takes the width it is given, or with `--bits auto` the narrowest width that holds the command's values, packs every tile, sets the width fields and fetch lengths and recomputes the checksums. It then moves the packed tiles together, so the weight section shrinks: blocks between tiles whose start a scale or bias source (146, 148) names, the prefixes of later layers in our multi-layer graphs, move with them, and the WEIGHT region and total size in `rmap_info` and the container header follow. Data between tiles that no prefix word names, such as the per-channel constants of a ShortConv graph (section 4b), keeps every tile in place instead: the fetches shrink and the section keeps its size. `dxcc pack --unpack` restores the INT8 file byte for byte, and `dxcc ffn2 --bits` and `dxcc sconv --bits` build packed graphs directly. `dxcc validate` refuses a packed fetch on a command that is not a linear tile, with unequal length halves or with a length other than n K w / 8 bytes, and any width field above 4 on a fetch [T].
+
+Speed on one core of DX-M1 module 1, the device's own time per call, LFM3-1.7B shapes [S]:
+
+| Graph | INT8 | W6 | W4 | W2 |
+| --- | ---: | ---: | ---: | ---: |
+| gate/up projection, 2048 to 15360 | 756 us | 614 us | 600 us | 543 us |
+| down projection, 7680 to 2048 | 489 us | 416 us | 409 us | 381 us |
+| feed-forward block in one graph, DX-COM | 1140 us | 927 us | 905 us | 820 us |
+| two-plane feed-forward block, `dxcc ffn2` (one K slice) | 1309 us | 1094 us | 1073 us | 989 us |
+
+Inferences per second on the same module with all three NPU cores (DEEPX's `run_model`) [S]:
+
+| Graph | INT8 | W6 | W4 | W2 |
+| --- | ---: | ---: | ---: | ---: |
+| gate/up projection | 1368 | 1819 | 2668 | 3858 |
+| down projection | 2705 | 3520 | 4890 | 6615 |
+| two-plane feed-forward block | 894 | 1181 | 1705 | |
+
+On one core the multipliers limit packed graphs to about 38 to 58 G weights per second, so W6 and W4 take 0.79 to 0.85 of the INT8 time. INT8 graphs already read DRAM at about 43 GB/s; the packed widths reach that rate only when all three cores work on them.
 
 ## 4. Tiling and SRAM
 
@@ -230,5 +277,5 @@ A range symmetric about zero has no code for zero: with `lo = -hi`, `off = r15(-
 - The OPAQUE words (constant in every compile we made), for example 92, 101, 102, 118, 119 and word 1.
 - The rank-2 (MatMul) input layout across several tiles (we lower such layers with the NCHW command form).
 - The meaning of the prefetch tile command's scale source and destination offsets: they fit `PE1 start / 16 + valid - valid / 16` and `PE0 tile / 16 + valid - valid / 16` on our references.
-- Any field selecting a weight width other than 8 bits: none of our compiles varies one.
+- What a width field of 0 means on a command that fetches weights, what values above 4 do, and whether the two PEs of one command may use different widths (every packed graph we ran gives both the same).
 - Whether the elementwise operand scales (words 17 and 21) apply to binary operations.
