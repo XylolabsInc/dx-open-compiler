@@ -40,6 +40,9 @@ pub struct RowPlace {
     pub input: (u32, usize, usize, bool),
     /// FP32 output rows: unit of the first row and units per row.
     pub output: (u32, u32),
+    /// Rows from this pixel (counted from the first pixel read) on go to rows from this unit
+    /// instead; the pixel must start a group.
+    pub split: Option<(usize, u32)>,
     /// Scale, bias and INT8 weight positions in the weight section.
     pub weights: (u32, u32, u32),
 }
@@ -156,6 +159,7 @@ pub fn plan_rows(k: usize, n: usize, pixels: usize) -> Result<RowPlan, TargetErr
             layer: 1,
             input: (0, pixels, 0, false),
             output: (0, (n / 16) as u32),
+            split: None,
             weights: (0, (n / 16) as u32, (8 * n / UNIT) as u32),
         },
     })
@@ -187,7 +191,11 @@ fn pe_block(c: &mut Command, base: usize, p: &RowPlan, outputs: usize, gs: usize
 fn store_outputs(c: &mut Command, p: &RowPlan, (t, g, parity): (usize, usize, usize)) {
     let gs = p.groups[g] as u32;
     let (out_at, row) = p.place.output;
-    let first_row = out_at + p.group_start(g) as u32 * row;
+    let start = p.group_start(g);
+    let first_row = match p.place.split {
+        Some((s, at)) if start >= s => at + (start - s) as u32 * row,
+        _ => out_at + start as u32 * row,
+    };
     let (_, o0, o1) = p.buffers[parity];
     let before0: usize = p.pe0[..t].iter().sum();
     let before1 = p.p0() + p.pe1[..t].iter().sum::<usize>();

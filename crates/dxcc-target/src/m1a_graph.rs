@@ -339,23 +339,51 @@ impl GraphBuilder {
     /// y = S (W x) + b for pixels [first, first + count) of the blocked INT8 tensor `x`, written
     /// to `out` as `count` FP32 rows of N (q is N x K row-major), tiled as DEEPX tiles its
     /// many-pixel compiles.
-    pub fn linear_rows(
+    pub fn linear_rows(&mut self, x: Blocks, px: (usize, usize), w: (&[i8], &[f32], &[f32]), out: Tensor) -> Result<(), TargetError> {
+        self.linear_rows_split(x, px, w, (out, None))
+    }
+
+    /// As [`Self::linear_rows`], with the rows from pixel `s` on (counted from `first`) written
+    /// to the second tensor instead: `outs` = (rows before s, Some((s, rows from s))).
+    pub fn linear_rows_split(
         &mut self,
         x: Blocks,
         (first, count): (usize, usize),
         (q, s, b): (&[i8], &[f32], &[f32]),
-        out: Tensor,
+        (out, second): (Tensor, Option<(usize, Tensor)>),
     ) -> Result<(), TargetError> {
-        if first + count > x.pixels || out.int8 || out.input || count == 0 || !out.ch.is_multiple_of(count) {
+        let rows = second.map_or(count, |(s, _)| s);
+        if first + count > x.pixels || out.int8 || out.input || rows == 0 || rows > count || !out.ch.is_multiple_of(rows) {
             return Err(TargetError::Invalid(format!("linear over pixels {first}+{count} of {x:?} into {out:?}")));
         }
-        let (k, n) = (x.k, out.ch / count);
+        let (k, n) = (x.k, out.ch / rows);
         let mut p = m1a_rows::plan_rows(k, n, count)?;
+        if let Some((s, _)) = second
+            && 2 * s == count
+            && !(0..p.groups.len()).any(|g| p.groups[..g].iter().sum::<usize>() == s)
+        {
+            // halves that do not meet at a group boundary: the half's groups, once per half
+            let mut h = m1a_rows::plan_rows(k, n, s)?;
+            h.groups = h.groups.repeat(2);
+            h.pixels = count;
+            p = h;
+        }
+        let split = match second {
+            None => None,
+            Some((s, t)) => {
+                let starts: Vec<usize> = (0..p.groups.len()).map(|g| p.groups[..g].iter().sum()).collect();
+                if t.int8 || t.input || t.ch != (count - s) * n || !starts.contains(&s) {
+                    return unsupported(format!("rows from pixel {s} into {t:?}: not a pixel-group boundary of {:?}", p.groups));
+                }
+                Some((s, t.at))
+            }
+        };
         let base = units(self.weight.len());
         p.place = m1a_rows::RowPlace {
             layer: self.next_layer(),
             input: (x.at, x.pixels, first, x.input),
             output: (out.at, units(4 * n)),
+            split,
             weights: (base, base + (n / 16) as u32, base + units(8 * n)),
         };
         self.weight.extend(m1a::pack_kn(n, k, k, q, s, b)?);
@@ -948,26 +976,32 @@ pub fn ffn_rows_shapes(d: usize, rows: usize, io: RowsIo, out_ch: usize) -> (Vec
 /// The feed-forward block of [`TwoPlaneFfn`] over `rows` tokens at once (a prefill block). The
 /// host writes both INT8 planes of every token, q_hi = round(xs) and q_lo = round(k (xs - q_hi))
 /// with xs = x inv_x, as blocks over 2 M pixels (pixel p < M: plane 0 of token p; p >= M: plane 1
-/// of token p - M):
+/// of token p - M). The FFN width goes through in chunks of `chunk` channels, so the scratch
+/// holds one chunk's rows and the OUTPUT region stays small:
 ///
 /// ```text
-/// x blocks --W1, 2M px--> g rows (hi | lo);  --W3, 2M px--> u rows (hi | lo)
-/// in chunks of one SRAM bank:  g = hi + lo / k;  u = hi + lo / k;  p = silu(g) * u;
-///                              r = p - round(p)
-/// round(p), round(k r) --convert--> blocks over 2M px --W2--> y rows (hi | lo)
-/// y = hi + lo / k  ->  output rows [M][D]
+/// per chunk of channels:  x blocks --W1, 2M px--> g rows (hi | lo);  --W3--> u rows (hi | lo)
+///                         elementwise, one SRAM bank at a time: g = hi + lo / k;  u = hi + lo / k;
+///                         p = silu(g) * u;  r = p - round(p)
+///                         round(p), round(k r) --convert--> the chunk's blocks of the down input
+/// down input --W2, pixels < M--> output rows;  --W2, pixels >= M--> lo rows (in the dead scratch)
+/// output += lo / k  ->  rows [M][D]
 /// ```
 ///
-/// `stop` may end the graph after the gate/up rows (`GateUp`: [g | u] rows), the product
-/// (`Product`) or the down projection (`Down`: its hi and lo rows).
-pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, stop: FfnStage, io: RowsIo) -> Result<NpuGraph, TargetError> {
+/// `stop` may end the graph after the gate/up rows (`GateUp`: [g | u] rows) or the product
+/// (`Product`), both with one chunk only, or after the down projection (`Down`: hi and lo rows).
+pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, chunk: usize, stop: FfnStage, io: RowsIo) -> Result<NpuGraph, TargetError> {
     use FfnStage::*;
     let (d, f) = (m.d, m.f);
     if m.q13.len() != 2 * f * d || m.s13.len() != 2 * f || m.q2.len() != d * f || m.s2.len() != d {
         return Err(TargetError::Invalid(format!("two-plane FFN tensors do not match d={d}, f={f}")));
     }
-    if rows < 2 || !f.is_multiple_of(LANES) || !d.is_multiple_of(LANES) {
-        return unsupported(format!("a {rows}-row feed-forward block with d={d}, f={f}"));
+    let chunk = chunk.min(f);
+    if rows < 2 || !f.is_multiple_of(LANES) || !d.is_multiple_of(LANES) || chunk < 2 * LANES || !chunk.is_multiple_of(LANES) {
+        return unsupported(format!("a {rows}-row feed-forward block with d={d}, f={f} in chunks of {chunk}"));
+    }
+    if matches!(stop, GateUp | Product) && chunk != f {
+        return unsupported("the gate-up and product stages of a block in several chunks");
     }
     let a = rows * f; // values of one plane's gate (or up) rows
     let out_ch = match stop {
@@ -1023,57 +1057,84 @@ pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, stop: FfnStage, io: Rows
     };
     g.output_layout(output);
     let x = g.input_blocks(d, 2 * rows, input)?;
-    let px = (0, 2 * rows);
     let out = g.output();
-    let (g2, u2) = if stop == GateUp { (out.slice(0, 2 * a), out.slice(2 * a, 2 * a)) } else { (g.alloc_f32(2 * a)?, g.alloc_f32(2 * a)?) };
+    let q = g.alloc_blocks(f, 2 * rows)?;
+    // one scratch block, carved per chunk and reused for the down projection's lo rows
+    let (n, cc) = (rows * d, ELEMENTWISE_CHUNK.min(rows * chunk));
+    let per_chunk = 6 * rows * chunk + 3 * cc + cc / 4;
+    let scratch = g.alloc_f32((per_chunk.max(n + ELEMENTWISE_CHUNK.min(n))).next_multiple_of(LANES))?;
+    let carve = |off: &mut u32, ch: usize, int8: bool| {
+        let t = Tensor { at: scratch.at + *off, ch, int8, input: false };
+        *off += t.units();
+        t
+    };
     let zero13 = vec![0.0; 2 * f];
     let b13 = m.b13.unwrap_or(&zero13);
-    g.linear_rows(x, px, (&m.q13[..f * d], &m.s13[..f], &b13[..f]), g2)?;
-    g.linear_rows(x, px, (&m.q13[f * d..], &m.s13[f..], &b13[f..]), u2)?;
-    if stop == GateUp {
-        return g.finish();
-    }
-    let p = if stop == Product { out } else { g.alloc_f32(a)? };
-    let r = g.alloc_f32(a)?;
-    // chunk temporaries, reused by every chunk (commands run in order)
-    let c = ELEMENTWISE_CHUNK.min(a);
-    let (t1, t2, t3, h) = (g.alloc_f32(c)?, g.alloc_f32(c)?, g.alloc_f32(c)?, g.alloc_i8(c)?);
     let inv_k = 1.0 / m.k;
-    for (from, ch) in chunks(a) {
-        let (t1, t2, t3, h) = (t1.slice(0, ch), t2.slice(0, ch), t3.slice(0, ch), h.slice(0, ch));
-        let pc = p.slice(from, ch);
-        g.scale(g2.slice(a + from, ch), inv_k, t1)?;
-        g.binary(Binary::Add, g2.slice(from, ch), t1, t2)?;
-        g.scale(u2.slice(a + from, ch), inv_k, t1)?;
-        g.binary(Binary::Add, u2.slice(from, ch), t1, t3)?;
-        g.act(t2, m.silu, t1)?;
-        g.binary(Binary::Mul, t1, t3, pc)?;
-        if stop != Product {
-            for (at, n) in chunks_of(ch, QUANT_CHUNK) {
-                g.quant_act(pc.slice(at, n), &Pwl::linear(1.0), h.slice(0, n), None)?;
-                g.dequant(h.slice(0, n), -1.0, 0.0, t2.slice(at, n))?;
-            }
-            g.binary(Binary::Add, pc, t2, r.slice(from, ch))?;
+    let px = (0, 2 * rows);
+    for c0 in (0..f).step_by(chunk) {
+        let c = chunk.min(f - c0);
+        let ac = rows * c;
+        let mut off = 0;
+        let (g2, u2) = if stop == GateUp {
+            (out.slice(0, 2 * a), out.slice(2 * a, 2 * a))
+        } else {
+            (carve(&mut off, 2 * ac, false), carve(&mut off, 2 * ac, false))
+        };
+        let p = if stop == Product { out } else { carve(&mut off, ac, false) };
+        let r = carve(&mut off, ac, false);
+        let cc = ELEMENTWISE_CHUNK.min(ac);
+        let (t1, t2, t3, h) =
+            (carve(&mut off, cc, false), carve(&mut off, cc, false), carve(&mut off, cc, false), carve(&mut off, cc, true));
+        let (w1, w3) = (&m.q13[c0 * d..(c0 + c) * d], &m.q13[(f + c0) * d..(f + c0 + c) * d]);
+        g.linear_rows(x, px, (w1, &m.s13[c0..c0 + c], &b13[c0..c0 + c]), g2)?;
+        g.linear_rows(x, px, (w3, &m.s13[f + c0..f + c0 + c], &b13[f + c0..f + c0 + c]), u2)?;
+        if stop == GateUp {
+            return g.finish();
         }
+        for (from, ch) in chunks(ac) {
+            let (t1, t2, t3, h) = (t1.slice(0, ch), t2.slice(0, ch), t3.slice(0, ch), h.slice(0, ch));
+            let pc = p.slice(from, ch);
+            g.scale(g2.slice(ac + from, ch), inv_k, t1)?;
+            g.binary(Binary::Add, g2.slice(from, ch), t1, t2)?;
+            g.scale(u2.slice(ac + from, ch), inv_k, t1)?;
+            g.binary(Binary::Add, u2.slice(from, ch), t1, t3)?;
+            g.act(t2, m.silu, t1)?;
+            g.binary(Binary::Mul, t1, t3, pc)?;
+            if stop != Product {
+                for (at, n) in chunks_of(ch, QUANT_CHUNK) {
+                    g.quant_act(pc.slice(at, n), &Pwl::linear(1.0), h.slice(0, n), None)?;
+                    g.dequant(h.slice(0, n), -1.0, 0.0, t2.slice(at, n))?;
+                }
+                g.binary(Binary::Add, pc, t2, r.slice(from, ch))?;
+            }
+        }
+        if stop == Product {
+            return g.finish();
+        }
+        // the chunk's channels are blocks c0 / 64 .. of the down input
+        let qc = Blocks { at: q.at + units(c0 * 2 * rows), k: c, pixels: 2 * rows, input: false };
+        g.convert_rows(p, rows, (1.0, 0.0), qc, 0)?;
+        g.convert_rows(r, rows, (m.k, 0.0), qc, rows)?;
     }
-    if stop == Product {
-        return g.finish();
-    }
-    let q = g.alloc_blocks(f, 2 * rows)?;
-    g.convert_rows(p, rows, (1.0, 0.0), q, 0)?;
-    g.convert_rows(r, rows, (m.k, 0.0), q, rows)?;
-    let n = rows * d;
-    let y2 = if stop == Down { out } else { g.alloc_f32(2 * n)? };
     let zero2 = vec![0.0; d];
-    g.linear_rows(q, px, (m.q2, m.s2, m.b2.unwrap_or(&zero2)), y2)?;
+    let w2 = (m.q2, m.s2, m.b2.unwrap_or(&zero2));
+    let mut off = 0;
+    let lo = if stop == Down { out.slice(n, n) } else { carve(&mut off, n, false) };
+    let hi = if stop == Down { out.slice(0, n) } else { out };
+    if g.linear_rows_split(q, px, w2, (hi, Some((rows, lo)))).is_err() {
+        // the planes do not meet at a pixel-group boundary: two layers (the weights stored twice)
+        g.linear_rows(q, (0, rows), w2, hi)?;
+        g.linear_rows(q, (rows, rows), w2, lo)?;
+    }
     if stop == Down {
         return g.finish();
     }
-    let t1 = g.alloc_f32(ELEMENTWISE_CHUNK.min(n))?;
+    let t1 = carve(&mut off, ELEMENTWISE_CHUNK.min(n), false);
     for (from, ch) in chunks(n) {
         let t1 = t1.slice(0, ch);
-        g.scale(y2.slice(n + from, ch), inv_k, t1)?;
-        g.binary(Binary::Add, y2.slice(from, ch), t1, out.slice(from, ch))?;
+        g.scale(lo.slice(from, ch), inv_k, t1)?;
+        g.binary(Binary::Add, out.slice(from, ch), t1, out.slice(from, ch))?;
     }
     g.finish()
 }

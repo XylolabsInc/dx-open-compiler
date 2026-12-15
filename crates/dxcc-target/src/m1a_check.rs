@@ -252,14 +252,14 @@ mod tests {
             down_split: 1,
         };
         for stop in [FfnStage::GateUp, FfnStage::Product, FfnStage::Down, FfnStage::Out] {
-            let g = two_plane_ffn_rows(&m, rows, stop, RowsIo::Formatted).unwrap();
+            let g = two_plane_ffn_rows(&m, rows, f, stop, RowsIo::Formatted).unwrap();
             let size = |n: &str| g.memory.iter().find(|m| m.name == n).unwrap().size as u64;
             let r = Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
             assert_eq!((g.input.size, g.input.formatted.is_some()), (2 * rows * d, true));
             assert_eq!(check(&dxcc_command::decode(&g.rmap).unwrap(), &r), Vec::<String>::new(), "{stop:?}");
         }
         // a blocked load reaching past its region is caught
-        let g = two_plane_ffn_rows(&m, rows, FfnStage::Out, RowsIo::Raw).unwrap();
+        let g = two_plane_ffn_rows(&m, rows, 256, FfnStage::Out, RowsIo::Raw).unwrap();
         let r = Regions { weight: u64::MAX, input: (2 * rows * d - 64) as u64, output: u64::MAX };
         assert!(!check(&dxcc_command::decode(&g.rmap).unwrap(), &r).is_empty());
     }
