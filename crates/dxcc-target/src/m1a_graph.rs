@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-//! Graphs of several layers on M1A: linear layers over one or two pixels, elementwise commands on
+//! Graphs of several layers on M1A: linear layers over 1 to 128 pixels, elementwise commands on
 //! FP32 tensors, quantizers from FP32 tensors to INT8 and a dequantizer. Each tensor sits at an
 //! explicit position of the OUTPUT region (64-byte units); the graph output is the tensor at 0.
 //!
 //! The word layouts come from reference compiles of small graphs (tools/oracle/fusion_refs.py):
 //! constant and tensor operands, Sigmoid and SiLU, elementwise chains, elementwise results that
-//! feed a linear layer, and linear layers over [1, K, 1, 2] inputs. Every elementwise command reads
-//! FP32 operands from DRAM into SRAM bank 0 (and bank 2 for a second operand), writes its result
-//! to bank 1, and is followed by a store; intermediate results stay FP32 (`ELEMENTWISE` and
-//! `STORE`), so a chain of elementwise commands never requantizes.
+//! feed a linear layer, and linear layers over [1, K, 1, 2] inputs. Ordinary elementwise commands
+//! load FP32 operands from DRAM and store the result from bank 1. Normalization keeps the
+//! intermediate vectors and scalars in SRAM between a single prefetch and store.
+
+mod rsqrt;
 
 use crate::m1a::{
     self, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, DMA_INT8_IN, LANES, NO_EVENT, NONE4, Placement, sram,
@@ -17,11 +18,26 @@ use crate::m1a::{
 };
 use crate::m1a_pack::{self, Width, Widths};
 use crate::m1a_rows;
-use crate::{LinearSpec, MemRegion, NpuGraph, TargetError, TensorLayout};
+use crate::{LinearData, LinearSpec, MemRegion, NpuGraph, TargetError, TensorLayout};
 use dxcc_command::{Command, encode};
 
 /// OPAQUE descriptor class of an elementwise command's second operand load.
 const DMA_SECOND: u32 = 0x0301;
+
+/// Decode projections up to 6144 already admit two weight buffers. Above that,
+/// keep each 64-output weight group within two banks.
+pub fn auto_k_split(k: usize) -> usize {
+    if k <= 3 * m1a::BANK_BYTES / LANES { 1 } else { k.div_ceil(2 * m1a::BANK_BYTES / LANES) }
+}
+
+/// Balanced widths, larger first. Splitting in lane groups keeps both pixel
+/// planes of each group together at every cut.
+pub fn split_k(k: usize, chunks: usize) -> Result<Vec<usize>, TargetError> {
+    if !k.is_multiple_of(LANES) || chunks == 0 || chunks > k / LANES {
+        return Err(TargetError::Invalid(format!("cannot split K={k} into {chunks} nonempty 64-channel groups")));
+    }
+    Ok(m1a::split_even(k / LANES, chunks).into_iter().map(|u| u * LANES).collect())
+}
 
 /// A piecewise-linear activation: 15 ascending breakpoints, then the slope and intercept of each
 /// of the 16 segments (segment i covers breaks[i - 1] <= x < breaks[i]).
@@ -52,6 +68,82 @@ impl Pwl {
             return Err(TargetError::Invalid("activation table: breakpoints must be finite and ascending".into()));
         }
         Ok(())
+    }
+}
+
+/// A gate activation may replace its input in place.
+pub trait Activation: Send + Sync {
+    fn emit(&self, g: &mut GraphBuilder, x: Tensor, out: Tensor) -> Result<(), TargetError>;
+    fn emit_mul(&self, g: &mut GraphBuilder, x: Tensor, up: Tensor, out: Tensor) -> Result<(), TargetError> {
+        self.emit(g, x, out)?;
+        g.binary(Binary::Mul, out, up, out)
+    }
+    fn emit_mul_quant(&self, g: &mut GraphBuilder, x: Tensor, up: Tensor, scale: f32, out: Tensor) -> Result<(), TargetError> {
+        self.emit_mul_quant_plane(g, x, up, scale, out, None)
+    }
+    fn emit_mul_quant_plane(
+        &self,
+        g: &mut GraphBuilder,
+        x: Tensor,
+        up: Tensor,
+        scale: f32,
+        out: Tensor,
+        plane: Option<(usize, usize)>,
+    ) -> Result<(), TargetError> {
+        let tmp = g.alloc_f32(x.ch)?;
+        self.emit_mul(g, x, up, tmp)?;
+        g.quant_act(tmp, &Pwl::linear(scale), out, plane)?;
+        g.free(tmp)
+    }
+}
+
+impl Activation for Pwl {
+    fn emit(&self, g: &mut GraphBuilder, x: Tensor, out: Tensor) -> Result<(), TargetError> {
+        g.act(x, self, out)
+    }
+    fn emit_mul(&self, g: &mut GraphBuilder, x: Tensor, up: Tensor, out: Tensor) -> Result<(), TargetError> {
+        g.act_mul(x, self, up, out)
+    }
+    fn emit_mul_quant_plane(
+        &self,
+        g: &mut GraphBuilder,
+        x: Tensor,
+        up: Tensor,
+        scale: f32,
+        out: Tensor,
+        plane: Option<(usize, usize)>,
+    ) -> Result<(), TargetError> {
+        g.act_mul_quant_plane(x, up, self, scale, out, plane)
+    }
+}
+
+/// A 32-segment table in the same breakpoint, slope, intercept order as [`Pwl`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pwl32 {
+    pub breaks: [f32; 31],
+    pub slope: [f32; 32],
+    pub icpt: [f32; 32],
+}
+
+impl Activation for Pwl32 {
+    fn emit(&self, g: &mut GraphBuilder, x: Tensor, out: Tensor) -> Result<(), TargetError> {
+        // A command has only 15 breakpoints. Keep segments 0..15, 15..17
+        // and 17..32 in disjoint tables, zero elsewhere. Read x for the
+        // last time before writing out, which can alias x.
+        let table = |base: usize, active: std::ops::Range<usize>| Pwl {
+            breaks: std::array::from_fn(|i| self.breaks[base + i]),
+            slope: std::array::from_fn(|i| if active.contains(&(base + i)) { self.slope[base + i] } else { 0. }),
+            icpt: std::array::from_fn(|i| if active.contains(&(base + i)) { self.icpt[base + i] } else { 0. }),
+        };
+        let left = g.alloc_f32(x.ch)?;
+        let middle = g.alloc_f32(x.ch)?;
+        g.act(x, &table(0, 0..15), left)?;
+        g.act(x, &table(8, 15..17), middle)?;
+        g.binary(Binary::Add, left, middle, left)?;
+        g.free(middle)?;
+        g.act(x, &table(16, 17..32), out)?;
+        g.binary(Binary::Add, left, out, out)?;
+        g.free(left)
     }
 }
 
@@ -112,6 +204,11 @@ pub struct GraphBuilder {
     weight: Vec<u8>,
     layer: u32,
     top: u32,
+    // Sorted live allocations. Gaps coalesce implicitly, including the unused tail.
+    live: Vec<Tensor>,
+    prefill: bool,
+    fast_rsqrt: bool,
+    fuse_add_rms: bool,
     input: Option<(usize, usize)>,
     output: Tensor,
     /// Descriptions of the graph input and output when they are not rank-2 FP32 vectors.
@@ -159,6 +256,10 @@ impl GraphBuilder {
             weight: Vec::new(),
             layer: 0,
             top: output.units(),
+            live: Vec::new(),
+            prefill: false,
+            fast_rsqrt: false,
+            fuse_add_rms: false,
             input: None,
             output,
             input_layout: None,
@@ -166,6 +267,18 @@ impl GraphBuilder {
             bits: 8,
             packed: Vec::new(),
         }
+    }
+
+    /// Use the 1-table reciprocal square root (4 SRAM commands vs 6) inside RMSNorm.
+    /// Defaults to `false` (3-table full-range rsqrt).
+    pub fn set_fast_rsqrt(&mut self, fast: bool) {
+        self.fast_rsqrt = fast;
+    }
+
+    /// Fuse residual add + store + RMSNorm + INT8 quantization into one SRAM layer on
+    /// `mega_until` when `one_plane_norm` is enabled. Defaults to `false`.
+    pub fn set_fuse_add_rms(&mut self, fuse: bool) {
+        self.fuse_add_rms = fuse;
     }
 
     /// Weight width of the linear layers added from now on: 8 stores INT8, 6, 4 and 2 store
@@ -190,12 +303,40 @@ impl GraphBuilder {
     pub fn output(&self) -> Tensor {
         self.output
     }
+    /// Declare one flat FP32 input before reading any of its slices.
+    pub fn set_total_input(&mut self, total_ch: usize) -> Result<(), TargetError> {
+        if self.input.is_some() || !self.cmds.is_empty() {
+            return Err(TargetError::Invalid("the graph input must be declared first, once".into()));
+        }
+        if total_ch == 0 || !total_ch.is_multiple_of(LANES) || total_ch.checked_mul(4).is_none() {
+            return Err(TargetError::Invalid(format!("expected a positive, 64-aligned input width, got {total_ch}")));
+        }
+        self.input = Some((total_ch, 4 * total_ch));
+        Ok(())
+    }
+
+    fn check_input_slice(&self, src_unit: u32, ch: usize) -> Result<(), TargetError> {
+        let (total, _) = self.input.ok_or_else(|| TargetError::Invalid("declare the flat input with set_total_input first".into()))?;
+        if ch == 0 || !ch.is_multiple_of(LANES) || u64::from(src_unit) + (ch / 16) as u64 > (total / 16) as u64 {
+            return Err(TargetError::Invalid(format!("INPUT slice of {ch} channels at unit {src_unit} outside aligned width {total}")));
+        }
+        Ok(())
+    }
     fn alloc(&mut self, ch: usize, int8: bool) -> Result<Tensor, TargetError> {
         if ch == 0 || !ch.is_multiple_of(LANES) {
             return unsupported(format!("tensors of {ch} channels (multiples of 64 only)"));
         }
-        let t = Tensor { at: self.top, ch, int8, input: false };
-        self.top += t.units();
+        let mut t = Tensor { at: self.output.units(), ch, int8, input: false };
+        let mut pos = 0;
+        for a in &self.live {
+            if t.at + t.units() <= a.at {
+                break;
+            }
+            t.at = a.at + a.units();
+            pos += 1;
+        }
+        self.top = self.top.max(t.at + t.units());
+        self.live.insert(pos, t);
         Ok(t)
     }
 
@@ -220,6 +361,23 @@ impl GraphBuilder {
         self.weight.resize(self.weight.len().next_multiple_of(m1a::UNIT), 0);
         at
     }
+
+    /// Release a complete allocation after the last command reading it or any
+    /// of its views. The graph output remains reserved at offset zero.
+    pub fn free(&mut self, t: Tensor) -> Result<(), TargetError> {
+        let Some(i) = self.live.iter().position(|&a| a == t) else {
+            return Err(TargetError::Invalid(format!("not a live scratch allocation: {t:?}")));
+        };
+        self.live.remove(i);
+        Ok(())
+    }
+
+    /// Reclaim a dead suffix after an in-place operation on a scratch tensor.
+    fn keep_prefix(&mut self, t: Tensor, ch: usize) -> Tensor {
+        let prefix = t.slice(0, ch);
+        *self.live.iter_mut().find(|a| **a == t).expect("live scratch tensor") = prefix;
+        prefix
+    }
     pub fn alloc_f32(&mut self, ch: usize) -> Result<Tensor, TargetError> {
         self.alloc(ch, false)
     }
@@ -238,102 +396,85 @@ impl GraphBuilder {
 
     /// The graph input: a rank-2 [1, K] FP32 vector converted to INT8 with (inv, off) into `dst`.
     pub fn input_flat(&mut self, k: usize, inv: f32, off: f32, dst: Tensor) -> Result<(), TargetError> {
+        self.input_pixels(k, 1, inv, off, dst)
+    }
+
+    /// Convert a slice of INPUT directly to INT8. Source offsets count 64-byte units.
+    pub fn input_flat_slice(&mut self, src_unit: u32, ch: usize, inv: f32, off: f32, dst: Tensor) -> Result<(), TargetError> {
+        self.check_input_slice(src_unit, ch)?;
+        self.convert_input(src_unit, ch, 1, inv, off, dst)
+    }
+
+    /// Convert pixel-major FP32 vectors to INT8, interleaved by 64-channel group.
+    pub fn input_pixels(&mut self, k: usize, pixels: usize, inv: f32, off: f32, dst: Tensor) -> Result<(), TargetError> {
         if self.input.is_some() || !self.cmds.is_empty() {
             return Err(TargetError::Invalid("the input conversion must come first, once".into()));
         }
-        if !dst.int8 || dst.ch != k || !k.is_multiple_of(LANES) {
-            return Err(TargetError::Invalid(format!("input of {k} channels into {dst:?}")));
-        }
-        let p = m1a::plan(LinearSpec { k, n: LANES, flat_input: true })?;
-        let layer = self.next_layer();
-        self.push(m1a::input_convert(&p, inv, off), layer);
-        let mut st = m1a::store_input(&p);
-        st.set(141, dst.at);
-        self.push(st, layer);
-        self.input = Some((k, m1a::ceil_div(k, LANES) * LANES * 4));
+        self.convert_input(0, k, pixels, inv, off, dst)?;
+        self.input = Some((dst.ch, 4 * dst.ch));
         Ok(())
     }
 
-    /// The graph input: `pixels` rank-2 FP32 vectors of K back to back ([1, pixels * K]), converted
-    /// to INT8 with (inv, off) into `dst` in the layout a linear layer over `pixels` reads.
-    pub fn input_pixels(&mut self, k: usize, pixels: usize, inv: f32, off: f32, dst: Tensor) -> Result<(), TargetError> {
-        if pixels == 1 {
-            return self.input_flat(k, inv, off, dst);
-        }
-        if self.input.is_some() || !self.cmds.is_empty() {
-            return Err(TargetError::Invalid("the input conversion must come first, once".into()));
-        }
-        if !dst.int8 || dst.ch != k * pixels || !k.is_multiple_of(LANES) {
+    fn convert_input(&mut self, src_unit: u32, k: usize, pixels: usize, inv: f32, off: f32, dst: Tensor) -> Result<(), TargetError> {
+        if !dst.int8 || k.checked_mul(pixels) != Some(dst.ch) || !inv.is_finite() || !off.is_finite() {
             return Err(TargetError::Invalid(format!("input of {pixels} x {k} channels into {dst:?}")));
         }
-        let (kc, px, k32) = ((k / LANES) as u32, pixels as u32, k as u32);
+        let cmds = m1a::batch::input_commands(k, pixels, inv, off, dst.at)?;
         let layer = self.next_layer();
-        let mut c = Command::default();
-        c.set(0, CLS_INPUT_CONVERT);
-        c.set(1, 0x4040_2000); // OPAQUE
-        c.set(13, 0x60_0088); // OPAQUE conversion flags
-        c.set(14, 0x7F);
-        c.set(15, 0xFFFF_FF80); // INT8 clamp 127 / -128
-        c.set_f32(17, inv);
-        c.set_f32(18, off);
-        c.set(83, 0x81); // OPAQUE
-        c.set_halves(85, 4 * kc * px, 4);
-        c.set_halves(86, 4 * kc, px);
-        c.set(87, 0x4_0000);
-        c.set(92, 0x8001_0004); // OPAQUE
-        c.set_halves(94, k32, k32);
-        c.set_halves(95, px, 1);
-        c.set(96, px);
-        c.set_halves(97, k32, px);
-        c.set(98, 0x1_0000);
-        c.set(101, 0x21); // OPAQUE
-        c.set(102, 0x41_0000); // OPAQUE
-        c.set(113, 0x2000_0000);
-        c.set(116, kc * px);
-        c.set(118, 0x1E00); // OPAQUE
-        c.set(119, 0x4000_0001); // OPAQUE
-        c.set_bytes(120, [0, NO_EVENT, 1, NO_EVENT]);
-        c.set(125, 1);
-        c.set_halves(134, m1a::DMA, 4 * kc * px); // FP32 input, 64-byte units
-        c.set(135, 4 * kc * px);
-        c.set(137, 4 * kc * px);
-        c.set(138, sram(0));
-        Self::second_block(&mut c, kc * px);
-        c.set(205, NONE4); // no PE1 banks
-        self.push(c, layer);
-        let mut st = Command::default();
-        st.set(0, CLS_STORE_INPUT);
-        st.set_halves(94, k32, 0);
-        st.set(120, NONE4);
-        st.set(125, 2);
-        store(&mut st, 139, kc * px, dst.at, sram(1));
-        st.set(205, NONE4);
-        self.push(st, layer);
-        self.input = Some((k * pixels, k * pixels * 4));
+        for mut c in cmds {
+            if c.high(134) != 0 {
+                c.set(136, c.get(136) + src_unit);
+            }
+            self.push(c, layer);
+        }
         Ok(())
     }
 
-    /// y = S (W x) + b over `pixels` input vectors stored back to back in `x` (INT8), written to
-    /// `out` as `pixels` FP32 rows of N. q is N x K row-major.
-    pub fn linear(&mut self, x: Tensor, pixels: usize, q: &[i8], s: &[f32], b: &[f32], out: Tensor) -> Result<(), TargetError> {
-        if !x.int8 || out.int8 || x.input || out.input || !x.ch.is_multiple_of(pixels) || !out.ch.is_multiple_of(pixels) {
+    fn linear_spec(x: Tensor, pixels: usize, out: Tensor) -> Result<LinearSpec, TargetError> {
+        if !x.int8
+            || out.int8
+            || x.input
+            || out.input
+            || !(1..=128).contains(&pixels)
+            || !x.ch.is_multiple_of(pixels)
+            || !out.ch.is_multiple_of(pixels)
+        {
             return Err(TargetError::Invalid(format!("linear from {x:?} to {out:?} over {pixels} pixels")));
         }
         let (k, n) = (x.ch / pixels, out.ch / pixels);
+        if !(1..=32768).contains(&k) || !(1..=65472).contains(&n) {
+            return unsupported(format!("linear K={k}, N={n} over {pixels} pixels"));
+        }
+        Ok(LinearSpec { k, n, flat_input: false })
+    }
+
+    /// y = S (W x) + b. The INT8 input has all pixels of one 64-channel group
+    /// together. The FP32 output holds one contiguous row per pixel.
+    pub fn linear(&mut self, x: Tensor, pixels: usize, q: &[i8], s: &[f32], b: &[f32], out: Tensor) -> Result<(), TargetError> {
+        let spec = Self::linear_spec(x, pixels, out)?;
         let base = units(self.weight.len());
-        let nq = m1a::ceil_div(n, 16) * 16;
-        let layer = self.linear_layer();
+        let nq = m1a::ceil_div(spec.n, 16) * 16;
         let place = Placement {
-            layer: Some(layer),
+            layer: Some(self.layer),
             dram_in: Some(x.at),
             dram_out: Some(out.at),
             weights: Some((base, base + (nq / 16) as u32, base + units(8 * nq))),
         };
-        let p = m1a::plan_placed(LinearSpec { k, n, flat_input: false }, pixels, place)?;
-        self.weight.extend(m1a::pack_weights(&p, q, s, b)?);
-        for c in m1a::tile_commands(&p, self.cmds.len()) {
-            self.cmds.push(c);
+        let (p, cmds) = if self.prefill || pixels > 2 {
+            m1a::batch::linear_commands(spec, pixels, place, self.cmds.len())?
+        } else {
+            let p = m1a::plan_placed(spec, pixels, place)?;
+            let cmds = m1a::tile_commands(&p, self.cmds.len());
+            (p, cmds)
+        };
+        let packed = m1a::pack_weights(&p, q, s, b)?;
+        self.linear_layer();
+        if self.weight.is_empty() {
+            self.weight = packed;
+        } else {
+            self.weight.extend(packed);
         }
+        self.cmds.extend(cmds);
         Ok(())
     }
 
@@ -490,11 +631,80 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// Split K without changing the input quantization or requantizing partial results.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_ksplit(
+        &mut self,
+        x: Tensor,
+        pixels: usize,
+        q: &[i8],
+        s: &[f32],
+        b: &[f32],
+        out: Tensor,
+        chunks: usize,
+    ) -> Result<(), TargetError> {
+        if chunks > (32768 / LANES).min(x.ch / LANES) {
+            return Err(TargetError::Invalid("too many K chunks".into()));
+        }
+        self.linear_ksplit_grouped(x, pixels, q, &vec![s; chunks], b, out)
+    }
+
+    /// One row-scale vector per K group. The bias belongs to the entire dot
+    /// product, so only the first group contributes it (once per pixel).
+    pub fn linear_ksplit_grouped(
+        &mut self,
+        x: Tensor,
+        pixels: usize,
+        q: &[i8],
+        scales: &[&[f32]],
+        b: &[f32],
+        out: Tensor,
+    ) -> Result<(), TargetError> {
+        let LinearSpec { k, n, .. } = Self::linear_spec(x, pixels, out)?;
+        let widths = split_k(k, scales.len())?;
+        if !n.is_multiple_of(LANES) || q.len() != n * k || b.len() != n || scales.iter().any(|s| s.len() != n) {
+            return Err(TargetError::Invalid(format!("expected aligned q {n}x{k}, scales and bias of {n}")));
+        }
+        if scales.len() == 1 {
+            return self.linear(x, pixels, q, scales[0], b, out);
+        }
+        let mut acc = self.alloc_f32(out.ch)?;
+        let mut tmp = self.alloc_f32(out.ch)?;
+        let zeros = vec![0.0; n];
+        let mut part = Vec::with_capacity(n * widths[0]);
+        let mut offset = 0;
+        for (i, (&width, &scale)) in widths.iter().zip(scales).enumerate() {
+            part.clear();
+            for row in q.chunks_exact(k) {
+                part.extend_from_slice(&row[offset..offset + width]);
+            }
+            // Even for multiple pixels this is a view, with no data movement.
+            let input = x.slice(pixels * offset, pixels * width);
+            offset += width;
+            if i == 0 {
+                self.linear(input, pixels, &part, scale, b, acc)?;
+                continue;
+            }
+            self.linear(input, pixels, &part, scale, &zeros, tmp)?;
+            // Both inputs are loaded into SRAM before the separate store. We can
+            // replace tmp in place, then use the previous accumulator as scratch.
+            let dst = if i + 1 == scales.len() { out } else { tmp };
+            const BANK_FLOATS: usize = m1a::BANK_BYTES / 4;
+            for start in (0..out.ch).step_by(BANK_FLOATS) {
+                let len = (out.ch - start).min(BANK_FLOATS);
+                self.binary(Binary::Add, acc.slice(start, len), tmp.slice(start, len), dst.slice(start, len))?;
+            }
+            std::mem::swap(&mut acc, &mut tmp);
+        }
+        self.free(acc)?;
+        self.free(tmp)
+    }
+
     fn check_f32(ts: &[&Tensor], ch: usize) -> Result<(), TargetError> {
         if ts.iter().any(|t| t.int8 || t.ch != ch) {
             return Err(TargetError::Invalid(format!("elementwise operands {ts:?} must be FP32 of {ch} channels")));
         }
-        if units(4 * ch) > m1a::BANK_UNITS {
+        if ch > m1a::BANK_BYTES / 4 {
             return unsupported(format!("elementwise commands over {ch} channels (one SRAM bank per operand)"));
         }
         Ok(())
@@ -585,13 +795,14 @@ impl GraphBuilder {
     }
 
     /// FP32 elementwise command (w13 op flags, scales w17 / w21) plus its store.
-    fn elementwise(&mut self, flags: u32, a: &Tensor, b: Second, s: f32, pwl: Option<&Pwl>, out: &Tensor) {
+    #[allow(clippy::too_many_arguments)]
+    fn elementwise(&mut self, flags: u32, a: &Tensor, b: Second, s: f32, sb: f32, pwl: Option<&Pwl>, out: &Tensor) {
         let u = a.units();
         let mut c = Command::default();
         c.set(0, CLS_ELEMENTWISE);
         c.set(1, 0x4040_2000); // OPAQUE
         c.set(13, flags);
-        c.set_f32(17, s);
+        c.set_f32(17, if !matches!(b, Second::None) { sb } else { s });
         if let Some(p) = pwl {
             p.write(&mut c);
         }
@@ -599,7 +810,7 @@ impl GraphBuilder {
         c.set_halves(85, u, u);
         c.set_halves(86, u, 1);
         if !matches!(b, Second::None) {
-            c.set_f32(21, 1.0);
+            c.set_f32(21, s);
             c.set(87, 1);
             c.set_halves(88, u, u);
             c.set(89, 0x1_0000);
@@ -624,24 +835,355 @@ impl GraphBuilder {
     /// The graph input: a rank-2 [1, K] FP32 vector kept in FP32 as out = s * x, read by an
     /// elementwise command straight from the INPUT region (no INT8 conversion).
     pub fn input_scaled(&mut self, k: usize, s: f32, out: Tensor) -> Result<(), TargetError> {
-        Self::check_f32(&[&out], k)?;
-        let x = self.input_f32(k)?;
-        self.scale(x, s, out)
+        self.set_total_input(k)?;
+        self.input_copy_slice(0, k, s, out).inspect_err(|_| self.input = None)
+    }
+
+    /// Copy and scale FP32 values at a 64-byte unit offset in INPUT into OUTPUT.
+    pub fn input_copy_slice(&mut self, src_unit: u32, ch: usize, s: f32, out: Tensor) -> Result<(), TargetError> {
+        self.check_input_slice(src_unit, ch)?;
+        Self::check_f32(&[&out], ch)?;
+        Self::check_written(&[&out])?;
+        if !s.is_finite() {
+            return Err(TargetError::Invalid("non-finite input scale".into()));
+        }
+        let x = Tensor { at: src_unit, ch, int8: false, input: true };
+        let first = self.cmds.len();
+        self.elementwise(0x80, &x, Second::None, s, 1.0, None, &out);
+        self.cmds[first].set_halves(134, m1a::DMA, x.units());
+        Ok(())
+    }
+
+    /// Add FP32 values at a 64-byte unit offset in INPUT to an OUTPUT tensor `b`, storing in `out`.
+    pub fn input_add_slice(&mut self, src_unit: u32, b: Tensor, out: Tensor) -> Result<(), TargetError> {
+        let ch = b.ch;
+        self.check_input_slice(src_unit, ch)?;
+        Self::check_f32(&[&b, &out], ch)?;
+        Self::check_written(&[&b, &out])?;
+        let x = Tensor { at: src_unit, ch, int8: false, input: true };
+        let first = self.cmds.len();
+        self.elementwise(Binary::Add.bits() | 0x80, &x, Second::Tensor(&b), 1.0, 1.0, None, &out);
+        self.cmds[first].set_halves(134, m1a::DMA, x.units());
+        Ok(())
+    }
+
+    /// Multiply FP32 values at a 64-byte unit offset in INPUT by an OUTPUT tensor `b`, storing in `out`.
+    pub fn input_mul_slice(&mut self, src_unit: u32, b: Tensor, out: Tensor) -> Result<(), TargetError> {
+        let ch = b.ch;
+        self.check_input_slice(src_unit, ch)?;
+        Self::check_f32(&[&b, &out], ch)?;
+        Self::check_written(&[&b, &out])?;
+        let x = Tensor { at: src_unit, ch, int8: false, input: true };
+        let first = self.cmds.len();
+        self.elementwise(Binary::Mul.bits() | 0x80, &x, Second::Tensor(&b), 1.0, 1.0, None, &out);
+        self.cmds[first].set_halves(134, m1a::DMA, x.units());
+        Ok(())
+    }
+
+    /// Prefetch one contiguous FP32 vector from each of WEIGHT and OUTPUT.
+    /// The weight vector has no scale or bias prefix.
+    fn prefetch_vec(&mut self, x: Tensor, v: &[f32], out: Tensor, bank: u32) -> Result<u32, TargetError> {
+        if v.is_empty() || !v.len().is_multiple_of(LANES) || !v.iter().all(|a| a.is_finite()) {
+            return Err(TargetError::Invalid("expected a finite, nonempty constant vector aligned to 64 channels".into()));
+        }
+        Self::check_f32(&[&x, &out], v.len())?;
+        let layer = self.next_layer();
+        let u = x.units();
+        let offset = units(self.weight.len());
+        self.weight.resize(offset as usize * m1a::UNIT, 0);
+        self.weight.extend(v.iter().flat_map(|a| a.to_le_bytes()));
+        let mut c = Command::default();
+        c.set(120, NONE4);
+        c.set(125, 0x40);
+        c.set(130, m1a::DMA);
+        c.set_halves(131, u, u);
+        c.set(132, offset);
+        c.set(133, sram(4));
+        c.set_halves(134, DMA_INT8_IN, u);
+        c.set(135, u);
+        c.set(136, x.at);
+        c.set(137, u);
+        c.set(138, sram(bank));
+        c.set(205, NONE4);
+        self.push(c, layer);
+        Ok(layer)
+    }
+
+    /// One PE0 instruction with both operands already in SRAM. The ALU
+    /// runs without the DRAM input block, and PE1 carries its idle marker.
+    fn sram_op(flags: u32, u: u32, src: u8, rhs: u8, dst: u8) -> Command {
+        let mut c = Command::default();
+        Self::common(&mut c);
+        c.set(0, CLS_ELEMENTWISE);
+        c.set(13, flags);
+        if flags == 0 {
+            c.set(1, 0x4080_2000);
+            c.set(92, 0x8001_000a);
+        } else {
+            c.set(1, 0x4000_0000);
+            c.set_f32(17, 1.);
+            if rhs != NO_EVENT || flags == 0xa0 {
+                c.set_f32(21, 1.);
+            }
+            c.set_halves(85, u, 0);
+        }
+        c.set_halves(94, LANES as u32, 0);
+        c.set(116, u);
+        c.set(118, 4);
+        c.set_bytes(120, [src, NO_EVENT, dst, rhs]);
+        c.set(177, 0x8001_0000);
+        c.set_halves(179, LANES as u32, 0);
+        c.set(187, 0x41_0000);
+        c
+    }
+
+    fn mul_prefetched(&mut self, out: Tensor, layer: u32) {
+        let u = out.units();
+        let mut mul = Self::sram_op(0x8080, u, 6, 4, 1);
+        mul.set(87, 1);
+        mul.set_halves(88, u, 0);
+        mul.set_halves(89, 1, 0);
+        self.push(mul, layer);
+        self.store_after(&out, layer, false);
+    }
+
+    /// Multiply SRAM bank 6 by SRAM bank 4, scale by `scale`, and quantize directly to INT8 in `out`.
+    fn mul_prefetched_quant(&mut self, out: Tensor, channels: usize, scale: f32, layer: u32, plane: Option<(usize, usize)>) {
+        let ch = channels as u32;
+        let q = units(channels);
+        let u = units(4 * channels);
+        let mut c = Command::default();
+        c.set(0, CLS_INPUT_CONVERT);
+        c.set(1, 0x4000_0000);
+        c.set(13, 0x60_0088 | Binary::Mul.bits());
+        c.set(14, 0x7F);
+        c.set(15, 0xFFFF_FF80);
+        c.set_f32(17, scale);
+        c.set_f32(19, 0.0);
+        c.set_f32(21, 1.0);
+        c.set(83, 0x41);
+        c.set_halves(85, u, 4);
+        c.set_halves(86, u, 1);
+        c.set(87, 0x4_0001);
+        c.set_halves(88, 4, u);
+        c.set(89, 0x1_0004);
+        Self::common(&mut c);
+        c.set_halves(94, ch, ch);
+        c.set(95, 0x1_0001);
+        c.set(96, 1);
+        c.set_halves(97, ch, 1);
+        c.set(98, 0x1_0000);
+        c.set(101, 0x21);
+        c.set(113, 0x2000_0000);
+        c.set(116, q);
+        c.set(118, 0x1E00);
+        c.set(119, 0x4000_0001);
+        c.set_bytes(120, [6, NO_EVENT, 1, 4]);
+        Self::second_block(&mut c, q);
+        self.push(c, layer);
+        self.store_strided(&out, channels, layer, true, plane);
+    }
+
+    /// out[i] = x[i] * vec[i], including zero coefficients.
+    pub fn mul_const_vec(&mut self, x: Tensor, vec: &[f32], out: Tensor) -> Result<(), TargetError> {
+        let layer = self.prefetch_vec(x, vec, out, 6)?;
+        self.mul_prefetched(out, layer);
+        Ok(())
+    }
+
+    /// One-row RMSNorm. Bank 1 retains x and bank 4 retains gamma until
+    /// the mean square and reciprocal square root are complete.
+    pub fn rmsnorm(&mut self, x: Tensor, gamma: &[f32], eps: f32, out: Tensor) -> Result<(), TargetError> {
+        if !eps.is_finite() || eps <= 0. {
+            return Err(TargetError::Invalid("RMSNorm epsilon must be finite and positive".into()));
+        }
+        let layer = self.prefetch_vec(x, gamma, out, 1)?;
+        let u = x.units();
+        self.push(Self::sram_op(0xa0, u, 1, NO_EVENT, 6), layer);
+
+        let mut sum = Self::sram_op(0, 1, 6, NO_EVENT, 0);
+        sum.set(121, (4 << 24) | (u << 12) | u);
+        sum.set_halves(122, u, 1); // total units, row count
+        self.push(sum, layer);
+
+        let mut mean = Self::sram_op(0x80, 1, 0, NO_EVENT, 2);
+        mean.set_f32(17, 1. / x.ch as f32);
+        mean.set_f32(18, eps);
+        self.push(mean, layer);
+        if self.fast_rsqrt {
+            rsqrt::emit_fast(self, layer, eps);
+        } else {
+            rsqrt::emit(self, layer);
+        }
+
+        let mut broadcast = Self::sram_op(0x8080, u, 1, 0, 6);
+        broadcast.set(75, (1 << 24) | (u << 16) | x.ch as u32);
+        self.push(broadcast, layer);
+        self.mul_prefetched(out, layer);
+        Ok(())
+    }
+
+    fn store_mid(&mut self, out: &Tensor, layer: u32) {
+        let mut c = Command::default();
+        c.set(0, CLS_STORE);
+        c.set_halves(94, out.ch as u32, 0);
+        c.set(120, NONE4);
+        c.set(125, 0);
+        store(&mut c, 139, out.units(), out.at, sram(1));
+        c.set(205, NONE4);
+        self.push(c, layer);
+    }
+
+    /// Fused residual add + DRAM store of sum + RMSNorm + INT8 quantization in one layer,
+    /// avoiding the DRAM re-read of the residual sum.
+    /// Untested on silicon (no per-graph silicon parity record; validated by `m1a_check` and host replay only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_rmsnorm_quant(
+        &mut self,
+        a: Tensor,
+        a_from_input: bool,
+        b: Tensor,
+        sum_out: Tensor,
+        gamma: &[f32],
+        eps: f32,
+        inv: f32,
+        q_out: Tensor,
+    ) -> Result<(), TargetError> {
+        if !eps.is_finite() || eps <= 0. || !inv.is_finite() || inv <= 0. {
+            return Err(TargetError::Invalid("RMSNorm epsilon and inv must be finite and positive".into()));
+        }
+        if gamma.is_empty() || !gamma.len().is_multiple_of(LANES) || !gamma.iter().all(|v| v.is_finite()) {
+            return Err(TargetError::Invalid("expected aligned finite gamma".into()));
+        }
+        Self::check_f32(&[&b, &sum_out], gamma.len())?;
+        if !q_out.int8 || q_out.ch != gamma.len() {
+            return Err(TargetError::Invalid(format!("expected INT8 output of {} channels", gamma.len())));
+        }
+        let u = sum_out.units();
+        let layer = self.next_layer();
+        // 1. Prefetch gamma -> SRAM bank 4 (weight DMA only)
+        let offset = units(self.weight.len());
+        self.weight.resize(offset as usize * m1a::UNIT, 0);
+        self.weight.extend(gamma.iter().flat_map(|v| v.to_le_bytes()));
+        let mut pf = Command::default();
+        pf.set(120, NONE4);
+        pf.set(125, 0x40);
+        pf.set(130, m1a::DMA);
+        pf.set_halves(131, u, u);
+        pf.set(132, offset);
+        pf.set(133, sram(4));
+        pf.set(205, NONE4);
+        self.push(pf, layer);
+
+        // 2. Add a + b -> SRAM bank 1
+        let mut add = Command::default();
+        add.set(0, CLS_ELEMENTWISE);
+        add.set(1, 0x4040_2000);
+        add.set(13, Binary::Add.bits() | 0x80);
+        add.set_f32(17, 1.0);
+        add.set_f32(21, 1.0);
+        add.set(83, 1);
+        add.set_halves(85, u, u);
+        add.set_halves(86, u, 1);
+        add.set(87, 1);
+        add.set_halves(88, u, u);
+        add.set(89, 0x1_0000);
+        Self::common(&mut add);
+        add.set_halves(94, LANES as u32, 0);
+        add.set(113, 0x2000_0000 | u);
+        add.set(114, u);
+        add.set(115, 1);
+        add.set(116, u);
+        add.set(118, 4);
+        Self::loads(&mut add, &a, Second::Tensor(&b));
+        if a_from_input {
+            add.set_halves(134, m1a::DMA, u);
+        }
+        Self::second_block(&mut add, u);
+        self.push(add, layer);
+
+        // 3. Store sum (SRAM bank 1) -> DRAM sum_out without closing layer
+        self.store_mid(&sum_out, layer);
+
+        // 4. RMSNorm + INT8 quant directly from SRAM bank 1 (sum) & bank 4 (gamma)
+        self.push(Self::sram_op(0xa0, u, 1, NO_EVENT, 6), layer);
+        let mut sum = Self::sram_op(0, 1, 6, NO_EVENT, 0);
+        sum.set(121, (4 << 24) | (u << 12) | u);
+        sum.set_halves(122, u, 1);
+        self.push(sum, layer);
+
+        let mut mean = Self::sram_op(0x80, 1, 0, NO_EVENT, 2);
+        mean.set_f32(17, 1. / gamma.len() as f32);
+        mean.set_f32(18, eps);
+        self.push(mean, layer);
+        if self.fast_rsqrt {
+            rsqrt::emit_fast(self, layer, eps);
+        } else {
+            rsqrt::emit(self, layer);
+        }
+
+        let mut broadcast = Self::sram_op(0x8080, u, 1, 0, 6);
+        broadcast.set(75, (1 << 24) | (u << 16) | gamma.len() as u32);
+        self.push(broadcast, layer);
+        self.mul_prefetched_quant(q_out, q_out.ch, inv, layer, None);
+        Ok(())
+    }
+
+    /// One-row RMSNorm fused directly into INT8 quantization (no intermediate FP32 DRAM store).
+    pub fn rmsnorm_quant(&mut self, x: Tensor, gamma: &[f32], eps: f32, inv: f32, out: Tensor) -> Result<(), TargetError> {
+        if !eps.is_finite() || eps <= 0. || !inv.is_finite() || inv <= 0. {
+            return Err(TargetError::Invalid("RMSNorm epsilon and inv must be finite and positive".into()));
+        }
+        if !out.int8 || out.ch != x.ch {
+            return Err(TargetError::Invalid(format!("expected INT8 output of {} channels", x.ch)));
+        }
+        let layer = self.prefetch_vec(x, gamma, x, 1)?;
+        let u = x.units();
+        self.push(Self::sram_op(0xa0, u, 1, NO_EVENT, 6), layer);
+
+        let mut sum = Self::sram_op(0, 1, 6, NO_EVENT, 0);
+        sum.set(121, (4 << 24) | (u << 12) | u);
+        sum.set_halves(122, u, 1);
+        self.push(sum, layer);
+
+        let mut mean = Self::sram_op(0x80, 1, 0, NO_EVENT, 2);
+        mean.set_f32(17, 1. / x.ch as f32);
+        mean.set_f32(18, eps);
+        self.push(mean, layer);
+        if self.fast_rsqrt {
+            rsqrt::emit_fast(self, layer, eps);
+        } else {
+            rsqrt::emit(self, layer);
+        }
+
+        let mut broadcast = Self::sram_op(0x8080, u, 1, 0, 6);
+        broadcast.set(75, (1 << 24) | (u << 16) | x.ch as u32);
+        self.push(broadcast, layer);
+        self.mul_prefetched_quant(out, out.ch, inv, layer, None);
+        Ok(())
     }
 
     /// out = s * a (FP32).
     pub fn scale(&mut self, a: Tensor, s: f32, out: Tensor) -> Result<(), TargetError> {
         Self::check_f32(&[&a, &out], a.ch)?;
         Self::check_written(&[&out])?;
-        self.elementwise(0x80, &a, Second::None, s, None, &out);
+        self.elementwise(0x80, &a, Second::None, s, 1.0, None, &out);
         Ok(())
     }
 
     /// out = a op b (FP32). `b` must lie in the OUTPUT region.
     pub fn binary(&mut self, op: Binary, a: Tensor, b: Tensor, out: Tensor) -> Result<(), TargetError> {
+        self.binary_scaled(op, a, 1.0, b, 1.0, out)
+    }
+
+    /// out = (sa * a) op (sb * b) (FP32).
+    pub fn binary_scaled(&mut self, op: Binary, a: Tensor, sa: f32, b: Tensor, sb: f32, out: Tensor) -> Result<(), TargetError> {
         Self::check_f32(&[&a, &b, &out], a.ch)?;
         Self::check_written(&[&b, &out])?;
-        self.elementwise(op.bits() | 0x80, &a, Second::Tensor(&b), 1.0, None, &out);
+        if !sa.is_finite() || !sb.is_finite() {
+            return Err(TargetError::Invalid("non-finite binary scale".into()));
+        }
+        self.elementwise(op.bits() | 0x80, &a, Second::Tensor(&b), sa, sb, None, &out);
         Ok(())
     }
 
@@ -655,7 +1197,7 @@ impl GraphBuilder {
             return Err(TargetError::Invalid(format!("constant of {} values for {} channels", c.len(), a.ch)));
         }
         let at = self.constant(c);
-        self.elementwise(Binary::Mul.bits() | 0x80, &a, Second::Weight(at), 1.0, None, &out);
+        self.elementwise(Binary::Mul.bits() | 0x80, &a, Second::Weight(at), 1.0, 1.0, None, &out);
         Ok(())
     }
 
@@ -664,17 +1206,121 @@ impl GraphBuilder {
         Self::check_f32(&[&a, &out], a.ch)?;
         Self::check_written(&[&out])?;
         pwl.check()?;
-        self.elementwise(0x1080, &a, Second::None, 1.0, Some(pwl), &out);
+        self.elementwise(0x1080, &a, Second::None, 1.0, 1.0, Some(pwl), &out);
+        Ok(())
+    }
+
+    /// out = pwl(a) * b (FP32), keeping pwl(a) in SRAM bank 6 and prefetching b into bank 4.
+    pub fn act_mul(&mut self, a: Tensor, pwl: &Pwl, b: Tensor, out: Tensor) -> Result<(), TargetError> {
+        Self::check_f32(&[&a, &b, &out], a.ch)?;
+        pwl.check()?;
+        let u = a.units();
+        let mut c = Command::default();
+        c.set(0, CLS_ELEMENTWISE);
+        c.set(1, 0x4040_2000); // OPAQUE
+        c.set(13, 0x1080);
+        c.set_f32(17, 1.0);
+        pwl.write(&mut c);
+        c.set(83, 1);
+        c.set_halves(85, u, u);
+        c.set_halves(86, u, 1);
+        Self::common(&mut c);
+        c.set_halves(94, LANES as u32, 0);
+        c.set(113, 0x2000_0000 | u);
+        c.set(114, u);
+        c.set(115, 1);
+        c.set(116, u);
+        c.set(118, 4); // OPAQUE
+        // Load a into bank 0 and prefetch b into bank 4 via second-operand DMA; write pwl(a) to bank 6.
+        c.set_halves(126, DMA_SECOND, u);
+        c.set(127, u);
+        c.set(128, b.at);
+        c.set(129, sram(4));
+        c.set_halves(134, DMA_INT8_IN, u);
+        c.set(135, u);
+        c.set(136, a.at);
+        c.set(137, u);
+        c.set(138, sram(0));
+        c.set_bytes(120, [0, NO_EVENT, 6, NO_EVENT]);
+        Self::second_block(&mut c, u);
+        let layer = self.next_layer();
+        self.push(c, layer);
+        self.mul_prefetched(out, layer);
+        Ok(())
+    }
+
+    /// out_i8 = clamp(round(pwl(a) * b * scale)) directly from SRAM without FP32 DRAM round-trip.
+    pub fn act_mul_quant(&mut self, a: Tensor, b: Tensor, pwl: &Pwl, scale: f32, out: Tensor) -> Result<(), TargetError> {
+        self.act_mul_quant_plane(a, b, pwl, scale, out, None)
+    }
+
+    /// As [`Self::act_mul_quant`], storing into plane `i` of `n` interleaved planes when `plane` is `Some((i, n))`.
+    pub fn act_mul_quant_plane(
+        &mut self,
+        a: Tensor,
+        b: Tensor,
+        pwl: &Pwl,
+        scale: f32,
+        out: Tensor,
+        plane: Option<(usize, usize)>,
+    ) -> Result<(), TargetError> {
+        Self::check_q(&[&a, &b], &out, plane)?;
+        if !scale.is_finite() {
+            return Err(TargetError::Invalid("act_mul_quant requires finite scale".into()));
+        }
+        pwl.check()?;
+        let (u, ch) = (a.units(), a.ch as u32);
+        let mut c = Command::default();
+        c.set(0, CLS_ELEMENTWISE);
+        c.set(1, 0x4040_2000);
+        c.set(13, 0x1080);
+        c.set_f32(17, 1.0);
+        pwl.write(&mut c);
+        c.set(83, 0x41);
+        c.set_halves(85, u, 4);
+        c.set_halves(86, u, 1);
+        c.set(87, 0x4_0001);
+        c.set_halves(88, 4, u);
+        c.set(89, 0x1_0004);
+        Self::common(&mut c);
+        c.set_halves(94, ch, ch);
+        c.set(95, 0x1_0001);
+        c.set(96, 1);
+        c.set_halves(97, ch, 1);
+        c.set(98, 0x1_0000);
+        c.set(101, 0x21);
+        c.set(113, 0x2000_0000);
+        c.set(114, u);
+        c.set(115, 1);
+        c.set(116, u);
+        c.set(118, 4);
+        c.set_halves(126, DMA_SECOND, u);
+        c.set(127, u);
+        c.set(128, b.at);
+        c.set(129, sram(4));
+        c.set_halves(134, DMA_INT8_IN, u);
+        c.set(135, u);
+        c.set(136, a.at);
+        c.set(137, u);
+        c.set(138, sram(0));
+        c.set_bytes(120, [0, NO_EVENT, 6, NO_EVENT]);
+        Self::second_block(&mut c, u);
+        let layer = self.next_layer();
+        self.push(c, layer);
+        self.mul_prefetched_quant(out, a.ch, scale, layer, plane);
         Ok(())
     }
 
     /// INT8 quantizer from FP32 DRAM operands: q = clamp(round(f(a, b) + off)) with f a binary
     /// operation or an activation table, then its store.
+    #[allow(clippy::too_many_arguments)]
     fn quantizer(
         &mut self,
         flags: u32,
         a: &Tensor,
         b: Option<&Tensor>,
+        sa: f32,
+        sb: f32,
         off: f32,
         pwl: Option<&Pwl>,
         (out, plane): (&Tensor, Option<(usize, usize)>),
@@ -687,7 +1333,7 @@ impl GraphBuilder {
         c.set(13, flags);
         c.set(14, 0x7F);
         c.set(15, 0xFFFF_FF80); // INT8 clamp 127 / -128
-        c.set_f32(17, 1.0);
+        c.set_f32(17, if b.is_some() { sb } else { sa });
         if let Some(p) = pwl {
             p.write(&mut c);
         }
@@ -696,7 +1342,7 @@ impl GraphBuilder {
         c.set_halves(86, u, 1);
         if b.is_some() {
             c.set_f32(19, off);
-            c.set_f32(21, 1.0);
+            c.set_f32(21, sa);
             c.set(87, 0x4_0001);
             c.set_halves(88, 4, u);
             c.set(89, 0x1_0004);
@@ -751,7 +1397,28 @@ impl GraphBuilder {
         plane: Option<(usize, usize)>,
     ) -> Result<(), TargetError> {
         Self::check_q(&[&a, &b], &out, plane)?;
-        self.quantizer(0x60_0088 | op.bits(), &a, Some(&b), off, None, (&out, plane));
+        self.quantizer(0x60_0088 | op.bits(), &a, Some(&b), 1.0, 1.0, off, None, (&out, plane));
+        Ok(())
+    }
+
+    /// out = clamp(round((sa * a) op (sb * b) + off)) as INT8, optionally strided into plane i of n.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_binary_scaled_plane(
+        &mut self,
+        op: Binary,
+        a: Tensor,
+        sa: f32,
+        b: Tensor,
+        sb: f32,
+        off: f32,
+        out: Tensor,
+        plane: Option<(usize, usize)>,
+    ) -> Result<(), TargetError> {
+        Self::check_q(&[&a, &b], &out, plane)?;
+        if !sa.is_finite() || !sb.is_finite() || !off.is_finite() {
+            return Err(TargetError::Invalid("non-finite quantizer scale".into()));
+        }
+        self.quantizer(0x60_0088 | op.bits(), &a, Some(&b), sa, sb, off, None, (&out, plane));
         Ok(())
     }
 
@@ -759,17 +1426,23 @@ impl GraphBuilder {
     pub fn quant_act(&mut self, a: Tensor, pwl: &Pwl, out: Tensor, plane: Option<(usize, usize)>) -> Result<(), TargetError> {
         Self::check_q(&[&a], &out, plane)?;
         pwl.check()?;
-        self.quantizer(0x60_1088, &a, None, 0.0, Some(pwl), (&out, plane));
+        self.quantizer(0x60_1088, &a, None, 1.0, 1.0, 0.0, Some(pwl), (&out, plane));
         Ok(())
     }
 
     /// out = s * a + off (INT8 to FP32).
     pub fn dequant(&mut self, a: Tensor, s: f32, off: f32, out: Tensor) -> Result<(), TargetError> {
-        if !a.int8 || out.int8 || a.ch != out.ch || a.input || out.input {
-            return Err(TargetError::Invalid(format!("dequantize {a:?} into {out:?}")));
+        self.dequant_plane(a, None, s, off, out)
+    }
+
+    /// out = s * a_plane + off (INT8 to FP32), optionally reading plane `i` of `n` interleaved planes.
+    pub fn dequant_plane(&mut self, a: Tensor, plane: Option<(usize, usize)>, s: f32, off: f32, out: Tensor) -> Result<(), TargetError> {
+        let want = plane.map_or(out.ch, |(i, n)| if i < n { n * out.ch } else { 0 });
+        if !a.int8 || out.int8 || a.ch != want || a.input || out.input {
+            return Err(TargetError::Invalid(format!("dequantize {a:?} (plane {plane:?}) into {out:?}")));
         }
         Self::check_f32(&[&out], out.ch)?;
-        let (q, u, ch) = (a.units(), out.units(), a.ch as u32);
+        let (q, u, ch) = (units(out.ch), out.units(), out.ch as u32);
         let mut c = Command::default();
         c.set(0, CLS_LINEAR);
         c.set(1, 0x2080_2000); // OPAQUE (no weights)
@@ -794,10 +1467,20 @@ impl GraphBuilder {
         c.set(119, 0x4000_0001); // OPAQUE
         c.set_bytes(120, [0, NO_EVENT, 1, NO_EVENT]);
         c.set(125, 1);
-        c.set_halves(134, DMA_INT8_IN, q);
-        c.set(135, q);
-        c.set(136, a.at);
-        c.set(137, q);
+        match plane {
+            None => {
+                c.set_halves(134, DMA_INT8_IN, q);
+                c.set(135, q);
+                c.set(136, a.at);
+                c.set(137, q);
+            }
+            Some((i, n)) => {
+                c.set_halves(134, 0xC000 | q, 1);
+                c.set(135, n as u32);
+                c.set(136, a.at + i as u32);
+                c.set(137, 1);
+            }
+        }
         c.set(138, sram(0));
         c.set(177, 0x8001_0000); // OPAQUE idle-PE marker
         c.set_halves(179, LANES as u32, 0);
@@ -819,16 +1502,20 @@ impl GraphBuilder {
             let (weight, _) = m1a_pack::pack(&mut self.cmds, &self.weight, &widths, true)?;
             self.weight = weight;
         }
-        for c in &mut self.cmds {
-            c.seal();
+        let rmap = encode(&mut self.cmds, true);
+        let output_bytes = self.top as usize * m1a::UNIT;
+        let regions =
+            crate::m1a_check::Regions { weight: self.weight.len() as u64, input: input_bytes as u64, output: output_bytes as u64 };
+        let issues = crate::m1a_check::check(&self.cmds, &regions);
+        if !issues.is_empty() {
+            return Err(TargetError::Invalid(issues.join("\n")));
         }
-        let rmap = encode(&mut self.cmds, false);
         let out = self.output;
         let memory = vec![
             MemRegion { name: "RMAP", size: rmap.len() },
             MemRegion { name: "WEIGHT", size: self.weight.len() },
             MemRegion { name: "INPUT", size: input_bytes },
-            MemRegion { name: "OUTPUT", size: self.top as usize * m1a::UNIT },
+            MemRegion { name: "OUTPUT", size: output_bytes },
             MemRegion { name: "TEMP", size: 0 },
         ];
         let rank2 = |ch: usize, bytes: usize, name_encoded, region| TensorLayout {
@@ -853,9 +1540,68 @@ impl GraphBuilder {
     }
 }
 
-/// A gated feed-forward block y = W2 (SiLU(W1 x) * (W3 x)) with two-plane INT8 inputs to both
-/// linear layers. The host passes [x_hi, k * r] (r = x - x_hi, x_hi on the grid of 1 / inv_x);
-/// the device splits the down-projection input the same way:
+/// Standalone `[1, D]` RMSNorm. Once the input has been prefetched the
+/// result may overwrite it, keeping the entire OUTPUT arena at 4D bytes.
+/// Untested on silicon as a standalone emitted graph (validated against reference command dumps and host replay).
+pub fn rmsnorm(gamma: &[f32], eps: f32) -> Result<NpuGraph, TargetError> {
+    rmsnorm_with_options(gamma, eps, false)
+}
+
+/// Standalone `[1, D]` RMSNorm with explicit `fast_rsqrt` control (4-command 1-table
+/// rsqrt when `true`, 6-command 3-table rsqrt when `false`).
+pub fn rmsnorm_with_options(gamma: &[f32], eps: f32, fast_rsqrt: bool) -> Result<NpuGraph, TargetError> {
+    let mut g = GraphBuilder::new(gamma.len());
+    g.set_fast_rsqrt(fast_rsqrt);
+    let out = g.output();
+    g.input_scaled(out.ch, 1., out)?;
+    g.rmsnorm(out, gamma, eps, out)?;
+    g.finish()
+}
+
+/// A single projection with an optional prefill width. The conversion and
+/// all K groups share one input and one externally visible output.
+pub fn compile_projection(spec: LinearSpec, seq: Option<usize>, data: &LinearData, chunks: usize) -> Result<NpuGraph, TargetError> {
+    let LinearSpec { k, n, flat_input } = spec;
+    let pixels = seq.unwrap_or(1);
+    let max_k = if seq.is_some() { 12288 } else { 32768 };
+    if !(1..=128).contains(&pixels)
+        || !(LANES..=65472).contains(&n)
+        || !n.is_multiple_of(LANES)
+        || !(LANES..=max_k).contains(&k)
+        || !k.is_multiple_of(LANES)
+    {
+        return unsupported(format!("projection K={k}, N={n}, S={pixels} (aligned widths required)"));
+    }
+    let mut g = GraphBuilder::new(pixels * n);
+    let x = g.alloc_i8(pixels * k)?;
+    g.prefill = seq.is_some();
+    // Prefill reference graphs number the conversion and convolution 1 and 3.
+    if g.prefill {
+        g.next_layer();
+    }
+    g.input_pixels(k, pixels, data.inv, data.off, x)?;
+    if g.prefill {
+        g.next_layer();
+    }
+    g.linear_ksplit(x, pixels, data.q, data.scale, data.bias, g.output(), chunks)?;
+    let mut graph = g.finish()?;
+    if seq.is_some() || !flat_input {
+        graph.input.shape_encoded = vec![1, 1, pixels, k];
+        graph.input.transpose = Some("CHANNEL_FIRST_TO_LAST");
+        graph.output.shape_encoded = vec![1, 1, pixels, n];
+        graph.output.transpose = Some("CHANNEL_LAST_TO_FIRST");
+    }
+    graph.output.name_encoded = if seq.is_some() || flat_input { "%9" } else { "%7" };
+    if n == LANES {
+        graph.output.align_unit = 16;
+    }
+    Ok(graph)
+}
+
+/// A gated feed-forward block with two INT8 planes at W2. W13 takes two
+/// planes (host or device split) or a single quantized vector. For two
+/// pixels a shared bias contributes b_eff + b_eff/k, so we pack
+/// b_eff = b/(1 + 1/k). One-pixel W13 takes the supplied bias unchanged.
 ///
 /// ```text
 /// [x_hi | k r] --convert(inv_x)--> INT8 planes --W13, 2 px--> [g u]_hi, [g u]_lo
@@ -869,23 +1615,28 @@ pub struct TwoPlaneFfn<'a> {
     pub f: usize,
     pub k: f32,
     pub inv_x: f32,
+    /// Input offset for a one-plane W13 (zero for symmetric quantization).
+    pub off_x: f32,
     /// [2f x d]: gate rows, then up rows; per-row scales (up rows already multiplied by inv_p)
     pub q13: &'a [i8],
     pub s13: &'a [f32],
+    /// Optional gate/up biases in the same units as the scaled W13 outputs.
+    pub b13: Option<&'a [f32]>,
     /// [d x f] and per-row scales (with 1 / inv_p)
     pub q2: &'a [i8],
     pub s2: &'a [f32],
-    /// Optional per-row biases of the two linear layers (prefix B; every plane adds them, so a
-    /// bias b on the combined output is stored as b k / (k + 1)); `None` stores zeros.
-    pub b13: Option<&'a [f32]>,
     pub b2: Option<&'a [f32]>,
-    pub silu: &'a Pwl,
+    /// Number of K groups for W2. Use auto_k_split(f) for automatic selection.
+    pub down_k_split: usize,
+    /// Gate activation, SiLU for LFM and GeLU for Gemma.
+    pub silu: &'a dyn Activation,
     /// Split x into its two planes on the device (graph input [1, d]); otherwise the host passes
     /// [x_hi, k r] ([1, 2d]).
     pub device_split: bool,
-    /// Cut the down projection's input into this many slices (see [`GraphBuilder::linear_split`]);
-    /// 0 or 1 keeps one linear layer.
-    pub down_split: usize,
+    /// Convert one FP32 vector with (inv_x, off_x), skipping the W13 plane combine.
+    pub one_plane_in: bool,
+    /// Quantize the SwiGLU product to a single INT8 plane, skipping split_planes and W2 combine.
+    pub one_plane_down: bool,
     /// Weight widths of the gate/up and down projections: 8 for INT8, or 6, 4, 2 for packed
     /// weights (q13 and q2 must then lie on that width's grid).
     pub wbits: [u8; 2],
@@ -909,83 +1660,90 @@ pub fn two_plane_ffn(m: &TwoPlaneFfn) -> Result<NpuGraph, TargetError> {
     two_plane_ffn_until(m, FfnStage::Out)
 }
 
+/// Split an FP32 tensor in quantization units into planes `(hi_idx, hi_idx + 1)` of `total`
+/// interleaved planes without freeing `x`.
+fn split_planes_into(g: &mut GraphBuilder, x: Tensor, k: f32, planes: Tensor, hi_idx: usize, total: usize) -> Result<(), TargetError> {
+    let identity = Pwl::linear(1.0);
+    g.quant_act(x, &identity, planes, Some((hi_idx, total)))?;
+    let hi = g.alloc_i8(x.ch)?;
+    g.quant_act(x, &identity, hi, None)?;
+    let residual = g.alloc_f32(x.ch)?;
+    g.dequant(hi, -1.0, 0.0, residual)?;
+    g.free(hi)?;
+    g.quant_binary_scaled_plane(Binary::Add, x, k, residual, k, 0.0, planes, Some((hi_idx + 1, total)))?;
+    g.free(residual)
+}
+
+/// Split an FP32 tensor in quantization units, consuming its scratch space.
+/// Both high-plane quantizers read the same stored product through the
+/// identity table. Dequantization needs a separate contiguous INT8 copy.
+fn split_planes(g: &mut GraphBuilder, x: Tensor, k: f32, planes: Tensor) -> Result<(), TargetError> {
+    split_planes_into(g, x, k, planes, 0, 2)?;
+    g.free(x)
+}
+
+fn plane_bias(bias: Option<&[f32]>, n: usize, pixels: usize, k: f32) -> Vec<f32> {
+    let divisor = if pixels == 2 { 1.0 + 1.0 / k } else { 1.0 };
+    bias.map_or_else(|| vec![0.0; n], |b| b.iter().map(|&x| x / divisor).collect())
+}
+
+/// The scale and add commands each read their operands into SRAM before
+/// the following store. The low row can therefore be scaled in place and
+/// the sum may replace the high row.
+fn combine(g: &mut GraphBuilder, pair: Tensor, k: f32, dst: Tensor) -> Result<(), TargetError> {
+    g.binary_scaled(Binary::Add, pair.row(0, 2), 1.0, pair.row(1, 2), 1.0 / k, dst)
+}
+
+fn check_ffn(m: &TwoPlaneFfn) -> Result<(), TargetError> {
+    let (d, f) = (m.d, m.f);
+    if m.device_split && m.one_plane_in {
+        return Err(TargetError::Invalid("device_split and one_plane_in are mutually exclusive".into()));
+    }
+    if !m.k.is_finite() || m.k <= 0.0 || !m.inv_x.is_finite() || !m.off_x.is_finite() {
+        return Err(TargetError::Invalid("expected finite FFN constants and positive k".into()));
+    }
+    if !(LANES..=32768).contains(&d)
+        || !(LANES..=32736).contains(&f)
+        || !d.is_multiple_of(LANES)
+        || !f.is_multiple_of(LANES)
+        || m.q13.len() != 2 * f * d
+        || m.s13.len() != 2 * f
+        || m.q2.len() != d * f
+        || m.s2.len() != d
+        || m.b13.is_some_and(|b| b.len() != 2 * f)
+        || m.b2.is_some_and(|b| b.len() != d)
+    {
+        return Err(TargetError::Invalid(format!("two-plane FFN tensors do not match aligned d={d}, f={f}")));
+    }
+    Ok(())
+}
+
 pub fn two_plane_ffn_until(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, TargetError> {
     use FfnStage::*;
+    check_ffn(m)?;
     let (d, f) = (m.d, m.f);
-    if m.q13.len() != 2 * f * d || m.s13.len() != 2 * f || m.q2.len() != d * f || m.s2.len() != d {
-        return Err(TargetError::Invalid(format!("two-plane FFN tensors do not match d={d}, f={f}")));
-    }
+    let pixels = if m.one_plane_in { 1 } else { 2 };
     let out_ch = match stop {
-        XPlanes => 2 * d,
-        GateUp => 4 * f,
+        XPlanes => pixels * d,
+        GateUp => pixels * 2 * f,
         Combined | Planes => 2 * f,
         Silu | Product => f,
         Down => 2 * d,
         Out => d,
     };
     let mut g = GraphBuilder::new(out_ch);
-    // the stage's result goes to the graph output, earlier ones to fresh tensors
-    let dst = |g: &mut GraphBuilder, s: FfnStage, ch: usize| if s == stop { Ok(g.output()) } else { g.alloc_f32(ch) };
-    let xin = g.alloc_i8(2 * d)?;
+    let out = g.output();
+    let xin = g.alloc_i8(pixels * d)?;
     if m.device_split {
-        // xs = inv_x x; q_hi = round(xs); q_lo = round(k (xs - q_hi)), interleaved every 64 channels
         let xs = g.alloc_f32(d)?;
         g.input_scaled(d, m.inv_x, xs)?;
         split_planes(&mut g, xs, m.k, xin)?;
-        if stop == XPlanes {
-            let out = g.output();
-            g.dequant(xin, 1.0, 0.0, out)?;
-            return g.finish();
-        }
+    } else if m.one_plane_in {
+        g.input_flat(d, m.inv_x, m.off_x, xin)?;
     } else {
         g.input_pixels(d, 2, m.inv_x, 0.0, xin)?;
     }
-    let gu2 = dst(&mut g, GateUp, 4 * f)?;
-    let zero13 = vec![0.0; 2 * f];
-    g.weight_bits(m.wbits[0])?;
-    g.linear(xin, 2, m.q13, m.s13, m.b13.unwrap_or(&zero13), gu2)?;
-    g.weight_bits(8)?;
-    if stop == GateUp {
-        return g.finish();
-    }
-    let lo = g.alloc_f32(2 * f)?;
-    g.scale(gu2.row(1, 2), 1.0 / m.k, lo)?;
-    let gu = dst(&mut g, Combined, 2 * f)?;
-    g.binary(Binary::Add, gu2.row(0, 2), lo, gu)?;
-    if stop == Combined {
-        return g.finish();
-    }
-    let (gate, up) = (gu.slice(0, f), gu.slice(f, f));
-    let sg = dst(&mut g, Silu, f)?;
-    g.act(gate, m.silu, sg)?;
-    if stop == Silu {
-        return g.finish();
-    }
-    let p = dst(&mut g, Product, f)?;
-    g.binary(Binary::Mul, sg, up, p)?;
-    if stop == Product {
-        return g.finish();
-    }
-    // the down projection reads its two planes interleaved every 64 channels
-    let planes = g.alloc_i8(2 * f)?;
-    split_product(&mut g, (sg, up), p, m.k, planes)?;
-    if stop == Planes {
-        let out = g.output();
-        g.dequant(planes, 1.0, 0.0, out)?;
-        return g.finish();
-    }
-    let y2 = dst(&mut g, Down, 2 * d)?;
-    let zero2 = vec![0.0; d];
-    g.weight_bits(m.wbits[1])?;
-    g.linear_split(planes, 2, (m.q2, m.s2, m.b2.unwrap_or(&zero2)), y2, m.down_split)?;
-    g.weight_bits(8)?;
-    if stop == Down {
-        return g.finish();
-    }
-    let ylo = g.alloc_f32(d)?;
-    g.scale(y2.row(1, 2), 1.0 / m.k, ylo)?;
-    let out = g.output();
-    g.binary(Binary::Add, y2.row(0, 2), ylo, out)?;
+    two_plane_ffn_body(&mut g, m, xin, m.one_plane_in, out, stop)?;
     g.finish()
 }
 
@@ -1107,8 +1865,7 @@ pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, chunk: usize, stop: FfnS
         *off += t.units();
         t
     };
-    let zero13 = vec![0.0; 2 * f];
-    let b13 = m.b13.unwrap_or(&zero13);
+    let b13 = plane_bias(m.b13, 2 * f, 2, m.k);
     let inv_k = 1.0 / m.k;
     let px = (0, 2 * rows);
     for c0 in (0..f).step_by(chunk) {
@@ -1140,7 +1897,7 @@ pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, chunk: usize, stop: FfnS
             g.binary(Binary::Add, g2.slice(from, ch), t1, t2)?;
             g.scale(u2.slice(ac + from, ch), inv_k, t1)?;
             g.binary(Binary::Add, u2.slice(from, ch), t1, t3)?;
-            g.act(t2, m.silu, t1)?;
+            m.silu.emit(&mut g, t2, t1)?;
             g.binary(Binary::Mul, t1, t3, pc)?;
             if stop != Product {
                 for (at, n) in chunks_of(ch, QUANT_CHUNK) {
@@ -1158,8 +1915,8 @@ pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, chunk: usize, stop: FfnS
         g.convert_rows(p, rows, (1.0, 0.0), qc, 0)?;
         g.convert_rows(r, rows, (m.k, 0.0), qc, rows)?;
     }
-    let zero2 = vec![0.0; d];
-    let w2 = (m.q2, m.s2, m.b2.unwrap_or(&zero2));
+    let b2 = plane_bias(m.b2, d, 2, m.k);
+    let w2 = (m.q2, m.s2, &b2[..]);
     let mut off = 0;
     let lo = if stop == Down { out.slice(n, n) } else { carve(&mut off, n, false) };
     let hi = if stop == Down { out.slice(0, n) } else { out };
@@ -1169,6 +1926,7 @@ pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, chunk: usize, stop: FfnS
         g.linear_rows(q, (0, rows), w2, hi)?;
         g.linear_rows(q, (rows, rows), w2, lo)?;
     }
+    g.weight_bits(8)?;
     if stop == Down {
         return g.finish();
     }
@@ -1181,18 +1939,300 @@ pub fn two_plane_ffn_rows(m: &TwoPlaneFfn, rows: usize, chunk: usize, stop: FfnS
     g.finish()
 }
 
-/// Planes 0 and 1 of `planes` (interleaved every 64 channels): q_hi = round(xs) and
-/// q_lo = round(k (xs - q_hi)) of an FP32 tensor in quantization steps.
-fn split_planes(g: &mut GraphBuilder, xs: Tensor, k: f32, planes: Tensor) -> Result<(), TargetError> {
-    let d = xs.ch;
-    g.quant_act(xs, &Pwl::linear(1.0), planes, Some((0, 2)))?;
-    let xh = g.alloc_i8(d)?;
-    g.quant_act(xs, &Pwl::linear(1.0), xh, None)?;
-    let dx = g.alloc_f32(d)?;
-    g.dequant(xh, -1.0, 0.0, dx)?;
-    let rx = g.alloc_f32(d)?;
-    g.binary(Binary::Add, xs, dx, rx)?;
-    g.quant_act(rx, &Pwl::linear(k), planes, Some((1, 2)))
+/// Batched prefill gated feed-forward block `[1, D, 1, S] -> [1, D, 1, S]`, keeping the
+/// `2F` gate/up and `F` SwiGLU intermediates on-device so only `D` floats cross PCIe per token.
+///
+/// With `two_plane_down = false`, `seq` may be `1..=128` (single-plane W2, one weight pass).
+/// With `two_plane_down = true`, `seq` may be `1..=64` (two-plane 15-bit W2 matching decode).
+/// Batched prefill FFN (`[1, D, 1, S] -> [1, D, 1, S]`).
+/// Untested on silicon (no per-graph silicon parity record; validated by `m1a_check` and host replay only).
+pub fn prefill_ffn(m: &TwoPlaneFfn, seq: usize, two_plane_down: bool) -> Result<NpuGraph, TargetError> {
+    check_ffn(m)?;
+    let (d, f) = (m.d, m.f);
+    let max_seq = if two_plane_down { 64 } else { 128 };
+    if !(1..=max_seq).contains(&seq) || d > 12288 || f > 12288 {
+        return unsupported(format!("prefill FFN d={d}, f={f}, seq={seq}, two_plane_down={two_plane_down}"));
+    }
+    let mut g = GraphBuilder::new(seq * d);
+    g.prefill = true;
+    let xin = g.alloc_i8(seq * d)?;
+    g.input_pixels(d, seq, m.inv_x, m.off_x, xin)?;
+    let raw = g.alloc_f32(seq * 2 * f)?;
+    let b13 = plane_bias(m.b13, 2 * f, 1, m.k);
+    g.linear(xin, seq, m.q13, m.s13, &b13, raw)?;
+    g.free(xin)?;
+    if two_plane_down {
+        let p_i8 = g.alloc_i8(2 * seq * f)?;
+        for r in 0..seq {
+            let gate = raw.slice(r * 2 * f, f);
+            let up = raw.slice(r * 2 * f + f, f);
+            m.silu.emit_mul(&mut g, gate, up, gate)?;
+            split_planes_into(&mut g, gate, m.k, p_i8, 2 * r, 2 * seq)?;
+        }
+        g.free(raw)?;
+        let y2 = g.alloc_f32(2 * seq * d)?;
+        let b2 = plane_bias(m.b2, d, 2, m.k);
+        g.linear_ksplit(p_i8, 2 * seq, m.q2, m.s2, &b2, y2, m.down_k_split)?;
+        g.free(p_i8)?;
+        let out = g.output();
+        for r in 0..seq {
+            let hi = y2.slice(2 * r * d, d);
+            let lo = y2.slice((2 * r + 1) * d, d);
+            g.scale(lo, 1.0 / m.k, lo)?;
+            g.binary(Binary::Add, hi, lo, out.slice(r * d, d))?;
+        }
+        g.free(y2)?;
+    } else {
+        let p_i8 = g.alloc_i8(seq * f)?;
+        for r in 0..seq {
+            let gate = raw.slice(r * 2 * f, f);
+            let up = raw.slice(r * 2 * f + f, f);
+            m.silu.emit_mul_quant_plane(&mut g, gate, up, 1.0, p_i8, Some((r, seq)))?;
+        }
+        g.free(raw)?;
+        let b2 = plane_bias(m.b2, d, 1, m.k);
+        g.linear_ksplit(p_i8, seq, m.q2, m.s2, &b2, g.output(), m.down_k_split)?;
+        g.free(p_i8)?;
+    }
+    let mut graph = g.finish()?;
+    graph.input.shape_encoded = vec![1, 1, seq, d];
+    graph.input.transpose = Some("CHANNEL_FIRST_TO_LAST");
+    graph.output.shape_encoded = vec![1, 1, seq, d];
+    graph.output.transpose = Some("CHANNEL_LAST_TO_FIRST");
+    graph.output.name_encoded = "%9";
+    if d == LANES {
+        graph.output.align_unit = 16;
+    }
+    Ok(graph)
+}
+
+/// Consume the quantized input and emit into an existing graph. The
+/// standalone FFN and the layer graph share every projection and split.
+fn two_plane_ffn_body(
+    g: &mut GraphBuilder,
+    m: &TwoPlaneFfn,
+    xin: Tensor,
+    one_plane_x: bool,
+    out: Tensor,
+    stop: FfnStage,
+) -> Result<(), TargetError> {
+    use FfnStage::*;
+    let (d, f) = (m.d, m.f);
+    let pixels = if one_plane_x { 1 } else { 2 };
+    if stop == XPlanes {
+        g.dequant(xin, 1.0, 0.0, out)?;
+        return g.free(xin);
+    }
+
+    let direct = stop == GateUp || (stop == Combined && one_plane_x);
+    let raw = if direct { out } else { g.alloc_f32(pixels * 2 * f)? };
+    let b13 = plane_bias(m.b13, 2 * f, pixels, m.k);
+    g.weight_bits(m.wbits[0])?;
+    g.linear(xin, pixels, m.q13, m.s13, &b13, raw)?;
+    g.weight_bits(8)?;
+    g.free(xin)?;
+    if direct {
+        return Ok(());
+    }
+    let gu = if one_plane_x {
+        raw
+    } else {
+        let dst = if stop == Combined { out } else { raw.row(0, 2) };
+        combine(g, raw, m.k, dst)?;
+        if stop == Combined {
+            return g.free(raw);
+        }
+        g.keep_prefix(raw, 2 * f)
+    };
+    let (gate, up) = (gu.slice(0, f), gu.slice(f, f));
+    if stop == Silu {
+        m.silu.emit(g, gate, out)?;
+        return g.free(gu);
+    }
+    if m.one_plane_down && stop != Product {
+        let q = g.alloc_i8(f)?;
+        m.silu.emit_mul_quant(g, gate, up, 1.0, q)?;
+        g.free(gu)?;
+        if stop == Planes {
+            g.dequant(q, 1.0, 0.0, out)?;
+            return g.free(q);
+        }
+        let b2 = plane_bias(m.b2, d, 1, 1.0);
+        g.weight_bits(m.wbits[1])?;
+        g.linear_ksplit(q, 1, m.q2, m.s2, &b2, out, m.down_k_split)?;
+        g.weight_bits(8)?;
+        return g.free(q);
+    }
+    m.silu.emit_mul(g, gate, up, if stop == Product { out } else { gate })?;
+    if stop == Product {
+        return g.free(gu);
+    }
+    let p = g.keep_prefix(gu, f);
+    let planes = g.alloc_i8(2 * f)?;
+    split_planes(g, p, m.k, planes)?;
+    if stop == Planes {
+        g.dequant(planes, 1.0, 0.0, out)?;
+        return g.free(planes);
+    }
+    let y2 = if stop == Down { out } else { g.alloc_f32(2 * d)? };
+    let b2 = plane_bias(m.b2, d, 2, m.k);
+    g.weight_bits(m.wbits[1])?;
+    g.linear_ksplit(planes, 2, m.q2, m.s2, &b2, y2, m.down_k_split)?;
+    g.weight_bits(8)?;
+    g.free(planes)?;
+    if stop == Out {
+        combine(g, y2, m.k, out)?;
+        g.free(y2)?;
+    }
+    Ok(())
+}
+
+/// An INT8 matrix in row-major order, one scale and optional bias per
+/// output. The activation multiplier is folded inversely into the scales.
+/// Only the single-plane input conversion accepts an additive offset.
+#[derive(Clone, Copy)]
+pub struct Projection<'a> {
+    pub q: &'a [i8],
+    pub s: &'a [f32],
+    pub b: Option<&'a [f32]>,
+    pub inv: f32,
+    pub off: f32,
+}
+
+impl Projection<'_> {
+    fn check(self, input: usize, output: usize, allow_offset: bool) -> Result<(), TargetError> {
+        if !(LANES..=32768).contains(&input)
+            || !input.is_multiple_of(LANES)
+            || !(LANES..=32768).contains(&output)
+            || !output.is_multiple_of(LANES)
+            || self.q.len() != input * output
+            || self.s.len() != output
+            || self.b.is_some_and(|b| b.len() != output)
+            || !self.inv.is_finite()
+            || self.inv <= 0.
+            || !self.off.is_finite()
+            || (!allow_offset && self.off != 0.)
+            || self.s.iter().chain(self.b.unwrap_or_default()).any(|x| !x.is_finite())
+        {
+            return Err(TargetError::Invalid(format!(
+                "expected aligned projection [{output},{input}] with finite row parameters and positive inv"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Project the leading INPUT slice. Only this conversion accepts an offset.
+    fn project_input(self, g: &mut GraphBuilder, ch: usize, k: f32, one: bool, out: Tensor) -> Result<(), TargetError> {
+        if one {
+            let x = g.alloc_i8(ch)?;
+            g.input_flat_slice(0, ch, self.inv, self.off, x)?;
+            let b = plane_bias(self.b, out.ch, 1, k);
+            g.linear(x, 1, self.q, self.s, &b, out)?;
+            g.free(x)
+        } else {
+            let x = g.alloc_f32(ch)?;
+            g.input_copy_slice(0, ch, self.inv, x)?;
+            self.two_plane(g, x, 1., k, out)
+        }
+    }
+
+    /// Consume an FP32 scratch allocation. Internal quantizers have no offset.
+    fn project(self, g: &mut GraphBuilder, x: Tensor, k: f32, one: bool, out: Tensor) -> Result<(), TargetError> {
+        if !one {
+            return self.two_plane(g, x, self.inv, k, out);
+        }
+        let q = quantize_one_plane(g, x, self.inv)?;
+        let b = plane_bias(self.b, out.ch, 1, 1.0);
+        g.linear(q, 1, self.q, self.s, &b, out)?;
+        g.free(q)
+    }
+
+    /// Consume an FP32 scratch allocation. The two pixels share weights
+    /// and bias, then combine directly into the requested output slice.
+    fn two_plane(self, g: &mut GraphBuilder, x: Tensor, inv: f32, k: f32, out: Tensor) -> Result<(), TargetError> {
+        let planes = scaled_planes(g, x, inv, k)?;
+        let pair = g.alloc_f32(2 * out.ch)?;
+        let b = plane_bias(self.b, out.ch, 2, k);
+        g.linear(planes, 2, self.q, self.s, &b, pair)?;
+        g.free(planes)?;
+        combine(g, pair, k, out)?;
+        g.free(pair)
+    }
+}
+
+fn quantize_one_plane(g: &mut GraphBuilder, x: Tensor, inv: f32) -> Result<Tensor, TargetError> {
+    let q = g.alloc_i8(x.ch)?;
+    g.quant_act(x, &Pwl::linear(inv), q, None)?;
+    g.free(x)?;
+    Ok(q)
+}
+
+fn scaled_planes(g: &mut GraphBuilder, x: Tensor, inv: f32, k: f32) -> Result<Tensor, TargetError> {
+    if inv != 1. {
+        g.scale(x, inv, x)?;
+    }
+    let planes = g.alloc_i8(2 * x.ch)?;
+    split_planes(g, x, k, planes)?;
+    Ok(planes)
+}
+
+/// Check the common decode block and return the width preceding the residual.
+fn check_layer(ffn: &TwoPlaneFfn, next: Option<(&[f32], Projection)>) -> Result<usize, TargetError> {
+    check_ffn(ffn)?;
+    if !ffn.device_split || ffn.one_plane_in || ffn.off_x != 0. || ffn.inv_x <= 0. {
+        return Err(TargetError::Invalid("expected a symmetric device-split FFN with positive inv_x".into()));
+    }
+    if let Some((_, proj)) = next {
+        proj.check(ffn.d, proj.s.len(), false)?;
+        Ok(proj.s.len())
+    } else {
+        Ok(0)
+    }
+}
+
+/// Consume the normalized scratch vector. Only the gate/up projection
+/// can use one plane. The product always goes through the two-plane split.
+fn layer_ffn(g: &mut GraphBuilder, m: &TwoPlaneFfn, norm: Tensor, one: bool, probe: bool) -> Result<Tensor, TargetError> {
+    let x = if one { quantize_one_plane(g, norm, m.inv_x)? } else { scaled_planes(g, norm, m.inv_x, m.k)? };
+    let out = if probe { g.output() } else { g.alloc_f32(m.d)? };
+    two_plane_ffn_body(g, m, x, one, out, FfnStage::Out)?;
+    Ok(out)
+}
+
+/// The residual already occupies its final output slot. Only a following
+/// projection needs a separate normalized copy, as both values are returned.
+fn finish_layer(
+    mut g: GraphBuilder,
+    residual: Tensor,
+    next: Option<(&[f32], Projection)>,
+    final_norm_gamma: Option<&[f32]>,
+    eps: f32,
+    k: f32,
+    one_norm: bool,
+) -> Result<NpuGraph, TargetError> {
+    if let Some((gamma, proj)) = next {
+        let dst = g.output().slice(0, proj.s.len());
+        if one_norm {
+            let q = g.alloc_i8(residual.ch)?;
+            g.rmsnorm_quant(residual, gamma, eps, proj.inv, q)?;
+            let b = plane_bias(proj.b, dst.ch, 1, 1.0);
+            g.linear(q, 1, proj.q, proj.s, &b, dst)?;
+            g.free(q)?;
+        } else {
+            let norm = g.alloc_f32(residual.ch)?;
+            if proj.inv != 1. {
+                let scaled: Vec<f32> = gamma.iter().map(|&v| v * proj.inv).collect();
+                g.rmsnorm(residual, &scaled, eps, norm)?;
+                Projection { inv: 1., ..proj }.project(&mut g, norm, k, false, dst)?;
+            } else {
+                g.rmsnorm(residual, gamma, eps, norm)?;
+                proj.project(&mut g, norm, k, false, dst)?;
+            }
+        }
+    } else if let Some(gamma) = final_norm_gamma {
+        g.rmsnorm(residual, gamma, eps, residual)?;
+    }
+    g.finish()
 }
 
 /// As [`split_planes`] for a product p = a * b already computed: the quantizers multiply a and b
@@ -1343,8 +2383,937 @@ pub fn two_plane_short_conv_until(m: &TwoPlaneShortConv, stop: ConvStage) -> Res
     let y2 = g.alloc_f32(2 * d)?;
     g.weight_bits(m.wbits[1])?;
     g.linear(planes, 2, m.q_out, m.s_out, &vec![0.0; d], y2)?;
+    g.weight_bits(8)?;
     let y = g.output().slice(0, d);
     combine_planes(&mut g, y2, m.k, y)?;
+    g.finish()
+}
+
+/// A decode layer between two host attention calls. Without o_proj the
+/// input consists of h1 alone. Without qkv_next return normalized or raw h2.
+/// Untested on silicon (no per-graph silicon parity record; validated by `m1a_check` and host replay only).
+pub struct MegaLayer<'a> {
+    pub o_proj: Option<Projection<'a>>,
+    pub one_plane_in: bool,
+    /// Use single-plane INT8 after RMSNorm (gate_up and next_qkv); down_proj stays two-plane.
+    pub one_plane_norm: bool,
+    pub post_op_norm_gamma: Option<&'a [f32]>,
+    pub post_norm_gamma: &'a [f32],
+    /// Device-split W13 and W2. Its k is shared by all projections.
+    pub ffn: TwoPlaneFfn<'a>,
+    pub post_ffn_norm_gamma: Option<&'a [f32]>,
+    pub eps: f32,
+    pub qkv_next: Option<(&'a [f32], Projection<'a>)>,
+    pub final_norm_gamma: Option<&'a [f32]>,
+    /// Use the 4-command 1-table rsqrt inside RMSNorm (default `false`).
+    pub fast_rsqrt: bool,
+    /// Fuse residual add + RMSNorm + INT8 quant in SRAM when `one_plane_norm` is set (default `false`).
+    pub fuse_add_rms: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MegaStage {
+    O,
+    H1,
+    N1,
+    Ffn,
+    H2,
+    N2,
+    Out,
+    /// First half of a device-chained split mega layer: O + H1 + PostNorm + W13 + SiLU*up -> [p, h1].
+    SplitA,
+    /// Second half of a device-chained split mega layer: [p, h1] -> Down + H2 + NextNorm + NextQKV (or FinalNorm).
+    SplitB,
+}
+
+pub fn mega(m: &MegaLayer) -> Result<NpuGraph, TargetError> {
+    mega_until(m, MegaStage::Out)
+}
+
+pub fn mega_until(m: &MegaLayer, stop: MegaStage) -> Result<NpuGraph, TargetError> {
+    use MegaStage::*;
+    let next_width = check_layer(&m.ffn, m.qkv_next)?;
+    if stop == SplitA {
+        return mega_split_a(m);
+    }
+    if stop == SplitB {
+        return mega_split_b(m, next_width);
+    }
+    let (d, k) = (m.ffn.d, m.ffn.k);
+    let q = if let Some(o) = m.o_proj {
+        let q = o.q.len() / d;
+        o.check(q, d, m.one_plane_in)?;
+        q
+    } else {
+        if stop == O || m.one_plane_in {
+            return Err(TargetError::Invalid("the o stage and one_plane_in require o_proj".into()));
+        }
+        0
+    };
+    let qkv = if stop == Out { next_width } else { 0 };
+    let mut g = GraphBuilder::new(qkv + d);
+    g.set_fast_rsqrt(m.fast_rsqrt);
+    g.set_fuse_add_rms(m.fuse_add_rms);
+    g.set_total_input(q + d)?;
+    let out = g.output();
+
+    // The output's residual slot holds h1 across the FFN, then h2.
+    // Each add reads both operands into SRAM before replacing its input.
+    let residual = out.slice(qkv, d);
+    if let Some(o) = m.o_proj {
+        let proj = if stop == O { out } else { g.alloc_f32(d)? };
+        o.project_input(&mut g, q, k, m.one_plane_in, proj)?;
+        if stop == O {
+            return g.finish();
+        }
+        if let Some(gamma) = m.post_op_norm_gamma {
+            g.rmsnorm(proj, gamma, m.eps, proj)?;
+        }
+        if g.fuse_add_rms && stop != H1 && stop != N1 && m.one_plane_norm {
+            let q_in = g.alloc_i8(d)?;
+            let src = Tensor { at: (q / 16) as u32, ch: d, int8: false, input: true };
+            g.add_rmsnorm_quant(src, true, proj, residual, m.post_norm_gamma, m.eps, m.ffn.inv_x, q_in)?;
+            g.free(proj)?;
+            let out_ffn = if stop == Ffn { out } else { g.alloc_f32(d)? };
+            two_plane_ffn_body(&mut g, &m.ffn, q_in, true, out_ffn, FfnStage::Out)?;
+            if stop == Ffn {
+                return g.finish();
+            }
+            if let Some(gamma) = m.post_ffn_norm_gamma {
+                g.rmsnorm(out_ffn, gamma, m.eps, out_ffn)?;
+            }
+            if stop == Out
+                && m.post_ffn_norm_gamma.is_none()
+                && let Some((gamma, proj_qkv)) = m.qkv_next
+            {
+                let dst = g.output().slice(0, proj_qkv.s.len());
+                let q2 = g.alloc_i8(d)?;
+                g.add_rmsnorm_quant(residual, false, out_ffn, residual, gamma, m.eps, proj_qkv.inv, q2)?;
+                g.free(out_ffn)?;
+                let b = plane_bias(proj_qkv.b, dst.ch, 1, 1.0);
+                g.linear(q2, 1, proj_qkv.q, proj_qkv.s, &b, dst)?;
+                g.free(q2)?;
+                return g.finish();
+            }
+            g.binary(Binary::Add, residual, out_ffn, residual)?;
+            g.free(out_ffn)?;
+            if stop == H2 {
+                return g.finish();
+            }
+            if stop == N2 {
+                let gamma = m.qkv_next.map(|(gamma, _)| gamma).or(m.final_norm_gamma);
+                let gamma = gamma.ok_or_else(|| TargetError::Invalid("the n2 stage requires a next or final normalization".into()))?;
+                g.rmsnorm(residual, gamma, m.eps, out)?;
+                return g.finish();
+            }
+            return finish_layer(g, residual, m.qkv_next, m.final_norm_gamma, m.eps, k, m.one_plane_norm);
+        }
+        g.input_add_slice((q / 16) as u32, proj, residual)?;
+        g.free(proj)?;
+    } else {
+        g.input_copy_slice(0, d, 1., residual)?;
+    }
+    if stop == H1 {
+        return g.finish();
+    }
+    let ffn = if stop != N1 && m.one_plane_norm {
+        let q = g.alloc_i8(d)?;
+        g.rmsnorm_quant(residual, m.post_norm_gamma, m.eps, m.ffn.inv_x, q)?;
+        let out_ffn = if stop == Ffn { out } else { g.alloc_f32(d)? };
+        two_plane_ffn_body(&mut g, &m.ffn, q, true, out_ffn, FfnStage::Out)?;
+        out_ffn
+    } else {
+        let n1 = if stop == N1 { out } else { g.alloc_f32(d)? };
+        g.rmsnorm(residual, m.post_norm_gamma, m.eps, n1)?;
+        if stop == N1 {
+            return g.finish();
+        }
+        layer_ffn(&mut g, &m.ffn, n1, m.one_plane_norm, stop == Ffn)?
+    };
+    if stop == Ffn {
+        return g.finish();
+    }
+
+    if let Some(gamma) = m.post_ffn_norm_gamma {
+        g.rmsnorm(ffn, gamma, m.eps, ffn)?;
+    }
+    g.binary(Binary::Add, residual, ffn, residual)?;
+    g.free(ffn)?;
+    if stop == H2 {
+        return g.finish();
+    }
+    if stop == N2 {
+        let gamma = m.qkv_next.map(|(gamma, _)| gamma).or(m.final_norm_gamma);
+        let gamma = gamma.ok_or_else(|| TargetError::Invalid("the n2 stage requires a next or final normalization".into()))?;
+        g.rmsnorm(residual, gamma, m.eps, out)?;
+        return g.finish();
+    }
+    finish_layer(g, residual, m.qkv_next, m.final_norm_gamma, m.eps, k, m.one_plane_norm)
+}
+
+fn linear_wide(g: &mut GraphBuilder, x: Tensor, q: &[i8], s: &[f32], b: Option<&[f32]>, out: Tensor) -> Result<(), TargetError> {
+    let n = out.ch;
+    let d = x.ch;
+    if !n.is_multiple_of(LANES) || q.len() != n * d || s.len() != n || b.is_some_and(|bv| bv.len() != n) {
+        return Err(TargetError::Invalid(format!("expected aligned wide projection [{n},{d}]")));
+    }
+    let shards = n.div_ceil(65472);
+    let chunk = (n / LANES).div_ceil(shards) * LANES;
+    for row0 in (0..n).step_by(chunk) {
+        let m = (n - row0).min(chunk);
+        let q_sub = &q[row0 * d..(row0 + m) * d];
+        let s_sub = &s[row0..row0 + m];
+        let b_sub = plane_bias(b.map(|bv| &bv[row0..row0 + m]), m, 1, 1.0);
+        g.linear(x, 1, q_sub, s_sub, &b_sub, out.slice(row0, m))?;
+    }
+    Ok(())
+}
+
+/// Fuse the final transformer layer with final RMSNorm and the full LM head (split across
+/// `<= 65472`-row chunks sharing one quantized activation vector in DRAM) so decode finishes
+/// directly with `[vocab_pad]` logits and zero host round-trip before the LM head.
+/// Untested on silicon (no per-graph silicon parity record; validated by `m1a_check` and host replay only).
+pub fn mega_head(m: &MegaLayer, head_gamma: &[f32], head: Projection) -> Result<NpuGraph, TargetError> {
+    check_layer(&m.ffn, None)?;
+    if m.qkv_next.is_some() {
+        return Err(TargetError::Invalid("mega_head cannot also have qkv_next".into()));
+    }
+    let (d, k) = (m.ffn.d, m.ffn.k);
+    let vocab = head.s.len();
+    if head_gamma.len() != d || !vocab.is_multiple_of(LANES) || head.q.len() != vocab * d || !head.inv.is_finite() || head.inv <= 0. {
+        return Err(TargetError::Invalid(format!("invalid fused head [{vocab},{d}]")));
+    }
+    let q = if let Some(o) = m.o_proj {
+        let q = o.q.len() / d;
+        o.check(q, d, m.one_plane_in)?;
+        q
+    } else {
+        0
+    };
+    let mut g = GraphBuilder::new(vocab);
+    g.set_fast_rsqrt(m.fast_rsqrt);
+    g.set_total_input(q + d)?;
+    let residual = g.alloc_f32(d)?;
+    if let Some(o) = m.o_proj {
+        let proj = g.alloc_f32(d)?;
+        o.project_input(&mut g, q, k, m.one_plane_in, proj)?;
+        if let Some(gamma) = m.post_op_norm_gamma {
+            g.rmsnorm(proj, gamma, m.eps, proj)?;
+        }
+        g.input_add_slice((q / 16) as u32, proj, residual)?;
+        g.free(proj)?;
+    } else {
+        g.input_copy_slice(0, d, 1., residual)?;
+    }
+    let ffn = if m.one_plane_norm {
+        let qx = g.alloc_i8(d)?;
+        g.rmsnorm_quant(residual, m.post_norm_gamma, m.eps, m.ffn.inv_x, qx)?;
+        let out_ffn = g.alloc_f32(d)?;
+        two_plane_ffn_body(&mut g, &m.ffn, qx, true, out_ffn, FfnStage::Out)?;
+        out_ffn
+    } else {
+        let n1 = g.alloc_f32(d)?;
+        g.rmsnorm(residual, m.post_norm_gamma, m.eps, n1)?;
+        layer_ffn(&mut g, &m.ffn, n1, false, false)?
+    };
+    if let Some(gamma) = m.post_ffn_norm_gamma {
+        g.rmsnorm(ffn, gamma, m.eps, ffn)?;
+    }
+    g.binary(Binary::Add, residual, ffn, residual)?;
+    g.free(ffn)?;
+    let qh = g.alloc_i8(d)?;
+    g.rmsnorm_quant(residual, head_gamma, m.eps, head.inv, qh)?;
+    g.free(residual)?;
+    let out = g.output();
+    linear_wide(&mut g, qh, head.q, head.s, head.b, out)?;
+    g.free(qh)?;
+    g.finish()
+}
+
+fn mega_split_a(m: &MegaLayer) -> Result<NpuGraph, TargetError> {
+    let (d, f, k) = (m.ffn.d, m.ffn.f, m.ffn.k);
+    let q = if let Some(o) = m.o_proj {
+        let q = o.q.len() / d;
+        o.check(q, d, m.one_plane_in)?;
+        q
+    } else {
+        if m.one_plane_in {
+            return Err(TargetError::Invalid("one_plane_in requires o_proj".into()));
+        }
+        0
+    };
+    let mut g = GraphBuilder::new(f + d);
+    g.set_fast_rsqrt(m.fast_rsqrt);
+    g.set_total_input(q + d)?;
+    let out = g.output();
+    let p_out = out.slice(0, f);
+    let residual = out.slice(f, d);
+    if let Some(o) = m.o_proj {
+        let proj = g.alloc_f32(d)?;
+        o.project_input(&mut g, q, k, m.one_plane_in, proj)?;
+        if let Some(gamma) = m.post_op_norm_gamma {
+            g.rmsnorm(proj, gamma, m.eps, proj)?;
+        }
+        g.input_add_slice((q / 16) as u32, proj, residual)?;
+        g.free(proj)?;
+    } else {
+        g.input_copy_slice(0, d, 1., residual)?;
+    }
+    if m.one_plane_norm {
+        let xq = g.alloc_i8(d)?;
+        g.rmsnorm_quant(residual, m.post_norm_gamma, m.eps, m.ffn.inv_x, xq)?;
+        two_plane_ffn_body(&mut g, &m.ffn, xq, true, p_out, FfnStage::Product)?;
+    } else {
+        let n1 = g.alloc_f32(d)?;
+        g.rmsnorm(residual, m.post_norm_gamma, m.eps, n1)?;
+        let planes = g.alloc_i8(2 * d)?;
+        let scaled = g.alloc_f32(d)?;
+        g.scale(n1, m.ffn.inv_x, scaled)?;
+        g.free(n1)?;
+        split_planes(&mut g, scaled, k, planes)?;
+        two_plane_ffn_body(&mut g, &m.ffn, planes, false, p_out, FfnStage::Product)?;
+    }
+    g.finish()
+}
+
+fn mega_split_b(m: &MegaLayer, qkv: usize) -> Result<NpuGraph, TargetError> {
+    let (d, f, k) = (m.ffn.d, m.ffn.f, m.ffn.k);
+    let mut g = GraphBuilder::new(qkv + d);
+    g.set_fast_rsqrt(m.fast_rsqrt);
+    g.set_total_input(f + d)?;
+    let out = g.output();
+    let residual = out.slice(qkv, d);
+    let ffn = g.alloc_f32(d)?;
+    if m.ffn.one_plane_down {
+        let p_i8 = g.alloc_i8(f)?;
+        g.input_flat_slice(0, f, 1.0, 0.0, p_i8)?;
+        let b2 = plane_bias(m.ffn.b2, d, 1, 1.0);
+        g.linear_ksplit(p_i8, 1, m.ffn.q2, m.ffn.s2, &b2, ffn, m.ffn.down_k_split)?;
+        g.free(p_i8)?;
+    } else {
+        let p_f32 = g.alloc_f32(f)?;
+        g.input_copy_slice(0, f, 1.0, p_f32)?;
+        let planes = g.alloc_i8(2 * f)?;
+        split_planes(&mut g, p_f32, k, planes)?;
+        let y2 = g.alloc_f32(2 * d)?;
+        let b2 = plane_bias(m.ffn.b2, d, 2, k);
+        g.linear_ksplit(planes, 2, m.ffn.q2, m.ffn.s2, &b2, y2, m.ffn.down_k_split)?;
+        g.free(planes)?;
+        combine(&mut g, y2, k, ffn)?;
+        g.free(y2)?;
+    }
+    if let Some(gamma) = m.post_ffn_norm_gamma {
+        g.rmsnorm(ffn, gamma, m.eps, ffn)?;
+    }
+    g.input_add_slice((f / 16) as u32, ffn, residual)?;
+    g.free(ffn)?;
+    finish_layer(g, residual, m.qkv_next, m.final_norm_gamma, m.eps, k, m.one_plane_norm)
+}
+
+/// One ShortConv token. The host supplies the contribution of previous
+/// taps and receives B * x_in for its next ring-buffer update.
+/// Untested on silicon (no per-graph silicon parity record; validated by `m1a_check` and host replay only).
+pub struct ShortConv2<'a> {
+    pub in_proj: Projection<'a>,
+    pub out_proj: Projection<'a>,
+    pub k_last: &'a [f32],
+    pub k: f32,
+    pub one_plane_in: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortConvStage {
+    In,
+    Bx,
+    Conv,
+    Y,
+    Out,
+}
+
+pub fn shortconv2(m: &ShortConv2) -> Result<NpuGraph, TargetError> {
+    shortconv2_until(m, ShortConvStage::Out)
+}
+
+pub fn shortconv2_until(m: &ShortConv2, stop: ShortConvStage) -> Result<NpuGraph, TargetError> {
+    use ShortConvStage::*;
+    let d = m.k_last.len();
+    if !m.k.is_finite() || m.k <= 0. {
+        return Err(TargetError::Invalid("expected a finite positive plane multiplier k".into()));
+    }
+    m.in_proj.check(d, 3 * d, m.one_plane_in)?;
+    m.out_proj.check(d, d, false)?;
+    let mut g = GraphBuilder::new(match stop {
+        In => 3 * d,
+        Out => 2 * d,
+        _ => d,
+    });
+    g.set_total_input(2 * d)?;
+    let out = g.output();
+    let bcx = if stop == In { out } else { g.alloc_f32(3 * d)? };
+    m.in_proj.project_input(&mut g, d, m.k, m.one_plane_in, bcx)?;
+    if stop == In {
+        return g.finish();
+    }
+
+    // After bx, B and x_in are dead. Reuse their slots for the last
+    // tap and the history, and later keep only the first d values for y.
+    let (b, c, x_in) = (bcx.row(0, 3), bcx.row(1, 3), bcx.row(2, 3));
+    let bx = match stop {
+        Out => out.slice(d, d),
+        Bx => out,
+        _ => b,
+    };
+    g.binary(Binary::Mul, b, x_in, bx)?;
+    if stop == Bx {
+        return g.finish();
+    }
+    g.mul_const_vec(bx, m.k_last, b)?;
+    g.input_copy_slice((d / 16) as u32, d, 1., x_in)?;
+    g.binary(Binary::Add, x_in, b, if stop == Conv { out } else { b })?;
+    if stop == Conv {
+        return g.finish();
+    }
+    g.binary(Binary::Mul, c, b, if stop == Y { out } else { b })?;
+    if stop == Out {
+        let y = g.keep_prefix(bcx, d);
+        m.out_proj.two_plane(&mut g, y, m.out_proj.inv, m.k, out.slice(0, d))?;
+    }
+    g.finish()
+}
+
+/// A ShortConv and its FFN. Input is `[h, oldest, middle, newest]` (or `[h, s_past]` when `taps == 1`).
+/// Output is `[next, h2, bx]`, `[final_norm(h2), bx]` or `[h2, bx]`.
+/// Untested on silicon (no per-graph silicon parity record; validated by `m1a_check` and host replay only).
+pub struct ConvMegaLayer<'a> {
+    pub in_norm_gamma: &'a [f32],
+    pub in_proj: Projection<'a>,
+    /// Row-major [D, 3] or [D, 4], oldest tap first.
+    pub conv_w: &'a [f32],
+    /// Overrides the fourth column. A missing fourth tap defaults to one.
+    pub k_last: Option<&'a [f32]>,
+    pub out_proj: Projection<'a>,
+    pub post_op_norm_gamma: Option<&'a [f32]>,
+    pub post_norm_gamma: &'a [f32],
+    pub ffn: TwoPlaneFfn<'a>,
+    pub post_ffn_norm_gamma: Option<&'a [f32]>,
+    pub eps: f32,
+    /// Quantize the unnormalized ShortConv output before out_proj in one plane.
+    pub one_plane_in: bool,
+    pub one_plane_norm: bool,
+    pub next_proj: Option<(&'a [f32], Projection<'a>)>,
+    pub final_norm_gamma: Option<&'a [f32]>,
+    /// Use the 4-command 1-table rsqrt inside RMSNorm (default `false`).
+    pub fast_rsqrt: bool,
+}
+
+pub fn conv_mega(m: &ConvMegaLayer) -> Result<NpuGraph, TargetError> {
+    let n = check_layer(&m.ffn, m.next_proj)?;
+    let (d, k) = (m.ffn.d, m.ffn.k);
+    m.in_proj.check(d, 3 * d, false)?;
+    m.out_proj.check(d, d, false)?;
+    if m.conv_w.len() != d && m.conv_w.len() != 3 * d && m.conv_w.len() != 4 * d {
+        return Err(TargetError::Invalid(format!("expected conv_w [{d}, 1], [{d}, 3] or [{d}, 4]")));
+    }
+    let taps = m.conv_w.len() / d;
+    let tap = |j: usize| m.conv_w.chunks_exact(taps).map(|row| row[j]).collect::<Vec<_>>();
+    let mut g = GraphBuilder::new(n + 2 * d);
+    g.set_fast_rsqrt(m.fast_rsqrt);
+    g.set_total_input(if taps == 1 { 2 * d } else { 4 * d })?;
+    let residual = g.output().slice(n, d);
+    let bx = g.output().slice(n + d, d);
+    g.input_copy_slice(0, d, 1., residual)?;
+    let bcx = g.alloc_f32(3 * d)?;
+    if m.one_plane_norm {
+        let q0 = g.alloc_i8(d)?;
+        g.rmsnorm_quant(residual, m.in_norm_gamma, m.eps, m.in_proj.inv, q0)?;
+        let b0 = plane_bias(m.in_proj.b, 3 * d, 1, 1.0);
+        g.linear(q0, 1, m.in_proj.q, m.in_proj.s, &b0, bcx)?;
+        g.free(q0)?;
+    } else {
+        let n0 = g.alloc_f32(d)?;
+        g.rmsnorm(residual, m.in_norm_gamma, m.eps, n0)?;
+        m.in_proj.project(&mut g, n0, k, false, bcx)?;
+    }
+    let (b, c, x) = (bcx.row(0, 3), bcx.row(1, 3), bcx.row(2, 3));
+    g.binary(Binary::Mul, b, x, bx)?;
+
+    if taps == 1 {
+        // Pre-summed past history `[h, s_past]` (supports any filter length, e.g. 3 or 7).
+        let last = m.k_last.unwrap_or(m.conv_w);
+        g.mul_const_vec(bx, last, x)?;
+        g.input_add_slice((d / 16) as u32, x, b)?;
+    } else {
+        // bx lives in the output tail. Reuse B for the running history sum
+        // and x for each subsequent tap, preserving C until the final gate.
+        for j in 0..3 {
+            let slot = if j == 0 { b } else { x };
+            g.input_copy_slice(((j + 1) * d / 16) as u32, d, 1., slot)?;
+            g.mul_const_vec(slot, &tap(j), slot)?;
+            if j != 0 {
+                g.binary(Binary::Add, b, slot, b)?;
+            }
+        }
+        let fourth = (taps == 4 && m.k_last.is_none()).then(|| tap(3));
+        let current = if let Some(last) = m.k_last.or(fourth.as_deref()) {
+            g.mul_const_vec(bx, last, x)?;
+            x
+        } else {
+            bx
+        };
+        g.binary(Binary::Add, b, current, b)?;
+    }
+    let sc = g.alloc_f32(d)?;
+    if m.one_plane_in {
+        let q = g.alloc_i8(d)?;
+        g.quant_binary_scaled_plane(Binary::Mul, c, m.out_proj.inv, b, 1.0, m.out_proj.off, q, None)?;
+        g.free(bcx)?;
+        let b_out = plane_bias(m.out_proj.b, d, 1, 1.0);
+        g.linear(q, 1, m.out_proj.q, m.out_proj.s, &b_out, sc)?;
+        g.free(q)?;
+    } else {
+        g.binary(Binary::Mul, c, b, b)?;
+        let y = g.keep_prefix(bcx, d);
+        m.out_proj.project(&mut g, y, k, false, sc)?;
+    }
+    if let Some(gamma) = m.post_op_norm_gamma {
+        g.rmsnorm(sc, gamma, m.eps, sc)?;
+    }
+    g.binary(Binary::Add, residual, sc, residual)?;
+    g.free(sc)?;
+
+    let ffn = if m.one_plane_norm {
+        let q = g.alloc_i8(d)?;
+        g.rmsnorm_quant(residual, m.post_norm_gamma, m.eps, m.ffn.inv_x, q)?;
+        let out_ffn = g.alloc_f32(d)?;
+        two_plane_ffn_body(&mut g, &m.ffn, q, true, out_ffn, FfnStage::Out)?;
+        out_ffn
+    } else {
+        let n1 = g.alloc_f32(d)?;
+        g.rmsnorm(residual, m.post_norm_gamma, m.eps, n1)?;
+        layer_ffn(&mut g, &m.ffn, n1, false, false)?
+    };
+    if let Some(gamma) = m.post_ffn_norm_gamma {
+        g.rmsnorm(ffn, gamma, m.eps, ffn)?;
+    }
+    g.binary(Binary::Add, residual, ffn, residual)?;
+    g.free(ffn)?;
+    finish_layer(g, residual, m.next_proj, m.final_norm_gamma, m.eps, k, m.one_plane_norm)
+}
+
+/// Gemma 4 post-attention block. Input is `[att, h, ple_in]`, output is
+/// `[next_qkv, h3]` or `final_norm(h3)`. Both gates use their supplied GeLU.
+/// Untested on silicon (no per-graph silicon parity record; validated by `m1a_check` and host replay only).
+pub struct Gemma4MegaLayer<'a> {
+    pub o_proj: Projection<'a>,
+    pub post_attn_norm_gamma: &'a [f32],
+    pub pre_ffn_norm_gamma: &'a [f32],
+    pub ffn: TwoPlaneFfn<'a>,
+    pub post_ffn_norm_gamma: &'a [f32],
+    pub ple_gate: Projection<'a>,
+    pub gelu_ple: &'a dyn Activation,
+    pub ple_up: Projection<'a>,
+    pub post_ple_norm_gamma: &'a [f32],
+    pub layer_scalar: f32,
+    pub eps: f32,
+    pub one_plane_in: bool,
+    pub one_plane_norm: bool,
+    pub one_plane_ple: bool,
+    pub qkv_next: Option<(&'a [f32], Projection<'a>)>,
+    pub final_norm_gamma: Option<&'a [f32]>,
+    /// Use the 4-command 1-table rsqrt inside RMSNorm (default `false`).
+    pub fast_rsqrt: bool,
+}
+
+pub fn gemma4_mega(m: &Gemma4MegaLayer) -> Result<NpuGraph, TargetError> {
+    let n = check_layer(&m.ffn, m.qkv_next)?;
+    let (d, k) = (m.ffn.d, m.ffn.k);
+    let (q, p) = (m.o_proj.q.len() / d, m.ple_gate.s.len());
+    m.o_proj.check(q, d, m.one_plane_in)?;
+    m.ple_gate.check(d, p, false)?;
+    m.ple_up.check(p, d, false)?;
+    if !m.layer_scalar.is_finite() {
+        return Err(TargetError::Invalid("expected a finite layer_scalar".into()));
+    }
+    if m.qkv_next.is_none() && m.final_norm_gamma.is_none() {
+        return Err(TargetError::Invalid("Gemma 4 requires next QKV or final normalization".into()));
+    }
+
+    let mut g = GraphBuilder::new(n + d);
+    g.set_fast_rsqrt(m.fast_rsqrt);
+    g.set_total_input(q + d + p)?;
+    let residual = g.output().slice(n, d);
+    let o = g.alloc_f32(d)?;
+    m.o_proj.project_input(&mut g, q, k, m.one_plane_in, o)?;
+    g.rmsnorm(o, m.post_attn_norm_gamma, m.eps, o)?;
+    g.input_add_slice((q / 16) as u32, o, residual)?;
+    g.free(o)?;
+
+    let ffn = if m.one_plane_norm {
+        let q = g.alloc_i8(d)?;
+        g.rmsnorm_quant(residual, m.pre_ffn_norm_gamma, m.eps, m.ffn.inv_x, q)?;
+        let out_ffn = g.alloc_f32(d)?;
+        two_plane_ffn_body(&mut g, &m.ffn, q, true, out_ffn, FfnStage::Out)?;
+        out_ffn
+    } else {
+        let n1 = g.alloc_f32(d)?;
+        g.rmsnorm(residual, m.pre_ffn_norm_gamma, m.eps, n1)?;
+        layer_ffn(&mut g, &m.ffn, n1, m.one_plane_norm, false)?
+    };
+    g.rmsnorm(ffn, m.post_ffn_norm_gamma, m.eps, ffn)?;
+    g.binary(Binary::Add, residual, ffn, residual)?;
+    g.free(ffn)?;
+
+    // The gate consumes a scaled copy of h2. Keep h2 for the PLE residual.
+    let gate_input = g.alloc_f32(d)?;
+    g.scale(residual, m.ple_gate.inv, gate_input)?;
+    let pg = g.alloc_f32(p)?;
+    let gate = Projection { inv: 1., ..m.ple_gate };
+    gate.project(&mut g, gate_input, k, m.one_plane_ple, pg)?;
+    m.gelu_ple.emit(&mut g, pg, pg)?;
+    g.input_mul_slice(((q + d) / 16) as u32, pg, pg)?;
+    let pu = g.alloc_f32(d)?;
+    m.ple_up.project(&mut g, pg, k, m.one_plane_ple, pu)?;
+    g.rmsnorm(pu, m.post_ple_norm_gamma, m.eps, pu)?;
+    g.binary(Binary::Add, residual, pu, residual)?;
+    g.free(pu)?;
+    if m.layer_scalar != 1. {
+        g.scale(residual, m.layer_scalar, residual)?;
+    }
+    finish_layer(g, residual, m.qkv_next, m.final_norm_gamma, m.eps, k, m.one_plane_norm)
+}
+
+/// Leading attention post-block (O_proj + FFN) inside an `LfmChain`.
+pub struct ChainAttnPost<'a> {
+    pub o_proj: Projection<'a>,
+    pub post_op_norm_gamma: Option<&'a [f32]>,
+    pub post_norm_gamma: &'a [f32],
+    pub ffn: TwoPlaneFfn<'a>,
+    pub post_ffn_norm_gamma: Option<&'a [f32]>,
+    pub one_plane_in: bool,
+    pub one_plane_norm: bool,
+}
+
+/// One ShortConv + FFN block inside an `LfmChain` (`taps = 1` pre-summed history `s_past`).
+pub struct ChainConvBlock<'a> {
+    pub in_norm_gamma: &'a [f32],
+    pub in_proj: Projection<'a>,
+    pub k_last: &'a [f32],
+    pub out_proj: Projection<'a>,
+    pub post_op_norm_gamma: Option<&'a [f32]>,
+    pub post_norm_gamma: &'a [f32],
+    pub ffn: TwoPlaneFfn<'a>,
+    pub post_ffn_norm_gamma: Option<&'a [f32]>,
+    pub one_plane_in: bool,
+    pub one_plane_norm: bool,
+}
+
+/// Optional trailing next-layer projection (e.g. next attention QKV) inside an `LfmChain`.
+pub struct ChainNextProj<'a> {
+    pub norm_gamma: &'a [f32],
+    pub proj: Projection<'a>,
+    pub k: f32,
+    pub one_plane_norm: bool,
+}
+
+/// Multi-layer hybrid LFM super-graph fusing an optional leading attention post-block,
+/// zero or more consecutive ShortConv+FFN blocks, and an optional next projection or final RMSNorm.
+/// Untested on silicon (no per-graph silicon parity record; validated by `m1a_check` and host replay only).
+///
+/// Flat FP32 input layout: `[att_in (Q if leading_attn), h_in (D), s_past_0 (D), ..., s_past_{K-1} (D)]`.
+/// Flat FP32 output layout: `[next_proj (N if next_proj), h_out (D, normalized if final_norm), bx_0 (D), ..., bx_{K-1} (D)]`.
+pub struct LfmChain<'a> {
+    pub d: usize,
+    pub eps: f32,
+    pub leading_attn: Option<ChainAttnPost<'a>>,
+    pub convs: &'a [ChainConvBlock<'a>],
+    pub next_proj: Option<ChainNextProj<'a>>,
+    pub final_norm_gamma: Option<&'a [f32]>,
+    /// Use the 4-command 1-table rsqrt inside RMSNorm (default `false`).
+    pub fast_rsqrt: bool,
+}
+
+pub fn lfm_chain(m: &LfmChain<'_>) -> Result<NpuGraph, TargetError> {
+    if m.leading_attn.is_none() && m.convs.is_empty() {
+        return Err(TargetError::Invalid("lfm_chain requires leading_attn or at least one conv block".into()));
+    }
+    if m.next_proj.is_some() && m.final_norm_gamma.is_some() {
+        return Err(TargetError::Invalid("lfm_chain cannot combine next_proj and final_norm_gamma".into()));
+    }
+    let d = m.d;
+    let q_in = if let Some(a) = &m.leading_attn {
+        if a.ffn.d != d {
+            return Err(TargetError::Invalid("leading_attn d mismatch".into()));
+        }
+        check_layer(&a.ffn, None)?;
+        let q = a.o_proj.q.len() / d;
+        a.o_proj.check(q, d, a.one_plane_in)?;
+        q
+    } else {
+        0
+    };
+    for c in m.convs {
+        if c.ffn.d != d {
+            return Err(TargetError::Invalid("conv block d mismatch".into()));
+        }
+        check_layer(&c.ffn, None)?;
+        c.in_proj.check(d, 3 * d, false)?;
+        c.out_proj.check(d, d, false)?;
+        if c.k_last.len() != d {
+            return Err(TargetError::Invalid(format!("expected k_last [{d}]")));
+        }
+    }
+    let n_out = if let Some(np) = &m.next_proj {
+        np.proj.check(d, np.proj.s.len(), false)?;
+        if !np.k.is_finite() || np.k <= 0. {
+            return Err(TargetError::Invalid("expected a positive finite next_proj k".into()));
+        }
+        np.proj.s.len()
+    } else {
+        0
+    };
+    let k_convs = m.convs.len();
+    let mut g = GraphBuilder::new(n_out + d + k_convs * d);
+    g.set_fast_rsqrt(m.fast_rsqrt);
+    g.set_total_input(q_in + d + k_convs * d)?;
+    let residual = g.output().slice(n_out, d);
+
+    if let Some(a) = &m.leading_attn {
+        let o = g.alloc_f32(d)?;
+        a.o_proj.project_input(&mut g, q_in, a.ffn.k, a.one_plane_in, o)?;
+        if let Some(gamma) = a.post_op_norm_gamma {
+            g.rmsnorm(o, gamma, m.eps, o)?;
+        }
+        g.input_add_slice((q_in / 16) as u32, o, residual)?;
+        g.free(o)?;
+        let ffn = if a.one_plane_norm {
+            let q = g.alloc_i8(d)?;
+            g.rmsnorm_quant(residual, a.post_norm_gamma, m.eps, a.ffn.inv_x, q)?;
+            let out_ffn = g.alloc_f32(d)?;
+            two_plane_ffn_body(&mut g, &a.ffn, q, true, out_ffn, FfnStage::Out)?;
+            out_ffn
+        } else {
+            let n1 = g.alloc_f32(d)?;
+            g.rmsnorm(residual, a.post_norm_gamma, m.eps, n1)?;
+            layer_ffn(&mut g, &a.ffn, n1, false, false)?
+        };
+        if let Some(gamma) = a.post_ffn_norm_gamma {
+            g.rmsnorm(ffn, gamma, m.eps, ffn)?;
+        }
+        g.binary(Binary::Add, residual, ffn, residual)?;
+        g.free(ffn)?;
+    } else {
+        g.input_copy_slice(0, d, 1., residual)?;
+    }
+
+    for (j, c) in m.convs.iter().enumerate() {
+        let bx = g.output().slice(n_out + d + j * d, d);
+        let bcx = g.alloc_f32(3 * d)?;
+        if c.one_plane_norm {
+            let q0 = g.alloc_i8(d)?;
+            g.rmsnorm_quant(residual, c.in_norm_gamma, m.eps, c.in_proj.inv, q0)?;
+            let b0 = plane_bias(c.in_proj.b, 3 * d, 1, 1.0);
+            g.linear(q0, 1, c.in_proj.q, c.in_proj.s, &b0, bcx)?;
+            g.free(q0)?;
+        } else {
+            let n0 = g.alloc_f32(d)?;
+            g.rmsnorm(residual, c.in_norm_gamma, m.eps, n0)?;
+            c.in_proj.project(&mut g, n0, c.ffn.k, false, bcx)?;
+        }
+        let (b, c_gate, x) = (bcx.row(0, 3), bcx.row(1, 3), bcx.row(2, 3));
+        g.binary(Binary::Mul, b, x, bx)?;
+        g.mul_const_vec(bx, c.k_last, x)?;
+        g.input_add_slice(((q_in + d + j * d) / 16) as u32, x, b)?;
+        let sc = g.alloc_f32(d)?;
+        if c.one_plane_in {
+            let q = g.alloc_i8(d)?;
+            g.quant_binary_scaled_plane(Binary::Mul, c_gate, c.out_proj.inv, b, 1.0, c.out_proj.off, q, None)?;
+            g.free(bcx)?;
+            let b_out = plane_bias(c.out_proj.b, d, 1, 1.0);
+            g.linear(q, 1, c.out_proj.q, c.out_proj.s, &b_out, sc)?;
+            g.free(q)?;
+        } else {
+            g.binary(Binary::Mul, c_gate, b, b)?;
+            let y = g.keep_prefix(bcx, d);
+            c.out_proj.project(&mut g, y, c.ffn.k, false, sc)?;
+        }
+        if let Some(gamma) = c.post_op_norm_gamma {
+            g.rmsnorm(sc, gamma, m.eps, sc)?;
+        }
+        g.binary(Binary::Add, residual, sc, residual)?;
+        g.free(sc)?;
+        let ffn = if c.one_plane_norm {
+            let q = g.alloc_i8(d)?;
+            g.rmsnorm_quant(residual, c.post_norm_gamma, m.eps, c.ffn.inv_x, q)?;
+            let out_ffn = g.alloc_f32(d)?;
+            two_plane_ffn_body(&mut g, &c.ffn, q, true, out_ffn, FfnStage::Out)?;
+            out_ffn
+        } else {
+            let n1 = g.alloc_f32(d)?;
+            g.rmsnorm(residual, c.post_norm_gamma, m.eps, n1)?;
+            layer_ffn(&mut g, &c.ffn, n1, false, false)?
+        };
+        if let Some(gamma) = c.post_ffn_norm_gamma {
+            g.rmsnorm(ffn, gamma, m.eps, ffn)?;
+        }
+        g.binary(Binary::Add, residual, ffn, residual)?;
+        g.free(ffn)?;
+    }
+
+    if let Some(np) = &m.next_proj {
+        let dst = g.output().slice(0, n_out);
+        if np.one_plane_norm {
+            let q = g.alloc_i8(d)?;
+            g.rmsnorm_quant(residual, np.norm_gamma, m.eps, np.proj.inv, q)?;
+            let b = plane_bias(np.proj.b, dst.ch, 1, 1.0);
+            g.linear(q, 1, np.proj.q, np.proj.s, &b, dst)?;
+            g.free(q)?;
+        } else {
+            let norm = g.alloc_f32(d)?;
+            if np.proj.inv != 1. {
+                let scaled: Vec<f32> = np.norm_gamma.iter().map(|&v| v * np.proj.inv).collect();
+                g.rmsnorm(residual, &scaled, m.eps, norm)?;
+                Projection { inv: 1., ..np.proj }.project(&mut g, norm, np.k, false, dst)?;
+            } else {
+                g.rmsnorm(residual, np.norm_gamma, m.eps, norm)?;
+                np.proj.project(&mut g, norm, np.k, false, dst)?;
+            }
+        }
+    } else if let Some(gamma) = m.final_norm_gamma {
+        g.rmsnorm(residual, gamma, m.eps, residual)?;
+    }
+    g.finish()
+}
+/// Fuse the final LFM chain with final RMSNorm and the full LM head.
+/// Output layout: `[vocab_pad]` logits followed by `convs.len() * d` ShortConv ring updates.
+/// Untested on silicon (no per-graph silicon parity record; validated by `m1a_check` and host replay only).
+pub fn lfm_chain_head(m: &LfmChain, head_gamma: &[f32], head: Projection) -> Result<NpuGraph, TargetError> {
+    if m.leading_attn.is_none() && m.convs.is_empty() {
+        return Err(TargetError::Invalid("lfm_chain_head requires at least one block".into()));
+    }
+    if m.next_proj.is_some() {
+        return Err(TargetError::Invalid("lfm_chain_head cannot also have next_proj".into()));
+    }
+    let d = m.d;
+    let vocab = head.s.len();
+    if head_gamma.len() != d || !vocab.is_multiple_of(LANES) || head.q.len() != vocab * d || !head.inv.is_finite() || head.inv <= 0. {
+        return Err(TargetError::Invalid(format!("invalid fused head [{vocab},{d}]")));
+    }
+    let q_in = if let Some(a) = &m.leading_attn {
+        if a.ffn.d != d {
+            return Err(TargetError::Invalid("leading_attn d mismatch".into()));
+        }
+        check_layer(&a.ffn, None)?;
+        let q = a.o_proj.q.len() / d;
+        a.o_proj.check(q, d, a.one_plane_in)?;
+        q
+    } else {
+        0
+    };
+    for c in m.convs {
+        if c.ffn.d != d {
+            return Err(TargetError::Invalid("conv block d mismatch".into()));
+        }
+        check_layer(&c.ffn, None)?;
+        c.in_proj.check(d, 3 * d, false)?;
+        c.out_proj.check(d, d, false)?;
+        if c.k_last.len() != d {
+            return Err(TargetError::Invalid(format!("expected k_last [{d}]")));
+        }
+    }
+    let k_convs = m.convs.len();
+    let mut g = GraphBuilder::new(vocab + k_convs * d);
+    g.set_fast_rsqrt(m.fast_rsqrt);
+    g.set_total_input(q_in + d + k_convs * d)?;
+    let residual = g.alloc_f32(d)?;
+
+    if let Some(a) = &m.leading_attn {
+        let o = g.alloc_f32(d)?;
+        a.o_proj.project_input(&mut g, q_in, a.ffn.k, a.one_plane_in, o)?;
+        if let Some(gamma) = a.post_op_norm_gamma {
+            g.rmsnorm(o, gamma, m.eps, o)?;
+        }
+        g.input_add_slice((q_in / 16) as u32, o, residual)?;
+        g.free(o)?;
+        let ffn = if a.one_plane_norm {
+            let q = g.alloc_i8(d)?;
+            g.rmsnorm_quant(residual, a.post_norm_gamma, m.eps, a.ffn.inv_x, q)?;
+            let out_ffn = g.alloc_f32(d)?;
+            two_plane_ffn_body(&mut g, &a.ffn, q, true, out_ffn, FfnStage::Out)?;
+            out_ffn
+        } else {
+            let n1 = g.alloc_f32(d)?;
+            g.rmsnorm(residual, a.post_norm_gamma, m.eps, n1)?;
+            layer_ffn(&mut g, &a.ffn, n1, false, false)?
+        };
+        if let Some(gamma) = a.post_ffn_norm_gamma {
+            g.rmsnorm(ffn, gamma, m.eps, ffn)?;
+        }
+        g.binary(Binary::Add, residual, ffn, residual)?;
+        g.free(ffn)?;
+    } else {
+        g.input_copy_slice(0, d, 1., residual)?;
+    }
+
+    for (j, c) in m.convs.iter().enumerate() {
+        let bx = g.output().slice(vocab + j * d, d);
+        let bcx = g.alloc_f32(3 * d)?;
+        if c.one_plane_norm {
+            let q0 = g.alloc_i8(d)?;
+            g.rmsnorm_quant(residual, c.in_norm_gamma, m.eps, c.in_proj.inv, q0)?;
+            let b0 = plane_bias(c.in_proj.b, 3 * d, 1, 1.0);
+            g.linear(q0, 1, c.in_proj.q, c.in_proj.s, &b0, bcx)?;
+            g.free(q0)?;
+        } else {
+            let n0 = g.alloc_f32(d)?;
+            g.rmsnorm(residual, c.in_norm_gamma, m.eps, n0)?;
+            c.in_proj.project(&mut g, n0, c.ffn.k, false, bcx)?;
+        }
+        let (b, c_gate, x) = (bcx.row(0, 3), bcx.row(1, 3), bcx.row(2, 3));
+        g.binary(Binary::Mul, b, x, bx)?;
+        g.mul_const_vec(bx, c.k_last, x)?;
+        g.input_add_slice(((q_in + d + j * d) / 16) as u32, x, b)?;
+        let sc = g.alloc_f32(d)?;
+        if c.one_plane_in {
+            let q = g.alloc_i8(d)?;
+            g.quant_binary_scaled_plane(Binary::Mul, c_gate, c.out_proj.inv, b, 1.0, c.out_proj.off, q, None)?;
+            g.free(bcx)?;
+            let b_out = plane_bias(c.out_proj.b, d, 1, 1.0);
+            g.linear(q, 1, c.out_proj.q, c.out_proj.s, &b_out, sc)?;
+            g.free(q)?;
+        } else {
+            g.binary(Binary::Mul, c_gate, b, b)?;
+            let y = g.keep_prefix(bcx, d);
+            c.out_proj.project(&mut g, y, c.ffn.k, false, sc)?;
+        }
+        if let Some(gamma) = c.post_op_norm_gamma {
+            g.rmsnorm(sc, gamma, m.eps, sc)?;
+        }
+        g.binary(Binary::Add, residual, sc, residual)?;
+        g.free(sc)?;
+        let ffn = if c.one_plane_norm {
+            let q = g.alloc_i8(d)?;
+            g.rmsnorm_quant(residual, c.post_norm_gamma, m.eps, c.ffn.inv_x, q)?;
+            let out_ffn = g.alloc_f32(d)?;
+            two_plane_ffn_body(&mut g, &c.ffn, q, true, out_ffn, FfnStage::Out)?;
+            out_ffn
+        } else {
+            let n1 = g.alloc_f32(d)?;
+            g.rmsnorm(residual, c.post_norm_gamma, m.eps, n1)?;
+            layer_ffn(&mut g, &c.ffn, n1, false, false)?
+        };
+        if let Some(gamma) = c.post_ffn_norm_gamma {
+            g.rmsnorm(ffn, gamma, m.eps, ffn)?;
+        }
+        g.binary(Binary::Add, residual, ffn, residual)?;
+        g.free(ffn)?;
+    }
+
+    let qh = g.alloc_i8(d)?;
+    g.rmsnorm_quant(residual, head_gamma, m.eps, head.inv, qh)?;
+    g.free(residual)?;
+    let out = g.output().slice(0, vocab);
+    linear_wide(&mut g, qh, head.q, head.s, head.b, out)?;
+    g.free(qh)?;
     g.finish()
 }
 
@@ -1352,6 +3321,131 @@ pub fn two_plane_short_conv_until(m: &TwoPlaneShortConv, stop: ConvStage) -> Res
 mod tests {
     use super::*;
     use crate::m1a::{plan_placed, tile_commands};
+
+    #[test]
+    fn balanced_k_groups_recover_double_buffering() {
+        for (k, widths) in [
+            (64, vec![64]),
+            (6144, vec![6144]),
+            (6208, vec![3136, 3072]),
+            (7680, vec![3840; 2]),
+            (8192, vec![4096; 2]),
+            (8960, vec![3008, 3008, 2944]),
+            (9728, vec![3264, 3264, 3200]),
+            (10752, vec![3584; 3]),
+            (12288, vec![4096; 3]),
+        ] {
+            let plan = |k| m1a::plan(LinearSpec { k, n: 2048, flat_input: false }).unwrap();
+            assert_eq!(plan(k).double_buffered, k <= 6144);
+            assert_eq!(split_k(k, auto_k_split(k)).unwrap(), widths);
+            assert_eq!(widths.iter().sum::<usize>(), k);
+            for width in widths {
+                assert!(plan(width).double_buffered);
+                assert!(k <= 6144 || m1a::banks(width * LANES) <= 2);
+            }
+        }
+        for (k, count) in [(64, 0), (129, 2), (64, 2), (0, 1)] {
+            assert!(split_k(k, count).is_err());
+        }
+    }
+
+    #[test]
+    fn scratch_reuses_coalesced_ranges_and_protects_the_output() {
+        let mut g = GraphBuilder::new(64);
+        let x = g.alloc_i8(128).unwrap();
+        let a = g.alloc_f32(64).unwrap();
+        let b = g.alloc_i8(128).unwrap();
+        let tail = g.alloc_i8(64).unwrap();
+        let peak = g.top;
+        assert!(g.free(g.output()).is_err());
+        assert!(g.free(x.slice(0, 64)).is_err());
+        g.free(a).unwrap();
+        assert!(g.free(a).is_err());
+        g.free(x).unwrap();
+        g.free(b).unwrap();
+        let combined = g.alloc_f32(128).unwrap();
+        assert_eq!(combined.at, g.output().units());
+        assert_eq!(combined.at + combined.units(), tail.at);
+        assert_eq!(g.top, peak);
+        g.free(tail).unwrap();
+        g.free(combined).unwrap();
+        assert_eq!(g.top, peak);
+    }
+
+    #[test]
+    fn invalid_splits_fail_before_emitting_or_allocating_scratch() {
+        let mut g = GraphBuilder::new(64);
+        let x = g.alloc_i8(128).unwrap();
+        let y = g.output();
+        let (q, s, b) = (vec![1; 128 * 64], [1.; 64], [0.; 64]);
+        for (pixels, chunks) in [(0, 1), (3, 1), (1, 0), (1, 3), (2, 2)] {
+            assert!(g.linear_ksplit(x, pixels, &q, &s, &b, y, chunks).is_err());
+        }
+        assert!(g.linear_ksplit_grouped(x, 1, &q, &[&s, &s[..63]], &b, y).is_err());
+        assert!(g.linear_ksplit(x, 1, &q, &s, &b, Tensor { ch: 65536, ..y }, 1).is_err());
+        assert_eq!(g.live, [x]);
+        assert!(g.cmds.is_empty() && g.weight.is_empty());
+    }
+
+    #[test]
+    fn k_split_uses_two_scratch_rows_and_bank_sized_adds() {
+        let (k, n, pixels) = (256, 16448, 2);
+        for chunks in 2..=4 {
+            let mut g = GraphBuilder::new(pixels * n);
+            let x = g.alloc_i8(pixels * k).unwrap();
+            g.input_pixels(k, pixels, 1., 0., x).unwrap();
+            g.linear_ksplit(x, pixels, &vec![1; k * n], &vec![1.; n], &vec![0.; n], g.output(), chunks).unwrap();
+            assert_eq!(g.live, [x]);
+            let graph = g.finish().unwrap();
+            assert_eq!(graph.memory[3].size, pixels * (k + 3 * 4 * n));
+            let cmds = dxcc_command::decode(&graph.rmap).unwrap();
+            let adds: Vec<_> = cmds.iter().enumerate().filter(|(_, c)| c.get(13) == 0x6080).collect();
+            assert_eq!(adds.len(), 2 * (chunks - 1));
+            for (j, (i, c)) in adds.iter().enumerate() {
+                let size = if j % 2 == 0 { m1a::BANK_UNITS } else { 8 };
+                assert_eq!((c.get(127), c.get(135)), (size, size));
+                assert_eq!(cmds[i + 1].low(139), size);
+                if j + 2 >= adds.len() {
+                    assert_eq!(cmds[i + 1].get(141), (j % 2) as u32 * m1a::BANK_UNITS);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lfm3_peak_arena_fits_three_parallel_graphs() {
+        let (d, f) = (2048, 7680);
+        let mut m = TwoPlaneFfn {
+            d,
+            f,
+            k: 256.,
+            inv_x: 10.,
+            off_x: 0.,
+            q13: &vec![1; 2 * f * d],
+            s13: &vec![1.; 2 * f],
+            b13: None,
+            q2: &vec![1; d * f],
+            s2: &vec![1.; d],
+            b2: None,
+            silu: &Pwl::linear(1.),
+            device_split: false,
+            one_plane_in: false,
+            one_plane_down: false,
+            down_k_split: auto_k_split(f),
+            wbits: [8, 8],
+        };
+        // Original bump allocator kept every intermediate until graph exit.
+        let old = 18 * d + 51 * f;
+        for (device, one, peak) in [(false, false, 135168), (true, false, 135168), (false, true, 94720)] {
+            m.device_split = device;
+            m.one_plane_in = one;
+            let graph = two_plane_ffn(&m).unwrap();
+            let arena = graph.memory.iter().find(|r| r.name == "OUTPUT").unwrap().size;
+            assert_eq!(arena, peak);
+            assert!(2 * arena < old);
+            assert!(graph.input.size + 3 * arena + 4096 <= 1 << 20);
+        }
+    }
 
     /// Nonzero words of command `c` must equal `want` (other words zero), checksum aside.
     fn words(c: &Command, want: &[(usize, u32)]) {
@@ -1609,30 +3703,33 @@ mod tests {
         }
     }
 
+    fn test_ffn(silu: &Pwl) -> TwoPlaneFfn<'_> {
+        TwoPlaneFfn {
+            d: 128,
+            f: 256,
+            k: 256.0,
+            inv_x: 10.0,
+            off_x: 0.0,
+            one_plane_in: false,
+            one_plane_down: false,
+            b13: None,
+            b2: None,
+            down_k_split: 1,
+            q13: &[1; 512 * 128],
+            s13: &[0.01; 512],
+            q2: &[1; 128 * 256],
+            s2: &[0.01; 128],
+            silu,
+            device_split: true,
+            wbits: [8, 8],
+        }
+    }
+
     #[test]
     fn every_command_names_its_banks() {
         // Words 120 and 205 hold each PE's SRAM banks; an unused PE must say so (0x3F bytes), or
         // the device waits on it.
-        let (d, f) = (128, 256);
-        let (q13, q2) = (vec![1i8; 2 * f * d], vec![1i8; d * f]);
-        let silu = Pwl::linear(1.0);
-        let m = TwoPlaneFfn {
-            d,
-            f,
-            k: 256.0,
-            inv_x: 10.0,
-            q13: &q13,
-            s13: &vec![0.01; 2 * f],
-            q2: &q2,
-            s2: &vec![0.01; d],
-            b13: None,
-            b2: None,
-            silu: &silu,
-            device_split: false,
-            down_split: 1,
-            wbits: [8, 8],
-        };
-        let g = two_plane_ffn(&m).unwrap();
+        let g = two_plane_ffn(&TwoPlaneFfn { device_split: false, ..test_ffn(&Pwl::linear(1.)) }).unwrap();
         for (i, c) in dxcc_command::decode(&g.rmap).unwrap().iter().enumerate() {
             assert_ne!(c.get(120), 0, "command {i}: word 120");
             assert_ne!(c.get(205), 0, "command {i}: word 205");
@@ -1738,29 +3835,11 @@ mod tests {
 
     #[test]
     fn two_plane_ffn_builds() {
-        let (d, f) = (128, 256);
-        let q13 = vec![1i8; 2 * f * d];
-        let q2 = vec![1i8; d * f];
         let silu = Pwl::linear(1.0);
-        let m = TwoPlaneFfn {
-            d,
-            f,
-            k: 256.0,
-            inv_x: 10.0,
-            q13: &q13,
-            s13: &vec![0.01; 2 * f],
-            q2: &q2,
-            s2: &vec![0.01; d],
-            b13: None,
-            b2: None,
-            silu: &silu,
-            device_split: false,
-            down_split: 1,
-            wbits: [8, 8],
-        };
+        let m = TwoPlaneFfn { device_split: false, ..test_ffn(&silu) };
         let g = two_plane_ffn(&m).unwrap();
         assert_eq!(g.rmap.len(), g.commands * 960);
-        assert_eq!(g.input.size, 4 * 2 * d);
+        assert_eq!(g.input.size, 4 * 2 * m.d);
         assert!(two_plane_ffn(&TwoPlaneFfn { d: 100, ..m }).is_err());
     }
 
@@ -1888,6 +3967,7 @@ mod tests {
             f,
             k: 256.0,
             inv_x: 10.0,
+            off_x: 0.0,
             q13: &q13,
             s13: &vec![0.01; 2 * f],
             q2: &q2,
@@ -1896,17 +3976,20 @@ mod tests {
             b2: None,
             silu: &silu,
             device_split: true,
-            down_split: 2,
+            one_plane_in: false,
+            one_plane_down: false,
+            down_k_split: 2,
             wbits: [8, 8],
         };
         let g = two_plane_ffn(&m).unwrap();
-        let one = two_plane_ffn(&TwoPlaneFfn { down_split: 1, ..m }).unwrap();
+        let one = two_plane_ffn(&TwoPlaneFfn { down_k_split: 1, ..m }).unwrap();
         // one more linear layer and one more add (with its store)
         assert_eq!(g.layers, one.layers + 2);
         let size = |n: &str| g.memory.iter().find(|r| r.name == n).unwrap().size as u64;
         let r = crate::m1a_check::Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
         assert_eq!(crate::m1a_check::check(&dxcc_command::decode(&g.rmap).unwrap(), &r), Vec::<String>::new());
-        assert!(two_plane_ffn(&TwoPlaneFfn { down_split: 3, ..m }).is_err());
+        assert!(two_plane_ffn(&TwoPlaneFfn { down_k_split: 0, ..m }).is_err());
+        assert!(two_plane_ffn(&TwoPlaneFfn { down_k_split: 9, ..m }).is_err());
     }
 
     #[test]
@@ -1922,6 +4005,7 @@ mod tests {
             f,
             k: 256.0,
             inv_x: 10.0,
+            off_x: 0.0,
             q13: &q13,
             s13: &vec![0.01; 2 * f],
             q2: &q2,
@@ -1930,7 +4014,9 @@ mod tests {
             b2: None,
             silu: &silu,
             device_split: true,
-            down_split: 2,
+            one_plane_in: false,
+            one_plane_down: false,
+            down_k_split: 2,
             wbits: [8, 8],
         };
         let check = |g: &NpuGraph| {
@@ -1954,5 +4040,319 @@ mod tests {
         // values off the grid or an unknown width are refused
         assert!(two_plane_ffn(&TwoPlaneFfn { wbits: [2, 6], ..m }).is_err());
         assert!(two_plane_ffn(&TwoPlaneFfn { wbits: [4, 5], ..m }).is_err());
+    }
+
+    fn test_projection(k: usize, n: usize) -> Projection<'static> {
+        Projection { q: &[1; 128 * 384][..k * n], s: &[0.01; 384][..n], b: None, inv: 16., off: 0. }
+    }
+
+    // These small projections fit in one tile each. Word 96 counts pixels,
+    // so the sequence checks each projection's plane selection independently.
+    fn check_planes(g: &NpuGraph, input: usize, output: usize, planes: &[u32]) {
+        assert_eq!(g.input.shape_encoded, [1, input]);
+        assert_eq!(g.output.shape_encoded, [1, output]);
+        let cmds = dxcc_command::decode(&g.rmap).unwrap();
+        let regions =
+            crate::m1a_check::Regions { weight: g.weight.len() as u64, input: g.input.size as u64, output: g.memory[3].size as u64 };
+        assert_eq!(crate::m1a_check::check(&cmds, &regions), Vec::<String>::new());
+        let pixels: Vec<_> = cmds.iter().filter(|c| c.get(13) == 0x1_0280).map(|c| c.get(96)).collect();
+        assert_eq!(pixels, planes);
+    }
+
+    #[test]
+    fn mega_raw_output_stops_at_h2() {
+        let act = Pwl::linear(1.);
+        let m = MegaLayer {
+            o_proj: Some(test_projection(192, 128)),
+            one_plane_in: false,
+            one_plane_norm: false,
+            post_op_norm_gamma: None,
+            post_norm_gamma: &[1.; 128],
+            ffn: test_ffn(&act),
+            post_ffn_norm_gamma: None,
+            eps: 1e-6,
+            qkv_next: None,
+            final_norm_gamma: None,
+            fast_rsqrt: false,
+            fuse_add_rms: false,
+        };
+        let g = mega(&m).unwrap();
+        check_planes(&g, 320, 128, &[2, 2, 2]);
+        assert_eq!(g.rmap, mega_until(&m, MegaStage::H2).unwrap().rmap);
+        assert!(mega_until(&m, MegaStage::N2).is_err());
+    }
+
+    #[test]
+    fn conv_mega_layouts_and_taps() {
+        let act = Pwl::linear(1.);
+        let mut m = ConvMegaLayer {
+            in_norm_gamma: &[1.; 128],
+            in_proj: test_projection(128, 384),
+            conv_w: &[0.25; 128 * 3],
+            k_last: Some(&[0.25; 128]),
+            out_proj: test_projection(128, 128),
+            post_op_norm_gamma: None,
+            post_norm_gamma: &[1.; 128],
+            ffn: test_ffn(&act),
+            post_ffn_norm_gamma: None,
+            eps: 1e-6,
+            one_plane_in: false,
+            one_plane_norm: false,
+            next_proj: None,
+            final_norm_gamma: None,
+            fast_rsqrt: false,
+        };
+        for (one_in, one_norm) in [(false, false), (true, false), (false, true), (true, true)] {
+            m.one_plane_in = one_in;
+            m.one_plane_norm = one_norm;
+            let (i, n) = (if one_in { 1 } else { 2 }, if one_norm { 1 } else { 2 });
+            m.next_proj = Some((&[1.; 128], test_projection(128, 192)));
+            check_planes(&conv_mega(&m).unwrap(), 512, 448, &[n, i, n, 2, n]);
+            m.next_proj = None;
+            for gamma in [Some(&[1.; 128][..]), None] {
+                m.final_norm_gamma = gamma;
+                check_planes(&conv_mega(&m).unwrap(), 512, 256, &[n, i, n, 2]);
+            }
+        }
+        let separate = conv_mega(&m).unwrap();
+        m.k_last = None;
+        m.conv_w = &[0.25; 128 * 4];
+        let packed = conv_mega(&m).unwrap();
+        assert_eq!(packed.weight, separate.weight);
+        assert_eq!(packed.rmap, separate.rmap);
+        m.conv_w = &[0.; 128 * 2];
+        assert!(conv_mega(&m).is_err());
+    }
+
+    #[test]
+    fn gemma4_mega_selects_ple_planes_and_requires_an_output_norm() {
+        let act = Pwl::linear(1.);
+        let mut m = Gemma4MegaLayer {
+            o_proj: test_projection(192, 128),
+            post_attn_norm_gamma: &[1.; 128],
+            pre_ffn_norm_gamma: &[1.; 128],
+            ffn: test_ffn(&act),
+            post_ffn_norm_gamma: &[1.; 128],
+            ple_gate: test_projection(128, 64),
+            gelu_ple: &act,
+            ple_up: test_projection(64, 128),
+            post_ple_norm_gamma: &[1.; 128],
+            layer_scalar: 0.75,
+            eps: 1e-6,
+            one_plane_in: false,
+            one_plane_norm: false,
+            one_plane_ple: false,
+            qkv_next: Some((&[1.; 128], test_projection(128, 192))),
+            final_norm_gamma: None,
+            fast_rsqrt: false,
+        };
+        check_planes(&gemma4_mega(&m).unwrap(), 384, 320, &[2, 2, 2, 2, 2, 2]);
+        m.one_plane_in = true;
+        m.one_plane_norm = true;
+        check_planes(&gemma4_mega(&m).unwrap(), 384, 320, &[1, 1, 2, 2, 2, 1]);
+        m.one_plane_in = false;
+        m.one_plane_ple = true;
+        m.qkv_next = None;
+        assert!(gemma4_mega(&m).is_err());
+        m.final_norm_gamma = Some(&[1.; 128]);
+        check_planes(&gemma4_mega(&m).unwrap(), 384, 128, &[2, 1, 2, 1, 1]);
+        m.layer_scalar = f32::NAN;
+        assert!(gemma4_mega(&m).is_err());
+    }
+
+    #[test]
+    fn prefill_ffn_one_and_two_plane_pass_validator() {
+        let act = Pwl::linear(1.);
+        let mut m = test_ffn(&act);
+        m.device_split = false;
+        m.one_plane_in = true;
+        for (seq, two_plane) in [(4usize, false), (8, false), (4, true), (8, true)] {
+            let g = prefill_ffn(&m, seq, two_plane).unwrap();
+            assert_eq!(g.input.shape_encoded, [1, 1, seq, m.d]);
+            assert_eq!(g.output.shape_encoded, [1, 1, seq, m.d]);
+            let cmds = dxcc_command::decode(&g.rmap).unwrap();
+            let regions =
+                crate::m1a_check::Regions { weight: g.weight.len() as u64, input: g.input.size as u64, output: g.memory[3].size as u64 };
+            assert_eq!(crate::m1a_check::check(&cmds, &regions), Vec::<String>::new());
+        }
+        assert!(prefill_ffn(&m, 65, true).is_err());
+        assert!(prefill_ffn(&m, 129, false).is_err());
+    }
+
+    #[test]
+    fn lfm_chain_matches_conv_mega_and_validates_multi_layer_chains() {
+        let act = Pwl::linear(1.);
+        let single_conv = ConvMegaLayer {
+            in_norm_gamma: &[1.; 128],
+            in_proj: test_projection(128, 384),
+            conv_w: &[0.25; 128],
+            k_last: None,
+            out_proj: test_projection(128, 128),
+            post_op_norm_gamma: None,
+            post_norm_gamma: &[1.; 128],
+            ffn: test_ffn(&act),
+            post_ffn_norm_gamma: None,
+            eps: 1e-5,
+            one_plane_in: false,
+            one_plane_norm: true,
+            next_proj: Some((&[1.; 128], test_projection(128, 192))),
+            final_norm_gamma: None,
+            fast_rsqrt: false,
+        };
+        let ref_g = conv_mega(&single_conv).unwrap();
+        let blk = ChainConvBlock {
+            in_norm_gamma: &[1.; 128],
+            in_proj: test_projection(128, 384),
+            k_last: &[0.25; 128],
+            out_proj: test_projection(128, 128),
+            post_op_norm_gamma: None,
+            post_norm_gamma: &[1.; 128],
+            ffn: test_ffn(&act),
+            post_ffn_norm_gamma: None,
+            one_plane_in: false,
+            one_plane_norm: true,
+        };
+        let chained_1 = lfm_chain(&LfmChain {
+            d: 128,
+            eps: 1e-5,
+            leading_attn: None,
+            convs: std::slice::from_ref(&blk),
+            next_proj: Some(ChainNextProj { norm_gamma: &[1.; 128], proj: test_projection(128, 192), k: 256., one_plane_norm: true }),
+            final_norm_gamma: None,
+            fast_rsqrt: false,
+        })
+        .unwrap();
+        assert_eq!(chained_1.rmap, ref_g.rmap);
+        assert_eq!(chained_1.weight, ref_g.weight);
+
+        let attn = ChainAttnPost {
+            o_proj: test_projection(128, 128),
+            post_op_norm_gamma: None,
+            post_norm_gamma: &[1.; 128],
+            ffn: test_ffn(&act),
+            post_ffn_norm_gamma: None,
+            one_plane_in: false,
+            one_plane_norm: true,
+        };
+        let blk2 = ChainConvBlock {
+            in_norm_gamma: &[1.; 128],
+            in_proj: test_projection(128, 384),
+            k_last: &[0.25; 128],
+            out_proj: test_projection(128, 128),
+            post_op_norm_gamma: None,
+            post_norm_gamma: &[1.; 128],
+            ffn: test_ffn(&act),
+            post_ffn_norm_gamma: None,
+            one_plane_in: true,
+            one_plane_norm: false,
+        };
+        let convs_2 = [blk, blk2];
+        // attn_post + 2 convs + next_qkv: input = Q(128) + h(128) + 2*s_past(256) = 512; output = next(192) + h(128) + 2*bx(256) = 576
+        let g3 = lfm_chain(&LfmChain {
+            d: 128,
+            eps: 1e-5,
+            leading_attn: Some(attn),
+            convs: &convs_2,
+            next_proj: Some(ChainNextProj { norm_gamma: &[1.; 128], proj: test_projection(128, 192), k: 256., one_plane_norm: true }),
+            final_norm_gamma: None,
+            fast_rsqrt: false,
+        })
+        .unwrap();
+        // planes: attn(o=2, w13=1, w2=2) + c0(in=1, out=2, w13=1, w2=2) + c1(in=2, out=1, w13=2, w2=2) + next(1)
+        check_planes(&g3, 512, 576, &[2, 1, 2, 1, 2, 1, 2, 2, 1, 2, 2, 1]);
+
+        // attn_post + 1 conv + final_norm: input = 384, output = h_norm(128) + bx(128) = 256
+        let attn2 = ChainAttnPost {
+            o_proj: test_projection(128, 128),
+            post_op_norm_gamma: None,
+            post_norm_gamma: &[1.; 128],
+            ffn: test_ffn(&act),
+            post_ffn_norm_gamma: None,
+            one_plane_in: false,
+            one_plane_norm: true,
+        };
+        let g_fin = lfm_chain(&LfmChain {
+            d: 128,
+            eps: 1e-5,
+            leading_attn: Some(attn2),
+            convs: &convs_2[..1],
+            next_proj: None,
+            final_norm_gamma: Some(&[1.; 128]),
+            fast_rsqrt: false,
+        })
+        .unwrap();
+        check_planes(&g_fin, 384, 256, &[2, 1, 2, 1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn mega_split_validates_and_matches_planes() {
+        let act = Pwl::linear(0.5);
+        for one_down in [true, false] {
+            let mut ffn = test_ffn(&act);
+            ffn.one_plane_down = one_down;
+            let (d, f) = (ffn.d, ffn.f);
+            let m = MegaLayer {
+                o_proj: Some(test_projection(d, d)),
+                one_plane_in: true,
+                one_plane_norm: true,
+                post_op_norm_gamma: None,
+                post_norm_gamma: &[1.; 128],
+                ffn,
+                post_ffn_norm_gamma: None,
+                eps: 1e-5,
+                qkv_next: Some((&[1.; 128], test_projection(d, 192))),
+                final_norm_gamma: None,
+                fast_rsqrt: false,
+                fuse_add_rms: false,
+            };
+            let g_a = mega_until(&m, MegaStage::SplitA).unwrap();
+            let g_b = mega_until(&m, MegaStage::SplitB).unwrap();
+            check_planes(&g_a, 2 * d, f + d, &[1, 1]);
+            check_planes(&g_b, f + d, 192 + d, &[if one_down { 1 } else { 2 }, 1]);
+        }
+    }
+
+    #[test]
+    fn fast_rsqrt_and_fuse_add_rms_are_explicit_opt_in() {
+        let gamma = [1.; 128];
+        let g_std = rmsnorm(&gamma, 1e-6).unwrap();
+        let g_fast = rmsnorm_with_options(&gamma, 1e-6, true).unwrap();
+        // 1-table rsqrt saves 2 SRAM commands per RMSNorm (4 vs 6).
+        assert_eq!(g_std.commands, g_fast.commands + 2);
+        let cmds = dxcc_command::decode(&g_fast.rmap).unwrap();
+        let regions = crate::m1a_check::Regions {
+            weight: g_fast.weight.len() as u64,
+            input: g_fast.input.size as u64,
+            output: g_fast.memory[3].size as u64,
+        };
+        assert_eq!(crate::m1a_check::check(&cmds, &regions), Vec::<String>::new());
+
+        let act = Pwl::linear(0.5);
+        let mut m = MegaLayer {
+            o_proj: Some(test_projection(128, 128)),
+            one_plane_in: true,
+            one_plane_norm: true,
+            post_op_norm_gamma: None,
+            post_norm_gamma: &[1.; 128],
+            ffn: test_ffn(&act),
+            post_ffn_norm_gamma: None,
+            eps: 1e-5,
+            qkv_next: Some((&[1.; 128], test_projection(128, 192))),
+            final_norm_gamma: None,
+            fast_rsqrt: false,
+            fuse_add_rms: false,
+        };
+        let g_unfused = mega(&m).unwrap();
+        m.fuse_add_rms = true;
+        let g_fused = mega(&m).unwrap();
+        // Merging both residual adds into their following RMSNorm+quant eliminates 2 layers and the DRAM re-reads.
+        assert_eq!(g_fused.layers + 2, g_unfused.layers);
+        assert_ne!(g_fused.rmap, g_unfused.rmap);
+        check_planes(&g_fused, 256, 320, &[1, 1, 2, 1]);
+        m.fast_rsqrt = true;
+        let g_both = mega(&m).unwrap();
+        // Two RMSNorms in mega -> 4 fewer commands with fast_rsqrt.
+        assert_eq!(g_fused.commands, g_both.commands + 4);
+        check_planes(&g_both, 256, 320, &[1, 1, 2, 1]);
     }
 }

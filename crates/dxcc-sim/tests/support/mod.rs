@@ -229,20 +229,26 @@ fn ffn() -> Result<Probe> {
         *s *= 8.0;
     }
     let table = silu();
+    let plane_scale = 1.0 + 1.0 / k;
+    let b13: Vec<f32> = up.b.iter().map(|&b| b * plane_scale).collect();
+    let b2: Vec<f32> = down.b.iter().map(|&b| b * plane_scale).collect();
     let graph = two_plane_ffn(&TwoPlaneFfn {
         d,
         f,
         k,
         inv_x: up.inv,
+        off_x: 0.0,
         q13: &up.q,
         s13: &up.s,
-        b13: Some(&up.b),
+        b13: Some(&b13),
         q2: &down.q,
         s2: &down.s,
-        b2: Some(&down.b),
+        b2: Some(&b2),
         silu: &table,
         device_split: true,
-        down_split: 2,
+        one_plane_in: false,
+        one_plane_down: false,
+        down_k_split: 2,
         wbits: [6, 4],
     })?;
     let silu = table.breaks.into_iter().chain(table.slope).chain(table.icpt).collect();
