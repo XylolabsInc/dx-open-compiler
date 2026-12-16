@@ -4,16 +4,15 @@
 //! error, then GPTQ with act-order on MSE-searched row scales and a bias correction.
 //!
 //! A group is the set of projections that read the same NPU input. The host feeds the NPU
-//! `xn = (x * in_scale) / (clip * max|x * in_scale|)` per token; this module chooses `in_scale`
-//! (1 / smoothing), `clip`, the INT8 rows, one step per row and a bias correction.
+//! `xn = (x * in_scale) / max|x * in_scale|` per token. The original quantizer folds a
+//! searched clip into the graph. [`quantize_group_with_grid`] can instead require unit coverage.
 //!
-//! Methods: `Rtn` (alpha from a quick row-cosine probe, rounded rows), `Search` (alpha and clip
-//! searched, rounded rows), `Gptq` (probe alpha, GPTQ rows, bias correction), `Plus` (search,
-//! GPTQ, bias correction).
-//! Every choice follows our reference implementation; tests/fixtures/quant holds its outputs.
+//! Methods: `Rtn` (alpha from a quick row-cosine probe, rounded rows), `Search` (minimize
+//! squared output error, rounded rows), `Gptq` (probe alpha, GPTQ rows, bias correction),
+//! `Plus` (search, GPTQ, bias correction).
 
-use crate::numerics::t15;
-use crate::{Matrix, QuantError};
+use crate::numerics::{InputQuant, t15};
+use crate::{GridDecision, InputGridPolicy, Matrix, QuantError};
 use rayon::prelude::*;
 
 pub const ALPHAS: [f64; 9] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
@@ -45,8 +44,8 @@ pub struct GroupResult {
 }
 
 impl GroupResult {
-    /// Prefix (S, B) for a graph whose input conversion constants are (inv, off): the clip moves
-    /// into the graph's input range, so the bias scales with it.
+    /// Prefix (S, B) using the reconstruction offset. The legacy clip moves into the
+    /// graph's input range, so the bias scales with it.
     pub fn prefix(&self, k: usize, inv: f32, off: f32) -> (Vec<f32>, Vec<f32>) {
         let n = self.s_w.len();
         let mut s_out = Vec::with_capacity(n);
@@ -204,7 +203,20 @@ pub fn mse_scale(w: &Matrix, hdiag: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-fn normalize(x: &Matrix, in_scale: &[f32], clip: f32) -> (Matrix, Vec<f32>) {
+#[derive(Clone, Copy)]
+enum InputModel {
+    /// Keep the original FP32 rounding and minimum gain for reference compiles.
+    Legacy(f32, f32),
+    Device(InputQuant, f32),
+}
+
+impl From<GridDecision> for InputModel {
+    fn from(grid: GridDecision) -> Self {
+        Self::Device(grid.iq, grid.reconstruction_offset())
+    }
+}
+
+fn normalize(x: &Matrix, in_scale: &[f32], clip: f32, model: InputModel) -> (Matrix, Vec<f32>) {
     let mut xs = x.clone();
     let gain = xs
         .data
@@ -213,9 +225,15 @@ fn normalize(x: &Matrix, in_scale: &[f32], clip: f32) -> (Matrix, Vec<f32>) {
             for (v, s) in row.iter_mut().zip(in_scale) {
                 *v *= s;
             }
-            let g = (row.iter().fold(0f32, |a, v| a.max(v.abs())) * clip).max(1e-8);
-            for v in row.iter_mut() {
-                *v /= g;
+            let peak = crate::absmax(row);
+            let g = match model {
+                InputModel::Legacy(..) => (peak * clip).max(1e-8),
+                InputModel::Device(..) => peak,
+            };
+            if g > 0.0 {
+                for v in row.iter_mut() {
+                    *v /= g;
+                }
             }
             g
         })
@@ -223,11 +241,16 @@ fn normalize(x: &Matrix, in_scale: &[f32], clip: f32) -> (Matrix, Vec<f32>) {
     (xs, gain)
 }
 
-fn dequant_input(xn: &Matrix, inv: f32, off: f32) -> Matrix {
+fn dequant_input(xn: &Matrix, model: InputModel) -> Matrix {
     let mut out = xn.clone();
     out.data.par_iter_mut().for_each(|v| {
-        let q = (*v * inv + off).round_ties_even().clamp(-128.0, 127.0);
-        *v = (q - off) / inv;
+        *v = match model {
+            InputModel::Legacy(inv, off) => {
+                let q = (*v * inv + off).round_ties_even().clamp(-128.0, 127.0);
+                (q - off) / inv
+            }
+            InputModel::Device(iq, origin) => (iq.quantize(*v) as f32 - origin) / iq.inv,
+        };
     });
     out
 }
@@ -305,12 +328,37 @@ fn strided_rows(x: &Matrix, count: usize) -> Matrix {
 
 /// Alpha and clip minimizing the gain-weighted squared output error of the INT8 group.
 pub fn search_alpha_clip(x: &Matrix, w: &Matrix, inv: f32, off: f32) -> (f64, f64, Vec<f32>) {
-    let sub = strided_rows(x, if w.rows > WIDE_GROUP { 1024 } else { 2048 });
+    let best = search(x, w, Method::Search, &CLIPS, |_| Ok(InputModel::Legacy(inv, off))).unwrap();
+    (best.alpha, best.clip, best.sm)
+}
+
+/// Keep the decision made on the full calibration set with its smoothing vector.
+struct Candidate<I> {
+    alpha: f64,
+    clip: f64,
+    sm: Vec<f32>,
+    input: I,
+}
+
+fn search<I: Copy + Into<InputModel>>(
+    x: &Matrix,
+    w: &Matrix,
+    method: Method,
+    clips: &[f64],
+    input_for: impl Fn(&[f32]) -> Result<I, QuantError>,
+) -> Result<Candidate<I>, QuantError> {
+    let probe = matches!(method, Method::Rtn | Method::Gptq);
+    let (count, alphas): (usize, &[f64]) =
+        if probe { (32, &[0.3, 0.5, 0.7]) } else { (if w.rows > WIDE_GROUP { 1024 } else { 2048 }, &ALPHAS) };
+    let sub = strided_rows(x, count);
     let y = matmul_t(&sub, w);
     let smoothing = Smoothing::new(x, w);
-    let mut best: Option<(f64, f64, f64, Vec<f32>)> = None;
-    for &a in &ALPHAS {
+    let mut best: Option<(f64, Candidate<I>)> = None;
+    for &a in alphas {
         let sm = smoothing.vector(a);
+        let inv_sm: Vec<f32> = sm.iter().map(|v| 1.0 / v).collect();
+        let input = input_for(&inv_sm)?;
+        let model = input.into();
         let (q, s) = rtn_rows(&scale_cols(w, &sm));
         let mut wq = Matrix::new(w.rows, w.cols, q);
         wq.data.par_chunks_mut(w.cols.max(1)).zip(&s).for_each(|(row, &sr)| {
@@ -319,24 +367,42 @@ pub fn search_alpha_clip(x: &Matrix, w: &Matrix, inv: f32, off: f32) -> (f64, f6
             }
         });
         let wq = to_f64(&wq);
-        let inv_sm: Vec<f32> = sm.iter().map(|v| 1.0 / v).collect();
-        for &c in &CLIPS {
-            let (xn, gain) = normalize(&sub, &inv_sm, c as f32);
-            let yq = matmul_t_with(&to_f64(&dequant_input(&xn, inv, off)), &wq);
-            let mut e = 0f64;
-            for i in 0..yq.rows {
-                for j in 0..yq.cols {
-                    let d = yq.data[i * yq.cols + j] * gain[i] - y.data[i * y.cols + j];
-                    e += (d * d) as f64;
-                }
-            }
+        for &c in clips {
+            let (xn, gain) = normalize(&sub, &inv_sm, c as f32, model);
+            let yq = matmul_t_with(&to_f64(&dequant_input(&xn, model)), &wq);
+            let e = if probe { -mean_cosine(&y, &yq, &gain) } else { squared_error(&y, &yq, &gain) };
             if best.as_ref().is_none_or(|b| e < b.0) {
-                best = Some((e, a, c, sm.clone()));
+                best = Some((e, Candidate { alpha: a, clip: c, sm: sm.clone(), input }));
             }
         }
     }
-    let (_, a, c, sm) = best.unwrap();
-    (a, c, sm)
+    Ok(best.unwrap().1)
+}
+
+fn squared_error(exact: &Matrix, sim: &Matrix, gains: &[f32]) -> f64 {
+    let mut error = 0.0;
+    for (i, &gain) in gains.iter().enumerate() {
+        for (&p, &q) in exact.row(i).iter().zip(sim.row(i)) {
+            let d = q * gain - p;
+            error += (d * d) as f64;
+        }
+    }
+    error
+}
+
+fn mean_cosine(exact: &Matrix, sim: &Matrix, gains: &[f32]) -> f64 {
+    let mut cos = 0f64;
+    for (i, &gain) in gains.iter().enumerate() {
+        let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
+        for (&p, &q) in exact.row(i).iter().zip(sim.row(i)) {
+            let (p, q) = (p as f64, (q * gain) as f64);
+            dot += p * q;
+            na += p * p;
+            nb += q * q;
+        }
+        cos += dot / (na.sqrt() * nb.sqrt()).max(1e-8);
+    }
+    cos / sim.rows as f64
 }
 
 /// Alpha by mean row cosine under a per-tensor emulation (the quick probe used by Rtn and Gptq).
@@ -371,18 +437,7 @@ pub fn probe_alpha(x: &Matrix, w: &Matrix) -> (f64, Vec<f32>) {
             gains.push(g);
         }
         let sim = matmul_t(&xq, &wq);
-        let mut cos = 0f64;
-        for i in 0..sim.rows {
-            let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
-            for j in 0..sim.cols {
-                let (p, q) = (exact.data[i * sim.cols + j] as f64, (sim.data[i * sim.cols + j] * gains[i]) as f64);
-                dot += p * q;
-                na += p * p;
-                nb += q * q;
-            }
-            cos += dot / (na.sqrt() * nb.sqrt()).max(1e-8);
-        }
-        cos /= sim.rows as f64;
+        let cos = mean_cosine(&exact, &sim, &gains);
         if best.as_ref().is_none_or(|b| cos > b.0) {
             best = Some((cos, a, sm));
         }
@@ -494,20 +549,70 @@ impl Phases {
     }
 }
 
-/// Quantize one group: x [t x k] FP32 calibration inputs (unscaled), w [n x k] FP32 weights.
-pub fn quantize_group(x: &Matrix, w: &Matrix, method: Method, inv: f32, off: f32) -> Result<GroupResult, QuantError> {
+fn check_samples(x: &Matrix, w: &Matrix) -> Result<(), QuantError> {
     if x.cols != w.cols {
         return Err(QuantError::Shape { got: x.cols, want: w.cols });
     }
-    let mut ph = Phases::new();
-    let (alpha, clip, sm) = match method {
-        Method::Plus | Method::Search => search_alpha_clip(x, w, inv, off),
+    if x.cols == 0 || x.rows == 0 {
+        return Err(QuantError::NeedsCalibration("per-group quantization"));
+    }
+    Ok(())
+}
+
+/// Observe every row after smoothing, including tokens omitted by strided search or GPTQ.
+fn group_grid(x: &Matrix, in_scale: &[f32], policy: InputGridPolicy, clip: f32) -> Result<GridDecision, QuantError> {
+    let rows = x.into_iter().map(|row| row.iter().zip(in_scale).map(|(v, s)| v * s).collect::<Vec<_>>());
+    let range = (policy == InputGridPolicy::Calibrated).then_some((-clip, clip));
+    GridDecision::from_rows(rows, policy, true, range)
+}
+
+/// Quantize a group with a shared input grid. Only the calibrated policy permits clipping.
+/// For each smoothing candidate, the full activation set determines the admissible grid
+/// before the sampled output error ranks smoothing factors.
+pub fn quantize_group_with_grid(
+    x: &Matrix,
+    w: &Matrix,
+    method: Method,
+    policy: InputGridPolicy,
+) -> Result<(GroupResult, GridDecision), QuantError> {
+    if policy == InputGridPolicy::Calibrated {
+        let result = quantize_group(x, w, method, INV_UNIT, OFF_UNIT)?;
+        let grid = group_grid(x, &result.in_scale, policy, result.clip)?;
+        return Ok((result, grid));
+    }
+    check_samples(x, w)?;
+    let ph = Phases::new();
+    let best = search(x, w, method, &[1.0], |scale| group_grid(x, scale, policy, 1.0))?;
+    let grid = best.input;
+    let result = fit_group(x, w, method, best, ph)?;
+    Ok((result, grid))
+}
+
+/// Quantize one group with the original clip search and FP32 calibration arithmetic.
+pub fn quantize_group(x: &Matrix, w: &Matrix, method: Method, inv: f32, off: f32) -> Result<GroupResult, QuantError> {
+    check_samples(x, w)?;
+    let ph = Phases::new();
+    let input = InputModel::Legacy(inv, off);
+    let best = match method {
+        Method::Plus | Method::Search => search(x, w, method, &CLIPS, |_| Ok(input))?,
         Method::Rtn | Method::Gptq => {
-            let (a, sm) = probe_alpha(x, w);
-            (a, 1.0, sm)
+            let (alpha, sm) = probe_alpha(x, w);
+            Candidate { alpha, clip: 1.0, sm, input }
         }
     };
+    fit_group(x, w, method, best, ph)
+}
+
+fn fit_group(
+    x: &Matrix,
+    w: &Matrix,
+    method: Method,
+    best: Candidate<impl Into<InputModel>>,
+    mut ph: Phases,
+) -> Result<GroupResult, QuantError> {
     ph.mark("search");
+    let Candidate { alpha, clip, sm, input } = best;
+    let model = input.into();
     let in_scale: Vec<f32> = sm.iter().map(|v| 1.0 / v).collect();
     let wp = scale_cols(w, &sm);
     let (n, k) = (w.rows, w.cols);
@@ -529,10 +634,10 @@ pub fn quantize_group(x: &Matrix, w: &Matrix, method: Method, inv: f32, off: f32
     } else {
         x
     };
-    let (xn, gain) = normalize(x, &in_scale, clip as f32);
-    let xq = dequant_input(&xn, inv, off);
+    let (xn, gain) = normalize(x, &in_scale, clip as f32, model);
+    let xq = dequant_input(&xn, model);
     let gmean = (gain.iter().map(|&g| g as f64).sum::<f64>() / gain.len() as f64) as f32;
-    let wgt: Vec<f32> = gain.iter().map(|&g| (g / gmean) * (g / gmean)).collect();
+    let wgt: Vec<f32> = if gmean == 0.0 { vec![1.0; gain.len()] } else { gain.iter().map(|&g| (g / gmean) * (g / gmean)).collect() };
     // H = (xq * wgt)^T xq / T, FP32 like the reference, kept in FP64 for GPTQ
     let t = x.rows;
     let weighted = {
@@ -594,4 +699,73 @@ pub fn quantize_group(x: &Matrix, w: &Matrix, method: Method, inv: f32, off: f32
     }
     ph.mark("bias");
     Ok(GroupResult { q: q.iter().map(|&v| v as i8).collect(), s_w: s, bias, in_scale, clip: clip as f32, alpha: alpha as f32 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InputGridKind;
+
+    #[test]
+    fn grid_search_observes_fp24_rounding_boundaries() {
+        for (policy, x, code) in [(InputGridPolicy::Symmetric, 0.023545, 2), (InputGridPolicy::ZeroExact, 0.027575, 3)] {
+            let row = Matrix::new(1, 3, vec![1.0, x, 0.0]);
+            let grid = group_grid(&row, &[1.0; 3], policy, 1.0).unwrap();
+            let iq = grid.iq;
+            assert_eq!(iq.quantize(x), code);
+            assert_eq!((x * iq.inv + iq.off).round_ties_even(), (code + 1) as f32);
+            let xq = dequant_input(&row, grid.into());
+            assert_eq!(xq.data[1], (code as f32 - grid.reconstruction_offset()) / iq.inv);
+        }
+    }
+
+    #[test]
+    fn a_lower_calibration_mse_cannot_erase_signed_sub_step_values() {
+        let mut x = Matrix::new(4, 4, [1.0, 0.001, -0.001, -0.001].repeat(4));
+        for (i, row) in x.data.chunks_exact_mut(x.cols).enumerate() {
+            row.rotate_left(i);
+        }
+        // Identity projections make activation and output errors identical.
+        let w = Matrix::new(4, 4, (0..16).map(|i| if i % 5 == 0 { 1.0 } else { 0.0 }).collect());
+        let error = |policy| {
+            let grid = group_grid(&x, &[1.0; 4], policy, 1.0).unwrap();
+            squared_error(&x, &dequant_input(&x, grid.into()), &[1.0; 4])
+        };
+        assert!(error(InputGridPolicy::ZeroExact) < error(InputGridPolicy::Symmetric));
+        let (result, grid) = quantize_group_with_grid(&x, &w, Method::Search, InputGridPolicy::Auto).unwrap();
+        assert_eq!(grid.kind, InputGridKind::SymmetricUnit);
+        assert_eq!(result.clip, 1.0);
+    }
+
+    #[test]
+    fn only_calibrated_can_keep_a_lower_error_clipped_range() {
+        // Rotate each peak through every channel so all smoothing vectors are constant.
+        // With equal weights the two clipped peaks cancel in the output error.
+        let mut x = Matrix::new(64, 64, vec![-0.011; 64 * 64]);
+        for (i, row) in x.data.chunks_exact_mut(x.cols).enumerate() {
+            row[0] = 1.0;
+            row[1] = -1.0;
+            row[2..18].fill(0.011);
+            row.rotate_left(i);
+        }
+        let w = Matrix::new(1, 64, vec![1.0; 64]);
+        let fit = |policy| quantize_group_with_grid(&x, &w, Method::Search, policy).unwrap();
+        let (legacy, clipped) = fit(InputGridPolicy::Calibrated);
+        assert_eq!(legacy.clip, 0.95);
+        assert_eq!(clipped.iq, InputQuant::from_range(-0.95, 0.95).unwrap());
+        assert_eq!(clipped.stats.clip_fraction, 2.0 / 64.0);
+        let (auto, full) = fit(InputGridPolicy::Auto);
+        assert_eq!(auto.clip, 1.0);
+        assert_eq!(full.kind, InputGridKind::SymmetricUnit);
+        assert_eq!(full.stats.clip_fraction, 0.0);
+    }
+
+    #[test]
+    fn zero_gain_rows_have_finite_gptq_bias() {
+        let x = Matrix::new(2, 4, vec![0.0; 8]);
+        let w = Matrix::new(1, 4, vec![1.0; 4]);
+        let (result, grid) = quantize_group_with_grid(&x, &w, Method::Gptq, InputGridPolicy::Auto).unwrap();
+        assert_eq!(grid.kind, InputGridKind::ZeroExactUnit);
+        assert_eq!(result.bias, [0.0]);
+    }
 }

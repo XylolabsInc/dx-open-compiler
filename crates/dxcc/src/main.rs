@@ -8,7 +8,9 @@ use dxcc::{decode_linear, npy};
 use dxcc_command::{decode, fields};
 use dxcc_container::Dxnn;
 use dxcc_emit::{Options, Profile, compile_graph};
-use dxcc_quant::{ActivationCalibrator, MinMaxCalibrator, PercentileCalibrator, weight_quantizer};
+use dxcc_quant::{
+    ActivationCalibrator, GridDecision, InputGridKind, InputGridPolicy, MinMaxCalibrator, PercentileCalibrator, weight_quantizer,
+};
 use std::path::PathBuf;
 
 mod vla_row;
@@ -38,6 +40,9 @@ enum Cmd {
         /// Activation range: minmax or a percentile such as p99.99
         #[arg(long, default_value = "minmax")]
         act: String,
+        /// Input grid for raw or --plus inputs (auto, symmetric, zero-exact, calibrated)
+        #[arg(long, default_value = "calibrated", value_parser = grid_policy)]
+        input_grid: InputGridPolicy,
         /// Write the quantization decisions as JSON
         #[arg(long)]
         report: Option<PathBuf>,
@@ -63,6 +68,22 @@ enum Cmd {
         /// With --plus: also write PREFIX.q.i8, PREFIX.S.f32 and PREFIX.B.f32 (raw little-endian)
         #[arg(long)]
         tensors: Option<PathBuf>,
+    },
+    /// Select an INT8 input grid from saved activation rows (last dimension = channels)
+    InputGrid {
+        calib: PathBuf,
+        /// Divide each nonzero row by its absmax, after any external channel scaling
+        #[arg(long)]
+        normalized: bool,
+        /// auto, symmetric, zero-exact or calibrated
+        #[arg(long, default_value = "auto", value_parser = grid_policy)]
+        policy: InputGridPolicy,
+        /// Measure clipping against a previous range in device input units
+        #[arg(long, value_name = "LO,HI", allow_hyphen_values = true, value_parser = grid_range)]
+        existing_range: Option<(f32, f32)>,
+        /// Print the decision and activation statistics as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Apply the ONNX rewrites (pow2, div-const, softmax, rmsnorm, rotate-half) and write the model
     Rewrite {
@@ -474,11 +495,66 @@ fn target(name: &str) -> Result<Box<dyn dxcc_target::Target>> {
 
 fn rows(a: &npy::Array) -> Result<Vec<Vec<f32>>> {
     let n = *a.shape.first().context("empty array")?;
-    if n == 0 {
+    if n == 0 || a.data.is_empty() {
         bail!("no samples");
     }
     let w = a.data.len() / n;
     Ok(a.data.chunks_exact(w).map(<[f32]>::to_vec).collect())
+}
+
+fn grid_policy(s: &str) -> Result<InputGridPolicy, String> {
+    match s {
+        "auto" => Ok(InputGridPolicy::Auto),
+        "symmetric" => Ok(InputGridPolicy::Symmetric),
+        "zero-exact" => Ok(InputGridPolicy::ZeroExact),
+        "calibrated" => Ok(InputGridPolicy::Calibrated),
+        _ => Err(format!("unknown input grid {s} (auto, symmetric, zero-exact, calibrated)")),
+    }
+}
+
+fn grid_range(s: &str) -> Result<(f32, f32)> {
+    let (lo, hi) = s.split_once(',').context("expected LO,HI")?;
+    let (lo, hi) = (lo.trim().parse::<f32>()?, hi.trim().parse::<f32>()?);
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        bail!("expected finite LO < HI");
+    }
+    Ok((lo, hi))
+}
+
+fn grid_name(kind: InputGridKind) -> &'static str {
+    match kind {
+        InputGridKind::SymmetricUnit => "symmetric-unit",
+        InputGridKind::ZeroExactUnit => "zero-exact-unit",
+        InputGridKind::Calibrated => "calibrated",
+        InputGridKind::CalibratedZeroExact => "calibrated-zero-exact",
+    }
+}
+
+fn add_grid(v: &mut serde_json::Value, grid: &GridDecision) {
+    let s = &grid.stats;
+    v["input_grid_policy"] = match grid.policy {
+        InputGridPolicy::Auto => "auto",
+        InputGridPolicy::Symmetric => "symmetric",
+        InputGridPolicy::ZeroExact => "zero-exact",
+        InputGridPolicy::Calibrated => "calibrated",
+    }
+    .into();
+    v["input_grid"] = grid_name(grid.kind).into();
+    v["grid_reason"] = grid.reason.into();
+    v["range"] = serde_json::json!(grid.range);
+    v["inv"] = grid.iq.inv.into();
+    v["off"] = grid.iq.off.into();
+    v["stats"] = serde_json::json!({
+        "rows": s.rows, "cols": s.cols, "normalized": s.normalized,
+        "min": s.min, "max": s.max, "absmax": s.absmax,
+        "row_max_p50": s.row_max_p50, "row_max_p99": s.row_max_p99, "row_max_max": s.row_max_max,
+        "zero_fraction": s.zero_fraction, "sub_step_mass": s.sub_step_mass, "sub_step_row_p90": s.sub_step_row_p90,
+        "signed_sub_step_row_max": s.signed_sub_step_row_max,
+        "collapsed_sub_step_row_max": s.collapsed_sub_step_row_max, "sign_balance": s.sign_balance,
+        "sub_step_sign_balance": s.sub_step_sign_balance, "magnitude_balance": s.magnitude_balance,
+        "unit_mse_ratio": s.unit_mse_ratio,
+        "clip_range": s.clip_range, "clip_fraction": s.clip_fraction,
+    });
 }
 
 fn rmap_of(d: &Dxnn) -> Vec<(String, Vec<u8>)> {
@@ -506,6 +582,41 @@ fn main() -> Result<()> {
     }
     dxcc_quant::set_threads(threads);
     match Cli::parse().cmd {
+        Cmd::InputGrid { calib, normalized, policy, existing_range, json } => {
+            let x = npy::read(calib)?;
+            let cols = *x.shape.last().context("expected an activation tensor")?;
+            if x.data.is_empty() {
+                bail!("empty activation tensor");
+            }
+            let rows = x.data.chunks_exact(cols);
+            let grid = GridDecision::from_rows(rows, policy, normalized, existing_range)?;
+            if json {
+                let mut v = serde_json::json!({});
+                add_grid(&mut v, &grid);
+                println!("{v}");
+            } else {
+                let stats = &grid.stats;
+                println!(
+                    "{} range=[{}, {}] inv={} off={} ({})",
+                    grid_name(grid.kind),
+                    grid.range.0,
+                    grid.range.1,
+                    grid.iq.inv,
+                    grid.iq.off,
+                    grid.reason
+                );
+                println!(
+                    "zero_fraction={:.6} sub_step_mass={:.6} sub_step_row_p90={:.6} collapsed_row_max={:.6} sign_balance={:.6} unit_mse_ratio={:.4} clip_fraction={:.6}",
+                    stats.zero_fraction,
+                    stats.sub_step_mass,
+                    stats.sub_step_row_p90,
+                    stats.collapsed_sub_step_row_max,
+                    stats.sign_balance,
+                    stats.unit_mse_ratio,
+                    stats.clip_fraction
+                );
+            }
+        }
         Cmd::Compile {
             model,
             calib,
@@ -513,6 +624,7 @@ fn main() -> Result<()> {
             target: t,
             weights,
             act,
+            input_grid,
             report,
             profile,
             compat_dxcom_strings,
@@ -544,11 +656,11 @@ fn main() -> Result<()> {
                 if std::env::var_os("DXCC_PROFILE").is_some() {
                     eprintln!("profile load: {:.3}s", t0.elapsed().as_secs_f64());
                 }
-                if x.shape.len() < 2 {
+                if x.shape.len() < 2 || x.data.is_empty() {
                     bail!("calibration must have samples on the first axis");
                 }
                 let samples = dxcc_quant::Matrix::new(x.shape[0], x.data.len() / x.shape[0], x.data);
-                let mut pc = dxcc_emit::compile_graph_plus(tg.as_ref(), &graph, &samples, method, &prof, split)?;
+                let mut pc = dxcc_emit::compile_graph_plus_with_grid(tg.as_ref(), &graph, &samples, method, &prof, split, input_grid)?;
                 let paths: Vec<PathBuf> = if pc.graphs.len() == 1 {
                     vec![output.clone()]
                 } else {
@@ -560,14 +672,18 @@ fn main() -> Result<()> {
                     d.write(p)?;
                 }
                 let hs = &pc.host;
-                let v = serde_json::json!({
-                    "method": hs.method, "alpha": hs.alpha, "clip": hs.clip, "inv": pc.inv, "off": pc.off,
+                let mut v = serde_json::json!({
+                    "method": hs.method, "alpha": hs.alpha, "clip": hs.clip,
                     "host_input": "xn = (x * in_scale) / max|x * in_scale| per token",
                     "host_output": "y = device_output * max|x * in_scale| + bias",
                     "graphs": paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(),
                     "in_scale": hs.in_scale, "bias": hs.bias,
                 });
+                add_grid(&mut v, &pc.grid);
                 std::fs::write(&scales, serde_json::to_string(&v)?)?;
+                if let Some(path) = report {
+                    std::fs::write(path, serde_json::to_string_pretty(&v)?)?;
+                }
                 if let Some(prefix) = tensors {
                     let with = |ext: &str| PathBuf::from(format!("{}.{ext}", prefix.display()));
                     std::fs::write(with("q.i8"), pc.q.iter().map(|&v| v as u8).collect::<Vec<u8>>())?;
@@ -596,7 +712,7 @@ fn main() -> Result<()> {
             if let Some(v) = compile_version {
                 prof.compile_version = v;
             }
-            let opts = Options { weights: wq.as_ref(), profile: prof, calib_method: method };
+            let opts = Options { weights: wq.as_ref(), profile: prof, calib_method: method, input_grid };
             let (mut d, qz) = compile_graph(tg.as_ref(), &graph, &samples, cal.as_mut(), &opts)?;
             d.write(&output)?;
             println!(
@@ -611,8 +727,8 @@ fn main() -> Result<()> {
                 weights
             );
             if let Some(r) = report {
-                let v = serde_json::json!({"k": qz.spec.k, "n": qz.spec.n, "range": [qz.range.0, qz.range.1], "inv": qz.iq.inv, "off": qz.iq.off,
-                    "weights": weights, "act": act, "samples": samples.len()});
+                let mut v = serde_json::json!({"k": qz.spec.k, "n": qz.spec.n, "weights": weights, "act": act, "samples": samples.len()});
+                add_grid(&mut v, &qz.grid);
                 std::fs::write(r, serde_json::to_string_pretty(&v)?)?;
             }
         }

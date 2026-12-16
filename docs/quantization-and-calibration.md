@@ -2,7 +2,7 @@
 
 ## Activation codes and prefix scales
 
-The activation converter maps FP32 to signed INT8. We fit its constants against black-box compiles and measured the rounding on DX-M1 with identity and random weights. In the code below, `r15` rounds to 15 mantissa bits, `t15` truncates to the same precision and `eps` is FP32 machine epsilon. `s_w` is the weight step of one output row. `S` and `B` are that row's scale and bias in the weight prefix. See [the arithmetic implementation](../crates/dxcc-quant/src/numerics.rs) and [runs S2 and S3](../ORIGINS.md#s-runs-on-our-own-dx-m1-modules).
+The DX-M1 converter maps FP32 to signed INT8. In [the arithmetic model](../crates/dxcc-quant/src/numerics.rs), `r15` rounds to 15 mantissa bits, `t15` truncates to the same precision and `eps` is `2^-23`. For a calibrated range, each output row has a weight step `s_w` and a prefix `(S, B)`.
 
 ```text
 s   = (hi - lo) / 255 + eps
@@ -17,17 +17,39 @@ S   = r15(s_w * s)
 B   = r15(bias - s_w * s * zp * sum(q_w))
 ```
 
-The prefix uses the unrounded zero point in its correction. On a symmetric `[-1, 1]` calibration range the reference graph has `inv = 127.49805` and `off = -0.50193787`. Exact zero becomes code `-1`, so every zero in a sparse row can contribute a small bias. An integral zero point keeps zero exact. The two-plane graphs use `off = 0`. The sparse-input probes measured host/device agreement within `1.5e-5` even when almost all inputs were zero. See [the grid derivation](../FORMAT.md#5-quantization-constants) and [run S11](../ORIGINS.md#s-runs-on-our-own-dx-m1-modules).
+The calibrated prefix uses the unrounded zero point. See [the grid derivation](../FORMAT.md#5-quantization-constants).
 
-### Zero on the grid: open finding
+## Per-graph input grid
 
-Runtimes that scale each row to a maximum of 1 before the NPU converts it need a calibration range that covers `[-1, 1]`. A narrower or asymmetric range clips the largest entries of every row. Moving zero onto the grid with the range `[-128/127, 1]` (`inv = 126.99805`, `off = -0.0019378`) removes both the clipping and the half-step bias, but on DX-M1 it does not always help:
+`dxcc compile` defaults to `--input-grid calibrated`. This preserves the activation calibrator or the original `--plus` clip search. Use `auto` to select once per graph, including all output shards. The other policies force `symmetric` or `zero-exact`.
 
-- SmolVLA, clipped and sparse-positive inputs. DX-COM calibrated 13 of the 198 SmolVLA row graphs to asymmetric ranges: all 12 vision feed-forward down projections, whose inputs come after GELU and are mostly small and positive, and one time-embedding projection. `vision_00_down` was about `[-0.68, 1.0]`. Rows scaled to +-1 clipped, and only 15 of 64 evaluation cases stayed within tolerance on the device. With every graph compiled on the zero-exact range and GPTQ 8-bit weights, 63 of 64 passed.
-- Qwen3-0.6B, a clipped range. Twelve down projections were compiled with a +-0.95 range. Rewriting only those 12 to the zero-exact range lowered chat KL after a 16-row prompt from 0.0270 to 0.0173 and token-by-token chat KL from 0.0406 to 0.0347. WikiText-2 KL fell 3 to 5%, and the 33-item answer check went from 21 to 22.
-- Qwen3-0.6B, every graph. Rewriting all 243 graphs lowered WikiText-2 KL by 8 to 9% and chat KL after the prompt by 45%. Token-by-token chat KL rose 46%, from 0.0406 to 0.0595. The loss sits in the chat-template and prompt rows of four prompts, where one outlier dominates the row and most entries fall below one 8-bit step. The symmetric grid keeps their sign as +-0.5 step; the zero-exact grid rounds them to zero.
+| Normalized grid | Range | FP24 `inv`, `off` (bits) | Codes at −0.001, 0, +0.001 |
+| --- | --- | --- | --- |
+| Symmetric, mid-riser | `[-1, 1]` | `0x42FEFF00`, `0xBF007F00` | −1, −1, 0 |
+| Zero-exact, mid-tread | `[-128/127, 1]` | `0x42FDFF00`, `0xBAFDFF00` | 0, 0, 0 |
 
-Fix only graphs whose range is narrower than the runtime's row scaling, one graph at a time, and measure KL on the prompt path and token by token, plus the answer check, each time.
+The symmetric grid represents small signed values near ±0.5 step. On a zero row its error is about `-0.498 * S * sum(q_w)`. The zero-exact grid removes this bias but rounds most values inside half a step to zero. Its conversion offset is about −0.001938 because of `eps`. Reconstruction and prefix correction use code 0 as the origin.
+
+The [selector](../crates/dxcc-quant/src/grid.rs) measures the sub-step band `0 < |x| < row_absmax / 254` and the collapsed noise band `|x| < row_absmax / 1016` (a quarter of a half-step, where mid-riser error exceeds mid-tread error by at least 4x because `E_sym(u) - E_zex(u) = delta * (delta / 4 - |u|)`). Sign balance is the smaller sign count divided by the nonzero count, computed overall and in the band. `unit_mse_ratio` is `MSE(SymmetricUnit) / MSE(ZeroExactUnit)` under the device FP24 converter on row-normalized nonzero inputs.
+
+1. Choose zero-exact if any nonzero row has at least 98% of entries inside the collapsed noise band `|x| < row_absmax / 1016`, where an extreme outlier would cause mid-riser quantization to inflate nearly every channel.
+2. Preserve signed inputs if at least 25% of entries are in the sub-step band and both sign balances reach 25%, either across the tensor or on **any one row** whose in-band mean magnitude is at least `row_absmax / 1016`. A rare chat token can fall outside the reported 90th percentile.
+3. Otherwise choose zero-exact if at least 25% of entries are exactly zero, either sign supplies at most 14% of nonzeros or 20% of absolute magnitude, sign balance is at most 18% with `unit_mse_ratio >= 1.10`, or the shorter side of the observed range is at most 35% of the longer side. The magnitude and MSE-ratio checks catch GELU and sparse-positive outputs without flipping balanced signed layers.
+4. Default to the signed grid. A lower average calibration error alone cannot switch a balanced signed layer to zero-exact. On Qwen3-0.6B, changing every graph to zero-exact improved WikiText-2 KL by 8 to 9% while token-by-token chat KL rose 46%.
+
+With `--plus`, every nonzero row reaches magnitude 1 after channel scaling and normalization. `auto`, `symmetric` and `zero-exact` set `clip = 1` and cover both endpoints. A range of ±0.95 clips every such row. A range of `[-0.68, 1]` clips negative peaks even if calibration saw only positive peaks.
+
+Raw linear and convolution inputs keep the calibrated interval `[lo, hi]` in their original units. The signed choice preserves that interval. Forced symmetric uses ±`max(|lo|, |hi|)`. The zero-exact choice fixes the offset at 0 and uses `max(-lo/128, hi/127) + eps` to cover both ends.
+
+```sh
+dxcc compile layer.onnx --calib x.npy --input-grid auto --report q.json -o layer.dxnn
+dxcc compile layer.onnx --calib x.npy --plus plus --input-grid auto --scales host.json -o row.dxnn
+dxcc input-grid scaled.npy --normalized --existing-range -0.95,0.95 --policy auto --json
+```
+
+`input-grid` treats the last axis as channels and defaults to `auto`. For a `--plus` comparison, supply rows multiplied by the exported `in_scale`. `--normalized` divides each nonzero row by its absmax. Omit it for raw inputs and flatten each convolution sample into one row.
+
+`--json`, `--report` and `--scales` record `input_grid`, `grid_reason`, the chosen range, conversion constants and `stats`. The reported `clip_fraction` counts entries outside `stats.clip_range` before selection. For the standalone command this defaults to `[-1, 1]`.
 
 ## Choosing the quantizer
 
@@ -43,7 +65,7 @@ See [the Rust quantizers](../crates/dxcc-quant/src/lib.rs), [calibration sample 
 
 ## Per-projection scales
 
-`compile --plus` calibrates one projection group at a time. The `rtn` and `search` variants use rounded weights, while `gptq` and `plus` apply GPTQ. The `search` and `plus` variants search a smoothing exponent over 0.0 to 0.8 and clips of 1.0, 0.95, 0.90 and 0.85 against quantized output error. The chosen clip is folded into the input conversion. The host applies the transformations exported by `--scales` for every token. See [the per-group quantizer](../crates/dxcc-quant/src/plus.rs) and [the CLI scale export](../crates/dxcc/src/main.rs).
+`compile --plus` calibrates one projection group at a time. The `rtn` and `search` variants round weights, while `gptq` and `plus` apply GPTQ. With `calibrated`, `search` and `plus` search smoothing exponents from 0.0 to 0.8 and clips of 1.0, 0.95, 0.90 and 0.85. The graph folds the chosen clip into the conversion. With `auto`, the [per-group quantizer](../crates/dxcc-quant/src/plus.rs) checks every scaled row for each smoothing candidate before ranking candidates by sampled output error. Search and GPTQ use FP24 input conversion on the selected grid. The host applies the [exported scales](../crates/dxcc/src/main.rs) for every token.
 
 ```text
 scaled  = x * in_scale
@@ -65,14 +87,14 @@ dxcc ffn2 prepared-w6 --device-split --bits 6 -o l00_ffn.dxnn
 dxcc validate l00_ffn.dxnn
 ```
 
-`dxcc pack --bits auto` selects the smallest storable width per tile. An explicit width requires that the code range and tile byte alignment fit. `pack` changes storage and preserves integer codes, so quantize on the target grid beforehand. Compare with the same codes stored as INT8 to test packing independently of quantization. Compact packing shrinks the weight section when the intervening data can move. In-place packing shrinks the fetches while keeping the section size. Packed output matched its INT8-stored controls on silicon in [runs S18 and S19](../ORIGINS.md#s-runs-on-our-own-dx-m1-modules). The [packer](../crates/dxcc-target/src/m1a_pack.rs) implements the relocation and width rules.
+`dxcc pack --bits auto` selects the smallest storable width per tile. An explicit width requires that the code range and tile byte alignment fit. `pack` changes storage and preserves integer codes, so quantize on the target grid beforehand. Compare with the same codes stored as INT8 to test packing independently of quantization. Compact packing shrinks the weight section when the intervening data can move. In-place packing shrinks the fetches while keeping the section size. Packed output matched its INT8-stored controls on silicon. The [packer](../crates/dxcc-target/src/m1a_pack.rs) implements the relocation and width rules.
 
-The open fused FFN parity evidence from run S18 covers W4 and W6. The W2 probe for that graph produced all-zero outputs, leaving parity for nonzero W2 outputs open.
+The fused FFN matched its INT8 control at W4 and W6. The W2 probe produced all-zero outputs, so parity for nonzero W2 outputs remains open.
 
 ## What to calibrate and test
 
-Use real projection activations from the intended workload, including the input to each nonlinear block. The shipped Qwen3 and LFM3 pack builders default to 48 WikiText training sequences of length 512. The project evaluated different data, including WikiText-2 test blocks and chat prompts. On real activation rows, calibrating for one distribution can make the other worse. For example, the WikiText-calibrated Qwen3-0.6B pack gave WikiText KL 0.0146 and chat KL 0.0438. The DX-COM pack measured 0.0446 and 0.0314 on the same evaluations. For vision, keep calibration images disjoint from the held-out images used for top-1 or mAP. See [the pack scripts](../tools/llm/qwen3_plus.py), [the benchmark traces](../BENCHMARKS.md#llm-packs) and [run S28](../ORIGINS.md#s-runs-on-our-own-dx-m1-modules).
+Use real projection activations from the intended workload, including the input to each nonlinear block. The shipped Qwen3 and LFM3 pack builders default to 48 WikiText training sequences of length 512. The project evaluated different data, including WikiText-2 test blocks and chat prompts. On real activation rows, calibrating for one distribution can make the other worse. For example, the WikiText-calibrated Qwen3-0.6B pack gave WikiText KL 0.0146 and chat KL 0.0438. The DX-COM pack measured 0.0446 and 0.0314 on the same evaluations. For vision, keep calibration images disjoint from the held-out images used for top-1 or mAP. See [the pack scripts](../tools/llm/qwen3_plus.py) and [the benchmark traces](../BENCHMARKS.md#llm-packs).
 
-- Large gated activations can exceed a fused graph's static range and saturate its INT8 planes. Enlarging the range reduces clipping but coarsens the main plane's step. The FFN preparation code defaults to twice the largest observed magnitude for the input and gated product. On 256 rows from Qwen3-0.6B layer 2, the measured cosine to FP32 of the down projection went from `-0.016` with one static grid to `0.995` with host absmax rescaling. Compare both the product and its packed input planes against held-out activations. See [the FFN prep code](../tools/llm/ffn2.py) and [run S6](../ORIGINS.md#s-runs-on-our-own-dx-m1-modules).
-- There is also a conversion-size limit. A 128-row FFN's second plane was wrong in a silicon probe with a quantizer and dequantizer spanning 32768 values per command. Splitting those conversions into 16384-value chunks fixed the mismatch. Use stage outputs to distinguish shape-dependent conversion failures from saturation. See [run S16](../ORIGINS.md#s-runs-on-our-own-dx-m1-modules).
+- Large gated activations can exceed a fused graph's static range and saturate its INT8 planes. Enlarging the range reduces clipping but coarsens the main plane's step. The FFN preparation code defaults to twice the largest observed magnitude for the input and gated product. On 256 rows from Qwen3-0.6B layer 2, the measured cosine to FP32 of the down projection went from `-0.016` with one static grid to `0.995` with host absmax rescaling. Compare both the product and its packed input planes against held-out activations. See [the FFN prep code](../tools/llm/ffn2.py).
+- There is also a conversion-size limit. A 128-row FFN's second plane was wrong in a silicon probe with a quantizer and dequantizer spanning 32768 values per command. Splitting those conversions into 16384-value chunks fixed the mismatch. Use stage outputs to distinguish shape-dependent conversion failures from saturation.
 - Weight-width sensitivity varies across layers and projections. The LFM3-1.7B emulator measured WikiText/chat KL of 0.046/0.040 at W6, 0.080/0.081 at a 5.22-bit mix, and 0.308/0.314 at W4 throughout. This mix assigns widths using the KL change of one projection group at a time, then scores the full combined model. Measure held-out logits and greedy answers before selecting a mix, and confirm the selected graphs on silicon. See [the per-group width study](../BENCHMARKS.md#widths-per-projection-group).
