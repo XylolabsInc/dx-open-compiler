@@ -20,7 +20,7 @@ Stored as a standard DXNN v9 `"str"` section under `header.data.xylo_ext`:
 
 Payload holds UTF-8 JSON alongside `graph_info`, `compile_config`, `rmap`, `weight`, and `rmap_info`. Attaching updates `payload_offset`, `payload_size`, 32-byte prelude header length, and IEEE CRC-32:
 
-- Stock DX-RT and `dxnn::parse` ignore unknown keys under `header.data` (`header.data.xylo_ext` uses plain ASCII keys `type`, `offset`, `size`).
+- `dxnn::parse` ignores unknown keys under `header.data` (`header.data.xylo_ext` uses plain ASCII keys `type`, `offset`, `size`); stock DX-RT compatibility on files containing `xylo_ext` is untested.
 - `strip_xylo_ext` restores the original `.dxnn` byte for byte.
 - Readers also accept an inline JSON object at `header.data.xylo_ext` when not a 3-key descriptor.
 
@@ -32,7 +32,7 @@ Payload holds UTF-8 JSON alongside `graph_info`, `compile_config`, `rmap`, `weig
 | `quant` | `QuantExt` (optional) | Mixed-bitwidth, two-plane residual, outlier channel, and group quant metadata |
 | `io_hints` | `IoHints` (optional) | Declarative RGB norm/letterbox, YOLO decode/NMS, Softmax/TopK, audio Mel/STFT hints |
 | `hybrid_dag` | `HybridDag` (optional) | Multi-cut CPU/NPU DAG joining NPU subgraphs (`npu_0..k`) with host ops |
-| `exec_chain` | `ExecChainSpec` (optional) | On-device LPDDR5 inter-graph aliases and 3-core async schedule for `dxm1-open 3.2.2` ABI 4 (`EXEC_CHAIN` / `EXEC_SUBMIT`) |
+| `exec_chain` | `ExecChainSpec` (optional) | Declarative LPDDR5 inter-graph alias and schedule metadata targeting `dxm1-open 3.2.2` ABI 4 (planners emit plans only; see section 1.6 for driver and runtime execution limits) |
 
 ### 1.3 `quant` (`QuantExt`)
 
@@ -74,12 +74,12 @@ Topological DAG (`inputs: DagTensorSpec[]`, `outputs: DagTensorSpec[]`, `nodes: 
 
 ### 1.6 `exec_chain` (`ExecChainSpec`)
 
-Targets `dxm1-open 3.2.2` ABI 4 (`FAST_CAPS_V2`, `EXEC_CHAIN`, `EXEC_SUBMIT`, `EXEC_WAIT`):
+Declarative schedule schema targeting `dxm1-open 3.2.2` ABI 4 (`FAST_CAPS_V2`, `EXEC_CHAIN`, `EXEC_SUBMIT`, `EXEC_WAIT`). Current `dx-pack` planners only compute plans from this metadata and do not drive multi-core async pipelines on hardware. In `dxm1-open 3.2.2`, `EXEC_CHAIN` runs 2 to 8 single-graph plans synchronously and requires matching LPDDR5 offset, byte count, and tensor layout between producer and consumer rather than arbitrary buffer aliases (`dx-open-driver` `driver/README.md`, `dx-open-runtime` `docs/architecture.md`):
 
 - `abi_version` (default `4`), `max_chain` (default `8`).
 - `steps`: ordered `ChainStep[]` (`step_id`, `graph_name`, `schedule`: `SingleCore` | `ThreeCoreBatch { batch_group }` | `AsyncOverlap { pipeline_stage }`, `skip_in`, `skip_out`, optional `spin_us`).
-- `aliases`: `BufferAlias[]` binding `(src_step, src_output_offset)` to `(dst_step, dst_input_offset)` for `byte_len` LPDDR5 bytes (`zero_copy: true`).
-- `async_pipeline`: optional `{ stages, num_cores, use_exec_submit, use_exec_chain }`.
+- `aliases`: declarative `BufferAlias[]` describing `(src_step, src_output_offset)` to `(dst_step, dst_input_offset)` for `byte_len` LPDDR5 bytes (`zero_copy: true`).
+- `async_pipeline`: optional declarative `{ stages, num_cores, use_exec_submit, use_exec_chain }`.
 
 ## 2. Unified `.dxpack` (`DXPK` v1) Container Format
 
@@ -133,7 +133,7 @@ Every payload section begins on a 4096-byte boundary (`file_offset % 4096 == 0`)
 
 Graphs sharing packed weights (`prefill_128`, `prefill_32`, `prefill_8`, `decode_1`, `lm_head`) reference `(pool_id, pool_offset, graph_weight_offset, byte_len)` slices in one `WeightPool`:
 
-1. Whole-blob deduplication: identical SHA-256 blobs share one contiguous slice (`direct_alias = true`), uploaded once to LPDDR5 and bound to every referencing graph's `weight_offset` to avoid duplicate LPDDR5 copies and bank swaps on 3.92 GiB DX-M1 modules.
+1. Whole-blob deduplication: identical SHA-256 blobs share one contiguous slice (`direct_alias = true`) on disk and in `dx-pack`'s weight-pool planner, designed so a shared-pool loader can avoid duplicate LPDDR5 copies and bank swaps on 3.92 GiB DX-M1 modules. Current `dx_open_pack` hardware execution (`DxRtBackend` in `dx-open-runtime` `hybrid.rs`) materializes standalone `.dxnn` files and uploads each graph's weights separately.
 2. Tile/chunk deduplication: partially overlapping graphs share 4 KiB-aligned pool chunks with byte-exact reconstruction.
 
 ### 2.5 Aligned host tensor store and declarative `ArchSpec`
