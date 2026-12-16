@@ -234,6 +234,7 @@ fn ffn() -> Result<Probe> {
         f,
         k,
         inv_x: up.inv,
+        off_x: 0.0,
         q13: &up.q,
         s13: &up.s,
         b13: Some(&up.b),
@@ -242,8 +243,11 @@ fn ffn() -> Result<Probe> {
         b2: Some(&down.b),
         silu: &table,
         device_split: true,
-        down_split: 2,
+        one_plane_in: false,
+        one_plane_down: false,
+        down_k_split: 2,
         wbits: [6, 4],
+        compact_ops: false,
     })?;
     let silu = table.breaks.into_iter().chain(table.slope).chain(table.icpt).collect();
     Ok(Probe::new(

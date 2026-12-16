@@ -44,3 +44,23 @@ Dense packs use 16-row `pXX_{qkv,o,mlp_in,mlp_out}` graphs + optional `balanced_
 ## Outliers
 
 Standalone dense down projections move top-`k` scaled channels to host BF16 (`outlier_k.txt`, `down_wt.bf16`), zeroing them on NPU. Fused FFNs lack a host boundary and depend on fitted ranges + two-plane inputs; keep an unfused reference on outlier-heavy layers ([`dense.rs`](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/crates/dx-llm/src/dense.rs#L12-L27), [BENCHMARKS.md](../BENCHMARKS.md#linear-chains-in-one-graph)).
+
+## Multi-layer decode, chain, and prefill emitters
+
+Additional subcommands emit native SRAM RMSNorm and multi-layer fused decode/prefill graphs (`dxcc rmsnorm`, `dxcc mega`, `dxcc conv-mega`, `dxcc lfm-chain`, `dxcc gemma4-mega`, `dxcc shortconv2`, `dxcc ffn2 --prefill-seq S`, and `dxcc compile --k-split` / `--prefill-seq S`).
+
+| Emitter | Graph scope | Silicon parity status |
+| --- | --- | --- |
+| `dxcc rmsnorm` | Standalone SRAM RMSNorm (`--fast-rsqrt` optional) | No per-graph parity record (`m1a_check` + host command replay) |
+| `dxcc mega` (incl. `fused_head`, `split-a`/`split-b`) | Attention `o_proj`, residuals, RMSNorm, SwiGLU FFN, optional next QKV or LM head | No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published |
+| `dxcc conv-mega` | 4-tap or pre-summed 1-tap ShortConv, residuals, RMSNorm, SwiGLU FFN, optional next projection | No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published |
+| `dxcc lfm-chain` (incl. `fused_head`) | Optional attention post-block + K consecutive ShortConv+FFN blocks + next projection or LM head | No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published |
+| `dxcc gemma4-mega` | Gemma 4 post-attention `o_proj`, GeLU FFN, PLE gate/up, next QKV or final RMSNorm | No per-graph parity record (`m1a_check` + host command replay) |
+| `dxcc shortconv2` | ShortConv with host-summed past taps returning output + current `B * x_in` | No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published |
+| `dxcc ffn2 --prefill-seq S` | Batched `[1, D, 1, S]` fused FFN (`S <= 128`, or `S <= 64` with `--two-plane-down`) | No per-graph parity record (`m1a_check` + host command replay) |
+
+Three opt-in CLI flags alter the emitted command stream (all default to off; see [FORMAT.md](../FORMAT.md#4b-graphs-of-several-layers)):
+
+- `--compact-ops` (`ffn2`, `sconv`): opts into scaled binary add, SRAM `0x8080` `SiLU * up` multiply, and free-list arena compaction (saving 7-9 commands on two-plane FFN and 2 commands on ShortConv). Off by default so standalone `ffn2` and `sconv` decode graphs preserve `main`'s shipped emission byte-for-byte.
+- `--fast-rsqrt` (`rmsnorm`, `mega`, `conv-mega`, `lfm-chain`, `gemma4-mega`): replaces the default 3-table PWL reciprocal square root seed + 1-step Newton update (6 SRAM commands per RMSNorm) with a 1-table PWL seed + 1-step Newton update (4 SRAM commands, saving 2 commands per RMSNorm). Covers variances `[9.5e-7, 1024]` (`eps < 1e-5`) or `[3.8e-6, 4096]` (`eps >= 1e-5`) to `~3.4e-4` relative error; outside that variance range the 1-table seed saturates, so keep it off when activations can fall outside those bounds. In end-to-end Llama-3.2-3B-Instruct evaluation it shifted WikiText-2 KL by `+0.000003` with `512/512` top-1 agreement against the 3-table emitter.
+- `--fuse-add-rms` (`mega` with `--one-plane-norm`): merges residual `Add`, `OUTPUT` DRAM store of the residual sum, `RMSNorm`, and INT8 quantization into one SRAM layer (`add_rmsnorm_quant`), skipping the DRAM re-read of the residual sum. Matches separate `Add` + `rmsnorm_quant` in host command replay (no per-graph parity record).

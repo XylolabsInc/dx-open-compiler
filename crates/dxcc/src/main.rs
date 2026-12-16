@@ -7,17 +7,47 @@ use clap::{Parser, Subcommand};
 use dxcc::{decode_linear, npy};
 use dxcc_command::{decode, fields};
 use dxcc_container::Dxnn;
-use dxcc_emit::{Options, Profile, compile_graph};
+use dxcc_emit::{KSplit, LinearOptions, Options, Profile, compile_graph_with};
 use dxcc_quant::{ActivationCalibrator, MinMaxCalibrator, PercentileCalibrator, weight_quantizer};
 use std::path::PathBuf;
 
+mod graphs;
 mod vla_row;
+
+fn parse_k_split(value: &str) -> Result<KSplit, String> {
+    match value {
+        "auto" => Ok(KSplit::Auto),
+        "1" | "2" | "3" | "4" => Ok(KSplit::Count(value.parse().unwrap())),
+        _ => Err("expected auto, 1, 2, 3 or 4".into()),
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "dxcc", version, about = "Open-source compiler for DEEPX NPUs")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(clap::Args)]
+struct LayerArgs {
+    /// Directory containing the layer JSON and NPY tensors
+    dir: PathBuf,
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Use one plane for attention O (and Gemma's PLE gate) or ShortConv out_proj
+    #[arg(long)]
+    one_plane_in: bool,
+    /// Use one plane for projections after RMSNorm. Down projection stays two-plane.
+    #[arg(long)]
+    one_plane_norm: bool,
+    /// Use 1-table rsqrt in RMSNorm (4 SRAM cmds vs 6; ~3.4e-4 relative accuracy on typical variances)
+    #[arg(long)]
+    fast_rsqrt: bool,
+    #[arg(long, default_value = "auto", value_parser = parse_k_split, value_name = "auto|1|2|3|4")]
+    down_k_split: KSplit,
+    #[arg(long, default_value = "own")]
+    profile: String,
 }
 
 #[derive(Subcommand)]
@@ -63,6 +93,12 @@ enum Cmd {
         /// With --plus: also write PREFIX.q.i8, PREFIX.S.f32 and PREFIX.B.f32 (raw little-endian)
         #[arg(long)]
         tensors: Option<PathBuf>,
+        /// Accumulate K groups in FP32 inside one graph. Auto splits above 6144 channels.
+        #[arg(long, default_value = "1", value_parser = parse_k_split, value_name = "auto|1|2|3|4")]
+        k_split: KSplit,
+        /// Compile S positions of one linear projection as [1,C,1,S] (1 to 128).
+        #[arg(long, value_name = "S", value_parser = clap::value_parser!(u8).range(1..=128))]
+        prefill_seq: Option<u8>,
     },
     /// Apply the ONNX rewrites (pow2, div-const, softmax, rmsnorm, rotate-half) and write the model
     Rewrite {
@@ -151,13 +187,11 @@ enum Cmd {
         #[arg(long)]
         two_plane: bool,
     },
-    /// Build a gated feed-forward block y = W2 (SiLU(W1 x) * W3 x) as one graph with two-plane
-    /// INT8 inputs to both linear layers, from quantized tensors (tools/fusion/ffn2.py prep)
+    /// Build a gated feed-forward block with two INT8 planes at the down projection
     Ffn2 {
         /// q13.npy (int8 [2F, D]: gate rows, then up rows), s13.npy, q2.npy (int8 [D, F]), s2.npy,
-        /// optional b13.npy [2F] and b2.npy [D] (per-row biases, added by each plane),
-        /// silu.npy (15 breakpoints, 16 slopes, 16 intercepts) and ffn2.json ({"k", "inv_x"}, optional
-        /// "down_split": the number of K slices of the down projection)
+        /// optional b13.npy [2F] and b2.npy [D] (per-row biases), silu.npy (15 breakpoints, 16 slopes,
+        /// 16 intercepts) and ffn2.json (k, inv_x, optional off_x and down_split)
         dir: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
@@ -187,6 +221,92 @@ enum Cmd {
         /// (packed; q13 and q2 must lie on that width's grid)
         #[arg(long)]
         bits: Option<String>,
+        /// Convert [1,D] once with inv_x and off_x for a single-pixel gate/up projection
+        #[arg(long, conflicts_with = "device_split")]
+        one_plane_in: bool,
+        /// Accumulate down-projection K groups in FP32 (`auto|1|2|3|4`).
+        /// Omit on standard two-plane decode to preserve `main` (`ffn2.json` `down_split`, default 1).
+        #[arg(long, value_parser = parse_k_split, value_name = "auto|1|2|3|4")]
+        down_k_split: Option<KSplit>,
+        /// Compile S positions of the fused FFN as [1,D,1,S] -> [1,D,1,S] (1..=128, or 1..=64 with --two-plane-down)
+        #[arg(long, value_name = "S", value_parser = clap::value_parser!(u8).range(1..=128))]
+        prefill_seq: Option<u8>,
+        /// With --prefill-seq: split the SwiGLU product into two 15-bit INT8 planes for W2 (S <= 64)
+        #[arg(long)]
+        two_plane_down: bool,
+        /// Opt in to Wave 1-3 compact ops (scaled binary add, SRAM 0x8080 SiLU*up multiply, free-list arena).
+        /// Default false preserves main's silicon-verified emission byte-for-byte.
+        #[arg(long)]
+        compact_ops: bool,
+    },
+    /// Normalize one FP32 vector in SRAM. Gamma defaults to all ones. (No per-graph parity record.)
+    Rmsnorm {
+        /// Channels, a multiple of 64 up to 32768
+        #[arg(long)]
+        d: usize,
+        #[arg(long, default_value_t = 1e-6)]
+        eps: f32,
+        /// Per-channel FP32 vector (.npy)
+        #[arg(long)]
+        gamma: Option<PathBuf>,
+        /// Use 1-table rsqrt (4 SRAM cmds vs 6; ~3.4e-4 relative accuracy on [9.5e-7, 1024] or [3.8e-6, 4096] when eps >= 1e-5)
+        #[arg(long)]
+        fast_rsqrt: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Fuse attention output projection, residuals, RMSNorm, FFN and optional next QKV (mega.json; no per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published)
+    Mega {
+        #[command(flatten)]
+        args: LayerArgs,
+        /// Fuse residual add + RMSNorm + INT8 quant into one SRAM layer when --one-plane-norm is set (no per-graph parity record)
+        #[arg(long)]
+        fuse_add_rms: bool,
+        /// Return raw h2 when there is no next QKV projection
+        #[arg(long)]
+        no_final_norm: bool,
+        #[arg(long, default_value = "out", value_parser = ["o", "h1", "n1", "ffn", "h2", "n2", "out", "split-a", "split-b"])]
+        until: String,
+    },
+    /// Fuse four-tap ShortConv, FFN and optional next projection, returning B * x last (conv_mega.json; no per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published)
+    ConvMega(LayerArgs),
+    /// Fuse consecutive non-attention LFM blocks (chain.json; no per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published)
+    LfmChain {
+        /// Directory containing chain.json and per-block subdirectories
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Use 1-table rsqrt in RMSNorm (4 SRAM cmds vs 6; ~3.4e-4 relative accuracy on typical variances)
+        #[arg(long)]
+        fast_rsqrt: bool,
+        #[arg(long, default_value = "own")]
+        profile: String,
+        #[arg(long, default_value = "auto", value_parser = parse_k_split)]
+        down_k_split: KSplit,
+    },
+    /// Fuse Gemma 4 attention output, GeLU FFN, PLE and next QKV or final RMSNorm (gemma4_mega.json; no per-graph parity record)
+    Gemma4Mega {
+        #[command(flatten)]
+        args: LayerArgs,
+        /// Use one plane for both PLE projections
+        #[arg(long)]
+        one_plane_ple: bool,
+    },
+    /// Fuse ShortConv with host history, returning output and current B * x_in (no per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published)
+    Shortconv2 {
+        /// shortconv2.json, q_in/s_in, q_out/s_out, optional b_in/b_out and k_last (.npy)
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Quantize only the input projection in a single plane
+        #[arg(long)]
+        one_plane_in: bool,
+        #[arg(long, default_value = "out", value_parser = ["in", "bx", "conv", "y", "out"])]
+        until: String,
+        #[arg(long, default_value = "own")]
+        profile: String,
     },
     /// Compile a convolutional network (Conv, activations, residual Add, pooling) into one graph
     Cnn {
@@ -283,6 +403,9 @@ enum Cmd {
         /// Weight widths of in_proj and out_proj: W or W1,W2 with 8 (INT8) or 6, 4, 2 (packed)
         #[arg(long)]
         bits: Option<String>,
+        /// Opt in to Wave 1-3 compact input plane split (-2 cmds). Default false preserves main byte-for-byte.
+        #[arg(long)]
+        compact_ops: bool,
     },
     /// Store a file's weights packed at 2, 4 or 6 bits (DX-M1), or with --unpack as INT8 again
     Pack {
@@ -481,6 +604,31 @@ fn rows(a: &npy::Array) -> Result<Vec<Vec<f32>>> {
     Ok(a.data.chunks_exact(w).map(<[f32]>::to_vec).collect())
 }
 
+/// Keep decode calibration files usable. For a full NCHW prefill sample,
+/// expose each pixel as one K-wide calibration row to both quantizers.
+fn calibration(mut a: npy::Array, prefill_seq: Option<usize>) -> Result<npy::Array> {
+    if a.shape.is_empty() || a.data.is_empty() {
+        bail!("calibration must have nonempty samples on the first axis");
+    }
+    if let Some(seq) = prefill_seq {
+        match *a.shape.as_slice() {
+            [samples, k, 1, s] if s == seq && s > 1 => {
+                let mut rows = Vec::with_capacity(a.data.len());
+                for sample in a.data.chunks_exact(k * s) {
+                    for pixel in 0..s {
+                        rows.extend(sample[pixel..].iter().step_by(s));
+                    }
+                }
+                a.data = rows;
+                a.shape = vec![samples * s, k];
+            }
+            [samples, s, k] if s == seq => a.shape = vec![samples * s, k],
+            _ => {}
+        }
+    }
+    Ok(a)
+}
+
 fn rmap_of(d: &Dxnn) -> Vec<(String, Vec<u8>)> {
     d.paths()
         .filter(|p| p.last().map(String::as_str) == Some("rmap"))
@@ -521,7 +669,11 @@ fn main() -> Result<()> {
             scales,
             split,
             tensors,
+            k_split,
+            prefill_seq,
         } => {
+            let prefill_seq = prefill_seq.map(usize::from);
+            let linear = LinearOptions { k_split, prefill_seq };
             let profile = if compat_dxcom_strings { "dxcom".to_string() } else { profile };
             let tg = target(&t)?;
             let graph = dxcc_onnx::load(&model).with_context(|| format!("reading {}", model.display()))?;
@@ -540,15 +692,15 @@ fn main() -> Result<()> {
                     prof.compile_version = v;
                 }
                 let t0 = std::time::Instant::now();
-                let x = npy::read(&calib)?;
-                if std::env::var_os("DXCC_PROFILE").is_some() {
-                    eprintln!("profile load: {:.3}s", t0.elapsed().as_secs_f64());
-                }
+                let x = calibration(npy::read(&calib)?, prefill_seq)?;
                 if x.shape.len() < 2 {
                     bail!("calibration must have samples on the first axis");
                 }
+                if std::env::var_os("DXCC_PROFILE").is_some() {
+                    eprintln!("profile load: {:.3}s", t0.elapsed().as_secs_f64());
+                }
                 let samples = dxcc_quant::Matrix::new(x.shape[0], x.data.len() / x.shape[0], x.data);
-                let mut pc = dxcc_emit::compile_graph_plus(tg.as_ref(), &graph, &samples, method, &prof, split)?;
+                let mut pc = dxcc_emit::compile_graph_plus_with(tg.as_ref(), &graph, &samples, method, &prof, split, linear)?;
                 let paths: Vec<PathBuf> = if pc.graphs.len() == 1 {
                     vec![output.clone()]
                 } else {
@@ -585,7 +737,7 @@ fn main() -> Result<()> {
                 );
                 return Ok(());
             }
-            let samples = rows(&npy::read(&calib)?)?;
+            let samples = rows(&calibration(npy::read(&calib)?, prefill_seq)?)?;
             let wq = weight_quantizer(&weights).with_context(|| format!("unknown weight quantizer {weights}"))?;
             let (mut cal, method): (Box<dyn ActivationCalibrator>, String) = match act.as_str() {
                 "minmax" => (Box::new(MinMaxCalibrator::default()), "minmax".into()),
@@ -597,7 +749,7 @@ fn main() -> Result<()> {
                 prof.compile_version = v;
             }
             let opts = Options { weights: wq.as_ref(), profile: prof, calib_method: method };
-            let (mut d, qz) = compile_graph(tg.as_ref(), &graph, &samples, cal.as_mut(), &opts)?;
+            let (mut d, qz) = compile_graph_with(tg.as_ref(), &graph, &samples, cal.as_mut(), &opts, linear)?;
             d.write(&output)?;
             println!(
                 "{}: K={} N={} range=[{}, {}] inv={} off={} weights={}",
@@ -727,8 +879,48 @@ fn main() -> Result<()> {
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
-        Cmd::Ffn2 { dir, output, profile, until, device_split, rows, raw_io, chunk, bits, vla_input_scales } => {
-            use dxcc_target::m1a_graph::{FfnStage, Pwl, RowsIo, TwoPlaneFfn, ffn_rows_shapes, two_plane_ffn_rows, two_plane_ffn_until};
+        Cmd::Rmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
+            let g = graphs::rmsnorm(d, eps, gamma.as_deref(), fast_rsqrt)?;
+            graphs::write_decoder("rmsnorm", &g, &output, &profile)?;
+        }
+        Cmd::Mega { args, fuse_add_rms, no_final_norm, until } => {
+            let g = graphs::mega(&args, fuse_add_rms, no_final_norm, &until)?;
+            graphs::write_decoder("mega", &g, &args.output, &args.profile)?;
+        }
+        Cmd::ConvMega(args) => {
+            let g = graphs::conv_mega(&args)?;
+            graphs::write_decoder("conv_mega", &g, &args.output, &args.profile)?;
+        }
+        Cmd::LfmChain { dir, output, fast_rsqrt, profile, down_k_split } => {
+            let g = graphs::lfm_chain(&dir, down_k_split, fast_rsqrt)?;
+            graphs::write_decoder("lfm_chain", &g, &output, &profile)?;
+        }
+        Cmd::Gemma4Mega { args, one_plane_ple } => {
+            let g = graphs::gemma4_mega(&args, one_plane_ple)?;
+            graphs::write_decoder("gemma4_mega", &g, &args.output, &args.profile)?;
+        }
+        Cmd::Shortconv2 { dir, output, profile, one_plane_in, until } => {
+            let g = graphs::shortconv2(&dir, one_plane_in, &until)?;
+            graphs::write_decoder("shortconv2", &g, &output, &profile)?;
+        }
+        Cmd::Ffn2 {
+            dir,
+            output,
+            profile,
+            until,
+            device_split,
+            rows,
+            vla_input_scales,
+            raw_io,
+            chunk,
+            bits,
+            one_plane_in,
+            down_k_split,
+            prefill_seq,
+            two_plane_down,
+            compact_ops,
+        } => {
+            use dxcc_target::m1a_graph::{FfnStage, Pwl, RowsIo, TwoPlaneFfn, ffn_rows_shapes, two_plane_ffn_rows};
             let stop = match until.as_deref() {
                 None => FfnStage::Out,
                 Some("x-planes") => FfnStage::XPlanes,
@@ -740,75 +932,87 @@ fn main() -> Result<()> {
                 Some("down") => FfnStage::Down,
                 Some(s) => bail!("unknown stage {s}"),
             };
-            let rd = |n: &str| npy::read(dir.join(n));
-            let (q13, s13, q2, s2, silu) = (rd("q13.npy")?, rd("s13.npy")?, rd("q2.npy")?, rd("s2.npy")?, rd("silu.npy")?);
-            let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("ffn2.json"))?)?;
-            let num = |k: &str| cfg[k].as_f64().with_context(|| format!("ffn2.json: {k}"));
-            if q13.shape.len() != 2 || q2.shape.len() != 2 || silu.data.len() != 47 {
-                bail!("expected q13 [2F, D], q2 [D, F] and 47 activation-table values");
-            }
-            let (d, f) = (q13.shape[1], q13.shape[0] / 2);
-            let i8s = |a: &npy::Array| a.data.iter().map(|&v| v as i8).collect::<Vec<i8>>();
-            let t = &silu.data;
-            let pwl = Pwl { breaks: t[..15].try_into()?, slope: t[15..31].try_into()?, icpt: t[31..47].try_into()? };
-            let (q13i, q2i) = (i8s(&q13), i8s(&q2));
-            let opt = |n: &str| if dir.join(n).exists() { npy::read(dir.join(n)).map(Some) } else { Ok(None) };
-            let (b13, b2) = (opt("b13.npy")?, opt("b2.npy")?);
-            if b13.as_ref().is_some_and(|b| b.data.len() != 2 * f) || b2.as_ref().is_some_and(|b| b.data.len() != d) {
-                bail!("expected b13 [2F] and b2 [D]");
-            }
-            let m = TwoPlaneFfn {
-                d,
-                f,
-                k: num("k")? as f32,
-                inv_x: num("inv_x")? as f32,
-                q13: &q13i,
-                s13: &s13.data,
-                q2: &q2i,
-                s2: &s2.data,
-                b13: b13.as_ref().map(|b| &b.data[..]),
-                b2: b2.as_ref().map(|b| &b.data[..]),
-                silu: &pwl,
-                device_split: device_split || cfg["device_split"].as_bool() == Some(true),
-                down_split: cfg["down_split"].as_u64().unwrap_or(1) as usize,
-                wbits: two_widths(bits.as_deref())?,
-            };
-            let g = match rows {
-                Some(r) => {
-                    let io = if raw_io { RowsIo::Raw } else { RowsIo::Formatted };
-                    let g = two_plane_ffn_rows(&m, r, chunk, stop, io)?;
-                    let out_ch = g.output.size / 4;
-                    let vla_input = vla_input_scales
-                        .map(|path| -> Result<_> {
-                            let scale = npy::read(path)?;
-                            let w = scale.data.len();
-                            anyhow::ensure!(
-                                scale.shape == [w]
-                                    && w != 0
-                                    && w.next_multiple_of(64) == d
-                                    && scale.data.iter().all(|s| s.is_finite() && *s > 0.0)
-                                    && m.inv_x.is_finite()
-                                    && m.inv_x > 0.0
-                                    && m.k.is_finite()
-                                    && m.k > 0.0
-                                    && !m.device_split,
-                                "invalid VLA FFN input scales, width or plane parameters"
-                            );
-                            Ok(serde_json::json!({
-                                "version": 1, "kind": "ffn2", "logical_input": w,
-                                "inv_bits": m.inv_x.to_bits(), "k_bits": m.k.to_bits(),
-                                "scale_bits": scale.data.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
-                            }))
-                        })
-                        .transpose()?;
-                    write_graph_with_input(&g, "ffn2", &profile, &output, ffn_rows_shapes(d, r, io, out_ch), vla_input)?;
-                    g
+            let wbits = two_widths(bits.as_deref())?;
+            let (g, d, f) = if let Some(r) = rows {
+                let rd = |n: &str| npy::read(dir.join(n));
+                let (q13, s13, q2, s2, silu) = (rd("q13.npy")?, rd("s13.npy")?, rd("q2.npy")?, rd("s2.npy")?, rd("silu.npy")?);
+                let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("ffn2.json"))?)?;
+                let num = |k: &str| cfg[k].as_f64().with_context(|| format!("ffn2.json: {k}"));
+                if q13.shape.len() != 2 || q2.shape.len() != 2 || silu.data.len() != 47 {
+                    bail!("expected q13 [2F, D], q2 [D, F] and 47 activation-table values");
                 }
-                None => {
-                    let g = two_plane_ffn_until(&m, stop)?;
-                    write_graph(&g, "ffn2", &profile, &output)?;
-                    g
+                let (d, f) = (q13.shape[1], q13.shape[0] / 2);
+                let i8s = |a: &npy::Array| a.data.iter().map(|&v| v as i8).collect::<Vec<i8>>();
+                let t = &silu.data;
+                let pwl = Pwl { breaks: t[..15].try_into()?, slope: t[15..31].try_into()?, icpt: t[31..47].try_into()? };
+                let (q13i, q2i) = (i8s(&q13), i8s(&q2));
+                let opt = |n: &str| if dir.join(n).exists() { npy::read(dir.join(n)).map(Some) } else { Ok(None) };
+                let (b13, b2) = (opt("b13.npy")?, opt("b2.npy")?);
+                if b13.as_ref().is_some_and(|b| b.data.len() != 2 * f) || b2.as_ref().is_some_and(|b| b.data.len() != d) {
+                    bail!("expected b13 [2F] and b2 [D]");
                 }
+                let m = TwoPlaneFfn {
+                    d,
+                    f,
+                    k: num("k")? as f32,
+                    inv_x: num("inv_x")? as f32,
+                    off_x: cfg["off_x"].as_f64().unwrap_or(0.0) as f32,
+                    q13: &q13i,
+                    s13: &s13.data,
+                    b13: b13.as_ref().map(|b| &b.data[..]),
+                    q2: &q2i,
+                    s2: &s2.data,
+                    b2: b2.as_ref().map(|b| &b.data[..]),
+                    silu: &pwl,
+                    device_split: device_split || cfg["device_split"].as_bool() == Some(true),
+                    one_plane_in: false,
+                    one_plane_down: false,
+                    down_k_split: cfg["down_split"].as_u64().unwrap_or(1) as usize,
+                    wbits,
+                    compact_ops,
+                };
+                let io = if raw_io { RowsIo::Raw } else { RowsIo::Formatted };
+                let g = two_plane_ffn_rows(&m, r, chunk, stop, io)?;
+                let out_ch = g.output.size / 4;
+                let vla_input = vla_input_scales
+                    .map(|path| -> Result<_> {
+                        let scale = npy::read(path)?;
+                        let w = scale.data.len();
+                        anyhow::ensure!(
+                            scale.shape == [w]
+                                && w != 0
+                                && w.next_multiple_of(64) == d
+                                && scale.data.iter().all(|s| s.is_finite() && *s > 0.0)
+                                && m.inv_x.is_finite()
+                                && m.inv_x > 0.0
+                                && m.k.is_finite()
+                                && m.k > 0.0
+                                && !m.device_split,
+                            "invalid VLA FFN input scales, width or plane parameters"
+                        );
+                        Ok(serde_json::json!({
+                            "version": 1, "kind": "ffn2", "logical_input": w,
+                            "inv_bits": m.inv_x.to_bits(), "k_bits": m.k.to_bits(),
+                            "scale_bits": scale.data.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+                        }))
+                    })
+                    .transpose()?;
+                write_graph_with_input(&g, "ffn2", &profile, &output, ffn_rows_shapes(d, r, io, out_ch), vla_input)?;
+                (g, d, f)
+            } else {
+                let (g, d, f) = graphs::ffn2(
+                    &dir,
+                    device_split,
+                    one_plane_in,
+                    down_k_split,
+                    stop,
+                    prefill_seq.map(usize::from),
+                    two_plane_down,
+                    wbits,
+                    compact_ops,
+                )?;
+                graphs::write("ffn2", &g, &output, &profile)?;
+                (g, d, f)
             };
             println!("{}: d={d} f={f} commands={} layers={} weight_bytes={}", output.display(), g.commands, g.layers, g.weight.len());
         }
@@ -1090,7 +1294,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Sconv { dir, output, profile, until, bits } => {
+        Cmd::Sconv { dir, output, profile, until, bits, compact_ops } => {
             use dxcc_target::m1a_graph::{ConvStage, TwoPlaneShortConv, two_plane_short_conv_until};
             let stop = match until.as_deref() {
                 None => ConvStage::Out,
@@ -1121,6 +1325,7 @@ fn main() -> Result<()> {
                 s_out: &sout.data,
                 taps: &taps.data,
                 wbits: two_widths(bits.as_deref())?,
+                compact_ops,
             };
             let g = two_plane_short_conv_until(&m, stop)?;
             write_graph(&g, "sconv", &profile, &output)?;
