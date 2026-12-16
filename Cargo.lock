@@ -497,6 +497,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dxcc-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dxcc-command",
+ "dxcc-container",
+ "dxcc-emit",
+ "dxcc-quant",
+ "dxcc-target",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dxcc-target"
 version = "0.1.0"
 dependencies = [

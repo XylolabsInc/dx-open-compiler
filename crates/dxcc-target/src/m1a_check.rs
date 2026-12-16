@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Static checks of an M1A command stream before it runs on a device. A malformed command can
 //! leave the NPU waiting forever (one with an unset PE1 bank word did), so every graph we build
-//! by hand passes these first. The rules hold for every reference compile we have
-//! (tools/oracle); a stream that breaks one is refused.
+//! by hand passes these first. The reference compiles (tools/oracle) and recorded silicon
+//! runs inform the checks below.
 //!
 //! - word 237 is the XOR of words 0..237, words 238 and 239 are zero;
 //! - words 120 and 205 (the SRAM banks of PE0 and PE1) are set, each byte a bank below 18 or 0x3F;
@@ -18,6 +18,8 @@
 //! - a weight fetch's width field (bits 4-7 of word 125 or 210) is at most 4, and a packed fetch
 //!   (2, 4 or 6 bits, see [`crate::m1a_pack`]) sits on a linear command, has equal length halves
 //!   and fetches exactly its tile: n x K x width / 8 bytes.
+//! - an unbatched PE0-only dense 1x1 row linear with strided FP32 output and stored K below 64
+//!   is refused for multiple pixels after a firmware timeout on that form.
 
 use crate::m1a::{BANK_UNITS, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, NONE4, SRAM_BANKS, UNIT};
 use crate::m1a_pack::width_field;
@@ -51,6 +53,30 @@ fn bank_bytes(w: u32) -> [u8; 4] {
 
 fn named(w: u32) -> impl Iterator<Item = u64> {
     bank_bytes(w).into_iter().filter(|&b| b != 0x3F).map(u64::from)
+}
+
+/// The unsupported command form observed on a 64-pixel DX-M1 probe. A small stored K is valid
+/// for scalar linears and for the batched channel split used by a working 64-pixel graph.
+pub fn unsupported_row_linear(c: &Command) -> Option<String> {
+    let k = c.high(99);
+    let pixels = c.low(95);
+    if c.get(0) == CLS_LINEAR
+        && c.get(1) == 0x2000_0800 // unbatched
+        && c.get(205) == NONE4 // PE1 is idle
+        && c.high(95) == 1
+        && pixels > 1
+        && c.get(113) == 0x4000_0004 // strided FP32 output
+        && c.low(99) == 0x0840 // 1x1 kernel
+        && (1..LANES as u32).contains(&k)
+        && k == c.high(97) // dense
+        && c.low(101) == 0x21
+    {
+        return Some(format!(
+            "unbatched PE0-only 1x1 row linear with strided FP32 output, stored K={k} and {pixels} pixels \
+             (this command form timed out on DX-M1)"
+        ));
+    }
+    None
 }
 
 struct Checker<'a> {
@@ -105,6 +131,9 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
         if !compute && !matches!(cls, CLS_STORE | CLS_STORE_INPUT | CLS_PREFETCH) {
             k.fail(format!("unknown command class {cls:#x}"));
             continue;
+        }
+        if let Some(reason) = unsupported_row_linear(c) {
+            k.fail(format!("word 1: {reason}"));
         }
         let (b0, b1) = (c.get(120), c.get(205));
         for (w, v) in [(120, b0), (205, b1)] {
