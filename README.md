@@ -64,6 +64,7 @@ cargo build --release
 | --- | --- |
 | `dxcc compile` | Compile ONNX with `minmax`/`mse`/`gptq`/`--plus` quantizer |
 | `dxcc ffn2` / `sconv` | Fused two-plane gated FFN or LFM3 ShortConv (`--rows N`, `--bits W`) |
+| `dxcc vla-row` | Re-emit a compiled VLA row projection to take host-encoded INT8 rows (`--two-plane`: coarse and residual planes summed on device) |
 | `dxcc pack` | Repack weights to 6/4/2-bit (`--unpack` restores INT8) |
 | `dxcc cnn` | Compile INT8 CNN graphs and whole models (`--rgb MEAN:STD`, `--rgb-formatter`, `--no-resident`, `--calib-method`, `--outputs`/`--host-in`/`--host-out`, `--probe`, `--emulate`) |
 | `dxcc rewrite` | ONNX rewrites (`pow2`, `div-const`, `softmax`, `rmsnorm`, `rotate-half`) |
