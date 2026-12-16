@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Which per-token rescaling patterns does DX-COM place on the NPU? (black-box probe)
+"""Test which per-token rescaling patterns DX-COM places on the NPU.
 
 Each case is a small graph around 1x1 convolutions on a [1, C, 1, T] tensor (T tokens on the
 width axis). The script compiles every case with DX-COM and records how many NPU and CPU parts

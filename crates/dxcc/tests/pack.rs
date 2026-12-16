@@ -117,7 +117,7 @@ fn packed_linear_layer_reads_back_as_its_int8_values() {
 /// `DXCC_PACK_REF=INT8_DIR:PACKED_DIR[:BITS_MAP.json],...`: every INT8-stored graph in INT8_DIR with
 /// a packed counterpart of the same name in PACKED_DIR (packed by the Python packer, width per
 /// graph stem from BITS_MAP, `auto` otherwise) must come out of `dxcc pack` byte for byte, pass the
-/// checks and unpack to its input. Run on the 197 LFM3-1.7B graphs of ORIGINS.md S18 and S19.
+/// checks and unpack to its input (197 LFM3-1.7B graphs).
 #[test]
 #[ignore = "needs DXCC_PACK_REF directories of real graphs"]
 fn graph_directories_match_the_python_packer() {

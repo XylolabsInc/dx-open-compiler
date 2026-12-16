@@ -9,7 +9,7 @@
 //! bits [l w, (l + 1) w), least significant bit first, signed two's complement. The weight fetch
 //! (words 131 and 216, both halves) shrinks to width / 8 of the INT8 length. Scales, biases and the
 //! input conversion do not change, and on a DX-M1 a packed graph's outputs equal those of the same
-//! values stored as INT8 (FORMAT.md section 3a, ORIGINS.md S17 and S18).
+//! values stored as INT8 (FORMAT.md section 3a).
 //!
 //! [`pack`] rewrites a command stream and its weight section, [`unpack`] restores the INT8 form.
 //! Both reproduce our earlier Python packer, whose outputs are kept in `tests/fixtures/pack`.
