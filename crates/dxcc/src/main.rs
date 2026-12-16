@@ -11,6 +11,8 @@ use dxcc_emit::{Options, Profile, compile_graph};
 use dxcc_quant::{ActivationCalibrator, MinMaxCalibrator, PercentileCalibrator, weight_quantizer};
 use std::path::PathBuf;
 
+mod vla_row;
+
 #[derive(Parser)]
 #[command(name = "dxcc", version, about = "Open-source compiler for DEEPX NPUs")]
 struct Cli {
@@ -138,6 +140,17 @@ enum Cmd {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Re-emit a compiled VLA row projection with host-encoded INT8 input
+    VlaRow {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+        /// Take a coarse and residual INT8 plane and sum their FP32 projections on device
+        #[arg(long)]
+        two_plane: bool,
+    },
     /// Build a gated feed-forward block y = W2 (SiLU(W1 x) * W3 x) as one graph with two-plane
     /// INT8 inputs to both linear layers, from quantized tensors (tools/fusion/ffn2.py prep)
     Ffn2 {
@@ -161,6 +174,9 @@ enum Cmd {
         /// INT8 planes of every token as a FORMATTED input [1, D, 2, ROWS], the output is [1, D, 1, ROWS]
         #[arg(long)]
         rows: Option<usize>,
+        /// With --rows: logical VLA width and balancing from this FP32 vector (.npy)
+        #[arg(long, requires = "rows", conflicts_with_all = ["raw_io", "device_split", "until"])]
+        vla_input_scales: Option<PathBuf>,
         /// With --rows: describe the input and output as rank-2 FP32 vectors of the same bytes
         #[arg(long)]
         raw_io: bool,
@@ -398,7 +414,18 @@ fn write_graph_shaped(
     name: &str,
     profile: &str,
     output: &std::path::Path,
+    shapes: (Vec<usize>, Vec<usize>),
+) -> Result<()> {
+    write_graph_with_input(g, name, profile, output, shapes, None)
+}
+
+fn write_graph_with_input(
+    g: &dxcc_target::NpuGraph,
+    name: &str,
+    profile: &str,
+    output: &std::path::Path,
     (input_shape, output_shape): (Vec<usize>, Vec<usize>),
+    vla_input: Option<serde_json::Value>,
 ) -> Result<()> {
     let prof = Profile::by_name(profile).with_context(|| format!("unknown profile {profile}"))?;
     let meta = dxcc_emit::LayerMeta {
@@ -415,6 +442,13 @@ fn write_graph_shaped(
     };
     let tg = target("M1A")?;
     let mut dx = dxcc_emit::assemble(tg.as_ref(), &meta, g, &prof);
+    if let Some(vla_input) = vla_input {
+        let path = ["compiled_data", "M1A_4K", dxcc_emit::GRAPH, "rmap_info"];
+        let mut info = dx.section_json(&path).context("rmap_info")?;
+        info["vla_input"] = vla_input;
+        let bytes = dxcc_container::pyjson::to_string(&info, dxcc_container::pyjson::Style::Indent2).into_bytes();
+        dx.set_section(&path, dxcc_container::Kind::Str, bytes);
+    }
     let issues = validate(&dx)?;
     if !issues.is_empty() {
         bail!("the graph fails validation:\n{}", issues.join("\n"));
@@ -692,7 +726,8 @@ fn main() -> Result<()> {
             }
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
-        Cmd::Ffn2 { dir, output, profile, until, device_split, rows, raw_io, chunk, bits } => {
+        Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
+        Cmd::Ffn2 { dir, output, profile, until, device_split, rows, raw_io, chunk, bits, vla_input_scales } => {
             use dxcc_target::m1a_graph::{FfnStage, Pwl, RowsIo, TwoPlaneFfn, ffn_rows_shapes, two_plane_ffn_rows, two_plane_ffn_until};
             let stop = match until.as_deref() {
                 None => FfnStage::Out,
@@ -743,7 +778,30 @@ fn main() -> Result<()> {
                     let io = if raw_io { RowsIo::Raw } else { RowsIo::Formatted };
                     let g = two_plane_ffn_rows(&m, r, chunk, stop, io)?;
                     let out_ch = g.output.size / 4;
-                    write_graph_shaped(&g, "ffn2", &profile, &output, ffn_rows_shapes(d, r, io, out_ch))?;
+                    let vla_input = vla_input_scales
+                        .map(|path| -> Result<_> {
+                            let scale = npy::read(path)?;
+                            let w = scale.data.len();
+                            anyhow::ensure!(
+                                scale.shape == [w]
+                                    && w != 0
+                                    && w.next_multiple_of(64) == d
+                                    && scale.data.iter().all(|s| s.is_finite() && *s > 0.0)
+                                    && m.inv_x.is_finite()
+                                    && m.inv_x > 0.0
+                                    && m.k.is_finite()
+                                    && m.k > 0.0
+                                    && !m.device_split,
+                                "invalid VLA FFN input scales, width or plane parameters"
+                            );
+                            Ok(serde_json::json!({
+                                "version": 1, "kind": "ffn2", "logical_input": w,
+                                "inv_bits": m.inv_x.to_bits(), "k_bits": m.k.to_bits(),
+                                "scale_bits": scale.data.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+                            }))
+                        })
+                        .transpose()?;
+                    write_graph_with_input(&g, "ffn2", &profile, &output, ffn_rows_shapes(d, r, io, out_ch), vla_input)?;
                     g
                 }
                 None => {
