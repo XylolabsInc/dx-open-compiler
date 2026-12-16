@@ -430,3 +430,37 @@ fn existing_linear_silicon_recordings_are_bit_exact() {
         }
     }
 }
+
+#[test]
+fn rejects_unrecorded_compact_ops_ffn() {
+    use dxcc_target::m1a_graph::{Pwl, TwoPlaneFfn, two_plane_ffn};
+    let (d, f) = (64, 128);
+    let q13 = vec![1i8; 2 * f * d];
+    let q2 = vec![1i8; d * f];
+    let s13 = vec![0.01f32; 2 * f];
+    let s2 = vec![0.01f32; d];
+    let silu = Pwl::linear(1.0);
+    let g = two_plane_ffn(&TwoPlaneFfn {
+        d,
+        f,
+        k: 256.0,
+        inv_x: 10.0,
+        off_x: 0.0,
+        q13: &q13,
+        s13: &s13,
+        b13: None,
+        q2: &q2,
+        s2: &s2,
+        b2: None,
+        down_k_split: 1,
+        silu: &silu,
+        device_split: true,
+        one_plane_in: false,
+        one_plane_down: false,
+        wbits: [8, 8],
+        compact_ops: true,
+    })
+    .unwrap();
+    let dxnn = support::container(&g, &[1, d], &[1, d], "Gemm", &Profile::own());
+    assert!(Graph::from_dxnn(&dxnn).is_err(), "dxcc-sim must reject unrecorded compact 0x8080/scaled-binary commands");
+}

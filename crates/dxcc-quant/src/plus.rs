@@ -114,7 +114,7 @@ fn powf(x: f32, e: f64) -> f32 {
     } else if e == 0.5 {
         x.sqrt()
     } else {
-        (x as f64).powf(e as f32 as f64) as f32
+        (x as f64).powf(f64::from(e as f32)) as f32
     }
 }
 

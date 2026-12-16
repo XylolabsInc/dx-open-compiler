@@ -152,6 +152,82 @@ pub fn emit_linear(target: &dyn Target, layer: &LinearLayer, data: &LinearData, 
     Ok(assemble(target, &layer.meta(), &g, profile))
 }
 
+/// Independent of output sharding. Each shard gets one device graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KSplit {
+    Auto,
+    Count(u8),
+}
+
+impl KSplit {
+    pub fn chunks(self, k: usize) -> usize {
+        match self {
+            Self::Auto => dxcc_target::m1a_graph::auto_k_split(k),
+            Self::Count(n) => usize::from(n),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LinearOptions {
+    pub k_split: KSplit,
+    pub prefill_seq: Option<usize>,
+}
+
+impl Default for LinearOptions {
+    fn default() -> Self {
+        Self { k_split: KSplit::Count(1), prefill_seq: None }
+    }
+}
+
+impl LinearOptions {
+    fn prepare(self, graph: &Graph) -> Result<Graph, EmitError> {
+        let mut g = graph.clone();
+        // Quantize one K-wide row, whether the source is a decode projection
+        // or already a [1,K,1,S] pointwise convolution. LowerLinear expects
+        // a single spatial position. Restore the requested S when emitting.
+        if let Some(seq) = self.prefill_seq {
+            if !(1..=128).contains(&seq) {
+                return Err(EmitError::Graph("prefill sequence must be in 1..=128".into()));
+            }
+            for v in g.inputs.iter_mut().chain(&mut g.outputs) {
+                match v.shape.as_mut_slice() {
+                    [1, _] => {}
+                    [1, _, 1, s] if *s == 1 || *s == seq => *s = 1,
+                    _ => return Err(EmitError::Graph(format!("prefill expects [1,C], [1,C,1,1] or [1,C,1,{seq}], got {:?}", v.shape))),
+                }
+            }
+        }
+        prepare(&mut g)?;
+        Ok(g)
+    }
+
+    fn emit(self, target: &dyn Target, layer: &LinearLayer, data: &LinearData, profile: &Profile) -> Result<Dxnn, EmitError> {
+        let spec = layer.spec;
+        let chunks = self.k_split.chunks(spec.k);
+        if chunks == 1 && self.prefill_seq.is_none() {
+            return emit_linear(target, layer, data, profile);
+        }
+        if target.name() != "M1A" {
+            return Err(EmitError::Graph(format!("K splitting and prefill are unavailable for {}", target.name())));
+        }
+        let mut meta = layer.meta();
+        if let Some(seq) = self.prefill_seq {
+            meta.input_shape = vec![1, spec.k, 1, seq];
+            meta.output_shape = vec![1, spec.n, 1, seq];
+            if meta.op_type != "Conv" {
+                meta.op_type = "Conv".into();
+                meta.attrs = BTreeMap::from([("kernel_shape".into(), Attr::Ints(vec![1, 1]))]);
+            }
+        }
+        let graph = match (self.prefill_seq, chunks) {
+            (Some(seq), 1) => dxcc_target::m1a::compile_linear_batched(spec, seq, data)?,
+            _ => dxcc_target::m1a_graph::compile_projection(spec, self.prefill_seq, data, chunks)?,
+        };
+        Ok(assemble(target, &meta, &graph, profile))
+    }
+}
+
 /// Command-stream templates keyed by (target, shape): build once, then patch input constants and
 /// pack weights per layer.
 #[derive(Default)]
@@ -229,13 +305,26 @@ pub fn compile_graph(
     calibrator: &mut dyn ActivationCalibrator,
     opts: &Options,
 ) -> Result<(Dxnn, Quantized), EmitError> {
-    let mut g = graph.clone();
-    prepare(&mut g)?;
+    compile_graph_with(target, graph, samples, calibrator, opts, LinearOptions::default())
+}
+
+pub fn compile_graph_with(
+    target: &dyn Target,
+    graph: &Graph,
+    samples: &[Vec<f32>],
+    calibrator: &mut dyn ActivationCalibrator,
+    opts: &Options,
+    linear: LinearOptions,
+) -> Result<(Dxnn, Quantized), EmitError> {
+    let g = linear.prepare(graph)?;
     if g.nodes.len() != 1 || g.inputs.len() != 1 || g.outputs.len() != 1 {
         return Err(EmitError::Graph(format!("phase 1 compiles one Linear with one input and one output; got {} nodes", g.nodes.len())));
     }
     let node = &g.nodes[0];
     if let Op::Conv2d { .. } = &node.op {
+        if linear.prefill_seq.is_some() || linear.k_split != KSplit::Count(1) {
+            return Err(EmitError::Graph("K splitting and prefill require a linear projection".into()));
+        }
         return compile_conv(target, &g, samples, calibrator, opts);
     }
     let Op::Linear { n, k, weight, bias } = &node.op else {
@@ -279,7 +368,7 @@ pub fn compile_graph(
         calib_method: opts.calib_method.clone(),
     };
     let data = LinearData { q: &qw.q, scale: &scale, bias: &bprefix, inv: iq.inv, off: iq.off };
-    let d = emit_linear(target, &layer, &data, &opts.profile)?;
+    let d = linear.emit(target, &layer, &data, &opts.profile)?;
     Ok((d, Quantized { spec, q: qw.q, step: qw.step, scale, bias: bprefix, iq, range }))
 }
 
@@ -374,9 +463,20 @@ pub fn compile_graph_plus(
     profile: &Profile,
     shard: Option<usize>,
 ) -> Result<PlusCompiled, EmitError> {
+    compile_graph_plus_with(target, graph, samples, method, profile, shard, LinearOptions::default())
+}
+
+pub fn compile_graph_plus_with(
+    target: &dyn Target,
+    graph: &Graph,
+    samples: &Matrix,
+    method: dxcc_quant::plus::Method,
+    profile: &Profile,
+    shard: Option<usize>,
+    linear: LinearOptions,
+) -> Result<PlusCompiled, EmitError> {
     use dxcc_quant::plus::{INV_UNIT, OFF_UNIT, quantize_group};
-    let mut g = graph.clone();
-    prepare(&mut g)?;
+    let g = linear.prepare(graph)?;
     if g.nodes.len() != 1 || g.inputs.len() != 1 || g.outputs.len() != 1 {
         return Err(EmitError::Graph(format!("phase 1 compiles one Linear with one input and one output; got {} nodes", g.nodes.len())));
     }
@@ -422,7 +522,7 @@ pub fn compile_graph_plus(
         };
         let ld =
             LinearData { q: &r.q[start * k..end * k], scale: &scale[start..end], bias: &bprefix[start..end], inv: iq.inv, off: iq.off };
-        graphs.push(emit_linear(target, &layer, &ld, profile)?);
+        graphs.push(linear.emit(target, &layer, &ld, profile)?);
     }
     let host = HostScales { method: method_name, alpha: r.alpha, clip: r.clip, in_scale: r.in_scale, bias: bias.clone() };
     Ok(PlusCompiled { graphs, host, q: r.q, scale, bias: bprefix, inv: iq.inv, off: iq.off })
