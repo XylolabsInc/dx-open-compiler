@@ -8,9 +8,9 @@
 //! - word 237 is the XOR of words 0..237, words 238 and 239 are zero;
 //! - words 120 and 205 (the SRAM banks of PE0 and PE1) are set, each byte a bank below 18 or 0x3F;
 //!   compute commands name an input and an output bank for PE0; stores and prefetches name none;
-//! - a command with operation flags (word 13) enables its PE0 block (word 83), PE1's block
-//!   (words 168, 210) is enabled when PE1's bank word names banks, and a linear tile whose PE1
-//!   names no banks carries the idle-PE marker;
+//! - commands with operation flags enable the input block unless they have a recognized
+//!   SRAM or layout instruction. A PE with named banks must be active, and a linear tile
+//!   whose PE1 names no banks carries the idle-PE marker;
 //! - every SRAM address a descriptor uses lies inside the 18 banks, and loads land in a bank the
 //!   command names for that PE;
 //! - every DRAM range (input and operand loads, stores, weight fetches, scale and bias loads) lies
@@ -77,6 +77,89 @@ pub fn unsupported_row_linear(c: &Command) -> Option<String> {
         ));
     }
     None
+}
+
+/// Word 83 (168 on PE1) controls the input block. The FP32 ALU can run
+/// from SRAM alone. Each PE still needs its own enable, shape and banks.
+fn sram_alu(c: &Command, pe: usize) -> bool {
+    let w = |i: usize| c.get(i + pe);
+    let [src, weight, dst, rhs] = bank_bytes(w(120));
+    let u = w(116);
+    if c.get(0) != CLS_ELEMENTWISE
+        || w(83) != 0
+        || w(113) != 0
+        || w(126) != 0
+        || w(134) != 0
+        || src == 0x3f
+        || dst == 0x3f
+        || weight != 0x3f
+        || w(94) != 0x40_0000
+        || w(102) != 0x41_0000
+        || w(118) != 4
+        || !(1..=BANK_UNITS).contains(&u)
+    {
+        return false;
+    }
+    if c.get(1) == 0x4080_2000 {
+        let width = w(121) & 0xfff;
+        let rows = w(122) & 0xffff;
+        return c.get(13) == 0
+            && w(92) == 0x8001_000a
+            && u == 1
+            && rhs == 0x3f
+            && matches!(w(125), 1 | 0x41)
+            && width > 0
+            && (1..=16).contains(&rows)
+            && w(121) == (4 << 24) | (width << 12) | width
+            && width * rows <= BANK_UNITS
+            && w(122) >> 16 == width * rows;
+    }
+    if c.get(1) != 0x4000_0000 || w(92) != 0x8001_0004 || w(125) != 1 || w(85) != u << 16 {
+        return false;
+    }
+    // A broadcast repeats a scalar per row. A vector operand repeats
+    // a row of w88.hi units w89.hi times. Scalar Newton steps use neither.
+    let broadcast = c.low(75) / 16;
+    let rhs_shape = match (c.get(75), w(87)) {
+        (0, 0) => w(88) == 0 && w(89) == 0,
+        (0, 1) => w(88) & 0xffff == 0 && w(89) & 0xffff == 0 && (w(88) >> 16) * (w(89) >> 16) == u,
+        (_, 0) => broadcast > 0 && u.is_multiple_of(broadcast) && c.get(75) == (1 << 24) | (broadcast << 16) | (broadcast * 16),
+        _ => false,
+    };
+    if !rhs_shape {
+        return false;
+    }
+    match c.get(13) {
+        0x80 | 0xa0 | 0x1080 => rhs == 0x3f,
+        0x4080 | 0x5080 | 0x8080 | 0xc080 => rhs != 0x3f && (u == 1 || broadcast != 0 || w(87) == 1),
+        _ => false,
+    }
+}
+
+/// Layout copies in the FFN and QKV probes use a loop descriptor in
+/// place of the usual input block. A disabled ordinary load is invalid.
+fn layout_copy(c: &Command) -> bool {
+    if c.get(125) != 1 || c.get(92) != 0x8001_0004 || c.low(85) != 0 || c.high(85) == 0 || c.get(126) != 0 {
+        return false;
+    }
+    match (c.get(0), c.get(1), c.get(13)) {
+        (CLS_LINEAR_INT8, 0x2040_2000, 0x88) => {
+            c.get(134) == 0
+                && c.get(113) == 0x4000_0001
+                && c.get(114) == 1
+                && c.get(115) == c.high(85)
+                && c.get(116) == 0x1_0000 | c.high(85)
+        }
+        (CLS_ELEMENTWISE, 0x4000_0000, 0x80) => {
+            c.get(113) >> 28 == 2
+                && c.get(114) != 0
+                && c.get(116) == c.high(85)
+                && c.get(168) == 1
+                && c.get(201) == c.get(116)
+                && c.get(210) == 1
+        }
+        _ => false,
+    }
 }
 
 struct Checker<'a> {
@@ -148,15 +231,20 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             if b[0] == 0x3F || b[2] == 0x3F {
                 k.fail(format!("word 120 names no input or output bank for PE0: {b0:#010x}"));
             }
-            if c.get(13) != 0 && c.get(83) == 0 {
-                k.fail("PE0 block (word 83) disabled on a command with operation flags (word 13)".into());
+            let reduction = cls == CLS_ELEMENTWISE && c.get(1) == 0x4080_2000;
+            let resident = sram_alu(c, 0);
+            if reduction && !resident {
+                k.fail("invalid SRAM reduction shape or PE0 block".into());
+            } else if c.get(13) != 0 && c.get(83) == 0 && !resident && !layout_copy(c) {
+                k.fail("PE0 block (word 83) disabled without a valid SRAM or layout operation".into());
             }
-            // a formatter block has no word 83/168 but its row-pitch word 77/162 [R]
-            if b1 != NONE4 && ((c.get(168) == 0 && c.get(162) == 0) || c.get(210) == 0) {
+            // a formatter block has no word 83/168 but its row-pitch word 77/162 [R];
+            // a resident dual-PE SRAM ALU op also leaves word 168 clear
+            if b1 != NONE4 && (c.get(210) == 0 || (c.get(168) == 0 && c.get(162) == 0 && !(resident && sram_alu(c, 85)))) {
                 k.fail("PE1 names banks but its block (words 168, 210) is disabled".into());
             }
-            if matches!(cls, CLS_LINEAR | CLS_LINEAR_INT8 | CLS_FIRST_CONV) && b1 == NONE4 && c.get(177) != 0x8001_0000 {
-                k.fail("linear command with an idle PE1 lacks the idle marker (word 177)".into());
+            if (resident || matches!(cls, CLS_LINEAR | CLS_LINEAR_INT8 | CLS_FIRST_CONV)) && b1 == NONE4 && c.get(177) != 0x8001_0000 {
+                k.fail("command with an idle PE1 lacks the idle marker (word 177)".into());
             }
         } else if b0 != NONE4 || b1 != NONE4 {
             k.fail("stores and prefetches name no SRAM banks (words 120, 205 = 0x3F3F3F3F)".into());
@@ -180,24 +268,27 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 continue;
             }
             let count = u64::from(h & 0x3FFF);
-            let (extent, sram_units) = if count > 1 {
-                let seg = u64::from(c.low(base));
-                ((count - 1) * u64::from(c.get(base + 1)) + seg, count * seg)
-            } else {
-                (u64::from(c.get(base + 1)), u64::from(c.get(base + 1)))
-            };
+            let len = u64::from(c.low(base));
+            let stride = u64::from(c.get(base + 1));
+            let sram_stride = u64::from(c.get(base + 3));
+            if count == 0 || len == 0 || stride == 0 || sram_stride == 0 {
+                k.fail(format!("PE{pe} load has an empty descriptor"));
+            }
+            // The stride need not equal the segment length. Check the
+            // end of the last segment, even for a nonzero INPUT offset.
+            let extent = |step| count.saturating_sub(1) * step + len;
             let region = if h & 0x8000 != 0 { Region::Output } else { Region::Input };
-            k.dram(&format!("PE{pe} load"), region, c.get(base + 2), extent);
-            k.sram(&format!("PE{pe} load"), c.get(base + 4), sram_units);
+            k.dram(&format!("PE{pe} load"), region, c.get(base + 2), extent(stride).max(stride));
+            k.sram(&format!("PE{pe} load"), c.get(base + 4), extent(sram_stride).max(sram_stride));
             let bank = Checker::bank_of(c.get(base + 4));
             if compute && !named(banks).any(|b| b == bank) && !named(b0).any(|b| b == bank) {
                 k.fail(format!("PE{pe} load lands in bank {bank}, which the command does not name"));
             }
         }
-        // second operand of an elementwise command or quantizer; a convolution with a fused
-        // addition reads its own input (with the rows around it) through this descriptor (word
-        // 99 holds its kernel; passes after the first fetch no weights)
-        let conv_add = c.get(130) != 0 || c.get(99) != 0;
+        // second operand of an elementwise command, quantizer, or fused linear; a convolution with
+        // a fused addition reads its own input (with the rows around it) through this descriptor
+        // (word 99 holds its kernel; passes after the first fetch no weights)
+        let conv_add = cls != CLS_LINEAR && (c.get(130) != 0 || c.get(99) != 0);
         for (base, pe) in [(126, 0), (211, 1)] {
             if c.high(base) == 0 {
                 continue;
@@ -205,7 +296,15 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             let units = if conv_add { u64::from(c.low(base)) } else { u64::from(c.get(base + 1)) };
             k.dram(&format!("PE{pe} second operand"), Region::Output, c.get(base + 2), units);
             k.sram(&format!("PE{pe} second operand"), c.get(base + 3), units);
-            if pe == 0 && !conv_add && units != u64::from(c.get(135)) {
+            if pe == 0 && cls == CLS_LINEAR && c.get(13) == 0x1_6280 {
+                // In a linear plus residual, operand 2 holds the full
+                // INT8 K vector. The other load is only this PE's N tile.
+                let width = c.high(97).div_ceil(64);
+                let n = c.low(94).div_ceil(64);
+                if c.low(126) != width || c.get(127) != width || c.low(134) != n || c.get(135) != n {
+                    k.fail("linear residual loads do not match K and N".into());
+                }
+            } else if pe == 0 && !conv_add && units != u64::from(c.get(135)) {
                 k.fail(format!("operands of different sizes ({units:#x} and {:#x} units)", c.get(135)));
             }
         }
@@ -275,15 +374,18 @@ mod tests {
             f,
             k: 256.0,
             inv_x: 10.0,
+            off_x: 0.0,
+            one_plane_in: false,
+            one_plane_down: false,
+            b13: None,
+            b2: None,
+            down_k_split: 1,
             q13: &q13,
             s13: &vec![0.01; 2 * f],
             q2: &q2,
             s2: &vec![0.01; d],
-            b13: None,
-            b2: None,
             silu: &silu,
             device_split: false,
-            down_split: 1,
             wbits: [8, 8],
         };
         let g = two_plane_ffn(&m).unwrap();
@@ -312,6 +414,9 @@ mod tests {
             f,
             k: 256.0,
             inv_x: 10.0,
+            off_x: 0.0,
+            one_plane_in: false,
+            one_plane_down: false,
             q13: &q13,
             s13: &vec![0.01; 2 * f],
             q2: &q2,
@@ -320,7 +425,7 @@ mod tests {
             b2: None,
             silu: &silu,
             device_split: false,
-            down_split: 1,
+            down_k_split: 1,
             wbits: [8, 8],
         };
         for stop in [FfnStage::GateUp, FfnStage::Product, FfnStage::Down, FfnStage::Out] {
@@ -346,15 +451,18 @@ mod tests {
             f,
             k: 256.0,
             inv_x: 10.0,
+            off_x: 0.0,
+            one_plane_in: false,
+            one_plane_down: false,
+            b13: None,
+            b2: None,
+            down_k_split: 1,
             q13: &q13,
             s13: &vec![0.01; 2 * f],
             q2: &q2,
             s2: &vec![0.01; d],
-            b13: None,
-            b2: None,
             silu: &silu,
             device_split: true,
-            down_split: 1,
             wbits: [8, 8],
         };
         let g = two_plane_ffn(&m).unwrap();
@@ -362,6 +470,39 @@ mod tests {
         let r = Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
         assert_eq!(g.input.size, 4 * d);
         assert_eq!(check(&dxcc_command::decode(&g.rmap).unwrap(), &r), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sram_instructions_still_require_valid_shapes_banks_and_descriptors() {
+        let g = crate::m1a_graph::rmsnorm(&[1.; 1024], 1e-6).unwrap();
+        let cmds = dxcc_command::decode(&g.rmap).unwrap();
+        let regions = Regions { input: 4096, output: 4096, weight: 4096 };
+        assert!(check(&cmds, &regions).is_empty());
+        for (index, word, value, issue) in [
+            (0, 83, 0, "PE0 block"),
+            (0, 134, 0x4002_0040, "outside INPUT"),
+            (0, 134, 0x4001_0041, "outside INPUT"),
+            (2, 132, 1, "outside WEIGHT"),
+            (2, 136, 1, "outside OUTPUT"),
+            (2, 138, 0x0400_9000, "outside the 18 banks"),
+            (3, 205, 0, "word 205"),
+            (3, 177, 0, "idle marker"),
+            (4, 121, 0x404_0041, "reduction"),
+            (4, 122, 0x40_0002, "reduction"),
+            (5, 205, 0x3f03_3f02, "PE1 names banks"),
+            (12, 75, 0, "PE0 block"),
+            (12, 120, 0x3f06_3f01, "PE0 block"),
+            (13, 120, 0x1201_3f06, "beyond 18"),
+            (13, 88, 0x41_0000, "PE0 block"),
+            (14, 141, 1, "outside OUTPUT"),
+            (14, 239, 1, "trailing"),
+        ] {
+            let mut bad = cmds.clone();
+            bad[index].set(word, value);
+            bad[index].seal();
+            let errors = check(&bad, &regions);
+            assert!(errors.iter().any(|e| e.contains(issue)), "cmd {index} word {word}: {errors:?}");
+        }
     }
 
     #[test]

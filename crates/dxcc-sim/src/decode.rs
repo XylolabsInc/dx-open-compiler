@@ -76,8 +76,8 @@ pub(crate) struct Prefix {
 pub(crate) enum Function {
     Affine(f32, f32),
     Scale(f32),
-    Add,
-    Mul,
+    Add(f32, f32),
+    Mul(f32, f32),
     Table(Box<Pwl>),
 }
 
@@ -86,8 +86,16 @@ impl Function {
         match self {
             Self::Affine(s, off) => fp24::affine(a, *s, *off),
             Self::Scale(s) => fp24::mul(a, *s),
-            Self::Add => fp24::add(a, b),
-            Self::Mul => fp24::mul(a, b),
+            Self::Add(sa, sb) => {
+                let a = if *sa == 1.0 { a } else { fp24::mul(a, *sa) };
+                let b = if *sb == 1.0 { b } else { fp24::mul(b, *sb) };
+                fp24::add(a, b)
+            }
+            Self::Mul(sa, sb) => {
+                let a = if *sa == 1.0 { a } else { fp24::mul(a, *sa) };
+                let b = if *sb == 1.0 { b } else { fp24::mul(b, *sb) };
+                fp24::mul(a, b)
+            }
             Self::Table(table) => {
                 let seg = table.breaks.partition_point(|&v| v <= a);
                 fp24::affine(a, table.slope[seg], table.icpt[seg])
@@ -555,7 +563,6 @@ impl Words<'_> {
             self.clamp()?;
             self.expect(125, 1)?;
             self.expect(83, 0x41)?;
-            self.expect(17, 1.0f32.to_bits() as usize)?;
             let count = self.low(94);
             self.shape_vector(count)?;
             let u = count / 16;
@@ -566,16 +573,18 @@ impl Words<'_> {
             self.expect(118, 0x1e00)?;
             self.common_vector_pe(count / 64)?;
             if op == 0x60_1088 {
+                self.expect(17, 1.0f32.to_bits() as usize)?;
                 self.expect(87, 0x4_0000)?;
                 offset = 0.0;
                 (count, self.pwl()?)
             } else {
-                self.expect(21, 1.0f32.to_bits() as usize)?;
+                let sb = self.finite(17)?;
+                let sa = self.finite(21)?;
                 self.expect(87, 0x4_0001)?;
                 self.expect(88, 0x4_0000 | u)?;
                 self.expect(89, 0x1_0004)?;
                 offset = self.finite(19)?;
-                (count, if op == 0x60_6088 { Function::Add } else { Function::Mul })
+                (count, if op == 0x60_6088 { Function::Add(sa, sb) } else { Function::Mul(sa, sb) })
             }
         } else {
             self.one_of(1, &[0x4040_2000, 0x4000_0000])?;
@@ -606,35 +615,46 @@ impl Words<'_> {
                 self.expect(115, 1)?;
             }
             if matches!(op, 0x6080 | 0xa080) {
-                self.expect(21, 1.0f32.to_bits() as usize)?;
                 self.expect(87, 1)?;
                 self.expect(88, u << 16 | u)?;
                 self.expect(89, 0x1_0000)?;
-            }
-            if op != 0x80 {
+            } else if op != 0x80 {
                 self.expect(17, 1.0f32.to_bits() as usize)?;
             }
             let fnc = match op {
                 0x80 => Function::Scale(self.finite(17)?),
                 0x1080 => self.pwl()?,
-                0x6080 => Function::Add,
-                0xa080 => Function::Mul,
+                0x6080 | 0xa080 => {
+                    let w17 = self.finite(17)?;
+                    let w21 = self.finite(21)?;
+                    let (sa, sb) = if second.is_some() { (w21, w17) } else { (w17, w21) };
+                    if op == 0x6080 { Function::Add(sa, sb) } else { Function::Mul(sa, sb) }
+                }
                 _ => return Err(self.error(13, "unknown elementwise operation")),
             };
             (u * 16, fnc)
         };
 
-        let binary = matches!(function, Function::Add | Function::Mul);
+        let binary = matches!(function, Function::Add(..) | Function::Mul(..));
         let in_count = if compact { count / dest_row * source_row } else { count };
         let input_bytes = in_count * if in_kind == Kind::I8 { 1 } else { 4 };
         let output_bytes = count * if out_kind == Kind::I8 { 1 } else { 4 };
         self.ensure(134, load.count == 1 && load.total() == input_bytes, "operand load size differs from vector shape")?;
         self.ensure(120, first_bank < SRAM_BANKS && weight == NONE, "unsupported vector operand banks")?;
-        let src_bank = if second.is_some() { extra } else { first_bank };
+        let src_bank = if binary && second.is_some() { extra } else { first_bank };
         self.ensure(138, load.sram == self.bank(120, src_bank, input_bytes)?, "first operand loads into the wrong bank")?;
         let operand = match (binary, second, constant) {
             (false, None, None) => {
                 self.ensure(120, extra == NONE, "unexpected second operand bank")?;
+                None
+            }
+            (false, Some(b), None) => {
+                self.ensure(120, extra == NONE, "unexpected second operand bank")?;
+                self.ensure(
+                    126,
+                    b.count == 1 && b.total() == input_bytes && b.sram != load.sram && b.sram != out_bank * BANK_BYTES,
+                    "unsupported prefetch layout",
+                )?;
                 None
             }
             (true, Some(b), None) => {
@@ -1001,6 +1021,51 @@ pub(crate) fn decode(index: usize, cmd: &Command, limits: Limits) -> Result<Step
                     step.loads.push(a);
                     step.kind = "convert-float32-to-int8";
                     output_kind = Kind::I8;
+                }
+                (CLS_ELEMENTWISE, 0x8080) => {
+                    output_kind = Kind::F32;
+                    w.expect(1, 0x4000_0000)?;
+                    w.expect(83, 0)?;
+                    let u = w.u(116);
+                    w.ensure(116, u > 0 && u <= BANK_UNITS as usize, "unsupported elementwise length")?;
+                    for (word, val) in [
+                        (85, u << 16),
+                        (87, 1),
+                        (88, u << 16),
+                        (89, 1 << 16),
+                        (92, 0x8001_0004),
+                        (94, 0x40_0000),
+                        (102, 0x41_0000),
+                        (113, 0),
+                        (118, 4),
+                        (125, 1),
+                        (177, 0x8001_0000),
+                        (179, 0x40_0000),
+                        (187, 0x41_0000),
+                        (205, NO_BANKS as usize),
+                    ] {
+                        w.expect(word, val)?;
+                    }
+                    let sa = w.finite(17)?;
+                    let sb = w.finite(21)?;
+                    let [src, weight, dst, rhs] = w.banks(120)?;
+                    w.ensure(120, weight == NONE, "unsupported SRAM vector banks")?;
+                    let count = u * 16;
+                    let bytes = count * 4;
+                    step.compute = Compute::Vector(Vector {
+                        source: w.bank(120, src, bytes)?,
+                        dest: w.bank(120, dst, bytes)?,
+                        count,
+                        function: Function::Mul(sa, sb),
+                        second: Some((w.bank(120, rhs, bytes)?, Kind::F32)),
+                        truncate_input: false,
+                        input_kind: Kind::F32,
+                        output_kind: Kind::F32,
+                        source_row: 0,
+                        dest_row: 0,
+                        offset: 0.0,
+                    });
+                    step.kind = "multiply-sram";
                 }
                 (CLS_INPUT_CONVERT, 0x60_1088 | 0x60_6088 | 0x60_a088)
                 | (CLS_ELEMENTWISE, 0x80 | 0x1080 | 0x6080 | 0xa080)

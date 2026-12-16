@@ -22,6 +22,9 @@
 use crate::{HwConfig, LinearData, LinearSpec, MemRegion, NpuGraph, Target, TargetError, TensorLayout, Unpacked};
 use dxcc_command::{Command, decode, encode};
 
+pub(crate) mod batch;
+pub use batch::compile_linear_batched;
+
 pub const LANES: usize = 64;
 pub const UNIT: usize = 64;
 pub const BANK_UNITS: u32 = 0x800;
@@ -86,7 +89,7 @@ pub struct Plan {
     pub scale_pos: Vec<(usize, usize)>,
     /// (out bank, first weight bank) per (PE, buffer parity)
     buffers: Vec<((usize, usize), (u32, u32))>,
-    /// Input pixels sharing the weights (1, or 2 for a [1, K, 1, 2] input stored pixel-major).
+    /// Pixels sharing weights. INT8 data is grouped by 64 channels, then pixel.
     pub pixels: usize,
     /// Position in a multi-layer graph; the default is the single-layer layout.
     pub place: Placement,
@@ -105,6 +108,31 @@ pub struct Placement {
 }
 
 impl Plan {
+    fn fix_odd_scale_loads(&mut self) {
+        // An odd number of 64-channel output groups gives PE0 one extra group
+        // in the middle of a run. When two-segment scale loads are used, shift
+        // PE1's stride to match and back up the final segment so it never reads
+        // past the end of the scale/bias prefix into the INT8 weights.
+        if self.n.is_multiple_of(LANES) && (self.n / LANES) % 2 == 1 {
+            let p0 = self.p0();
+            for load in self.loads.iter_mut().filter(|l| l.count == 2) {
+                let first = p0 + self.pe1[..load.tile].iter().sum::<usize>();
+                let src = first.min(self.n - load.len);
+                load.stride = src - load.src;
+                if src < first {
+                    for (_, pos) in &mut self.scale_pos[load.tile..] {
+                        *pos += first - src;
+                    }
+                }
+            }
+        }
+    }
+
+    fn place(&mut self, pixels: usize, place: Placement) {
+        self.pixels = pixels;
+        self.place = place;
+    }
+
     pub fn tiles(&self) -> usize {
         self.pe0.len()
     }
@@ -264,6 +292,18 @@ pub(crate) fn schedule_scales(nq: usize, pe0: &[usize], pe1: &[usize], own: &[bo
 
 /// Tile a linear layer the way our reference compiles do.
 pub fn plan(spec: LinearSpec) -> Result<Plan, TargetError> {
+    plan_inner(spec, Schedule::Decode)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schedule {
+    Decode,
+    Placed,
+    Prefill,
+}
+
+fn plan_inner(spec: LinearSpec, schedule: Schedule) -> Result<Plan, TargetError> {
+    let stationary = schedule == Schedule::Prefill;
     let LinearSpec { k, n, flat_input } = spec;
     if k == 0 || n == 0 {
         return Err(TargetError::Invalid("empty layer".into()));
@@ -282,7 +322,7 @@ pub fn plan(spec: LinearSpec) -> Result<Plan, TargetError> {
     };
     // Prefer two PEs, double-buffered; then two PEs with one buffer; then PE0 alone.
     let (u0, u1) = (ceil_div(units, 2), units / 2);
-    let (u0, u1, double) = if cost(1, u1.min(1), true) <= SRAM_BANKS {
+    let (u0, u1, double) = if !stationary && cost(1, u1.min(1), true) <= SRAM_BANKS {
         (u0, u1, true)
     } else if cost(1, u1.min(1), false) <= SRAM_BANKS {
         (u0, u1, false)
@@ -294,16 +334,23 @@ pub fn plan(spec: LinearSpec) -> Result<Plan, TargetError> {
     }
     let mut t = 1;
     // A tile's channels must also fit the scale memory (two halves of 4096 entries).
-    let tile_cap = 2 * SCALE_CHANNELS_PER_PE / LANES;
+    // Stationary weights keep a tile's scales on both PEs across pixel chunks.
+    let tile_cap = (if stationary { 1 } else { 2 }) * SCALE_CHANNELS_PER_PE / LANES;
     while cost(ceil_div(u0, t), ceil_div(u1, t), double) > SRAM_BANKS || ceil_div(u0, t) > tile_cap {
         t += 1;
+    }
+    // A short K group can fit a mix of prefetched and ordinary tiles.
+    // For placed layers, narrow the widest tile to keep one scale schedule.
+    let per_load = SCALE_CHANNELS_PER_PE / LANES;
+    if u0 / t == per_load && !u0.is_multiple_of(t) {
+        if schedule == Schedule::Decode {
+            return unsupported(format!("K={k}, N={n}: a mix of wide and narrow tiles (phase 2)"));
+        }
+        t = u0.div_ceil(per_load);
     }
     let pe0: Vec<usize> = split_even(u0, t).into_iter().map(|u| u * LANES).collect();
     let pe1: Vec<usize> = if u1 > 0 { split_even(u1, t).into_iter().map(|u| u * LANES).collect() } else { vec![0; t] };
     let wide = pe0.iter().any(|&a| a > SCALE_CHANNELS_PER_PE);
-    if wide && !pe0.iter().all(|&a| a > SCALE_CHANNELS_PER_PE) {
-        return unsupported(format!("K={k}, N={n}: a mix of wide and narrow tiles (phase 2)"));
-    }
     // The reference compiler lays rank-2 inputs out differently once a layer needs several tiles;
     // we keep the NCHW command form there (the input bytes are the same for a 1 x 1 image).
     let flat_input = flat_input && t == 1;
@@ -335,7 +382,15 @@ pub fn plan(spec: LinearSpec) -> Result<Plan, TargetError> {
     // by the weight banks of that PE's largest tile.
     let mut buffers = Vec::new();
     let mut cursor = 1u32;
-    for parity in 0..if t > 1 && double { 2 } else { 1 } {
+    // In prefill the pixel tiler places the buffers after the weights.
+    let copies = if stationary {
+        0
+    } else if t > 1 && double {
+        2
+    } else {
+        1
+    };
+    for parity in 0..copies {
         for (pe, wb) in [(0, w0), (1, w1)] {
             if pe == 1 && !pe1_active {
                 continue;
@@ -344,7 +399,7 @@ pub fn plan(spec: LinearSpec) -> Result<Plan, TargetError> {
             cursor += 1 + wb;
         }
     }
-    Ok(Plan {
+    let mut plan = Plan {
         k,
         n,
         flat_input,
@@ -361,7 +416,9 @@ pub fn plan(spec: LinearSpec) -> Result<Plan, TargetError> {
         buffers,
         pixels: 1,
         place: Placement::default(),
-    })
+    };
+    plan.fix_odd_scale_loads();
+    Ok(plan)
 }
 
 /// A linear layer over `pixels` input vectors that share its weights (1 or 2), placed in a graph.
@@ -369,12 +426,11 @@ pub fn plan_placed(spec: LinearSpec, pixels: usize, place: Placement) -> Result<
     if !(1..=2).contains(&pixels) {
         return unsupported(format!("{pixels} pixels per linear layer"));
     }
-    let mut p = plan(spec)?;
+    let mut p = plan_inner(spec, Schedule::Placed)?;
     if pixels > 1 && (p.compact() || p.flat_input || p.k < LANES) {
         return unsupported("two-pixel linear layers need K and N of at least 64 and an NCHW input");
     }
-    p.pixels = pixels;
-    p.place = place;
+    p.place(pixels, place);
     Ok(p)
 }
 
@@ -464,10 +520,11 @@ pub(crate) fn store_input(p: &Plan) -> Command {
 }
 
 /// Shape fields of one PE block (PE1's block sits 85 words after PE0's, which starts at 83).
-fn pe_block(c: &mut Command, base: usize, p: &Plan, outputs: usize) {
-    let (n, o, kw, px) = (p.np() as u32, outputs as u32, p.kw as u32, p.px());
-    c.set(base + 9, 0x8100_0100 | px << 16); // OPAQUE apart from the pixel count
-    c.set(base + 10, 0x400_0000 * px); // OPAQUE
+fn pe_block(c: &mut Command, base: usize, p: &Plan, outputs: usize, px: u32) {
+    let (n, o, kw) = (p.np() as u32, outputs as u32, p.kw as u32);
+    let tail = (px - 1) % 32 + 1;
+    c.set(base + 9, 0x8100_0100 | px.min(32) << 16);
+    c.set(base + 10, tail << 26 | (px - tail));
     c.set_halves(base + 11, n, o);
     c.set_halves(base + 12, 1, px); // 1 x px spatial
     c.set(base + 13, px);
@@ -477,24 +534,35 @@ fn pe_block(c: &mut Command, base: usize, p: &Plan, outputs: usize) {
     c.set(base + 18, 0x21); // OPAQUE
     c.set(base + 19, 0x41_0000); // OPAQUE
     c.set(base + 35, 0x1E04); // OPAQUE
-    c.set(base + 36, if px == 2 { 0x2000_0001 } else { 0x4000_0001 }); // OPAQUE
+    c.set(base + 36, (1 << 30) / px + 1);
 }
 
-fn store_tile(c: &mut Command, p: &Plan, t: usize, pe: usize) {
-    let (ob, _) = p.buffer(pe, p.parity(t));
+/// One channel tile may span several compute commands. Stores need the
+/// *previous* command's rows and buffer, including across tile boundaries.
+#[derive(Clone, Copy)]
+struct Tile {
+    t: usize,
+    parity: usize,
+    start: u32,
+    rows: u32,
+}
+
+fn store_tile(c: &mut Command, p: &Plan, tile: Tile, pe: usize) {
+    let Tile { t, parity, start, rows } = tile;
+    let (ob, _) = p.buffer(pe, parity);
     let (base, chans, before) = if pe == 0 {
         (139, p.pe0[t], p.pe0[..t].iter().sum::<usize>())
     } else {
         (224, p.pe1[t], p.p0() + p.pe1[..t].iter().sum::<usize>())
     };
-    let dst = if p.compact() { p.scratch_units() } else { p.dram_out() + units(4 * before) };
+    let dst = if p.compact() { p.scratch_units() } else { p.dram_out() + start * p.row_units() + units(4 * before) };
     let u = units(4 * chans);
-    if p.pixels == 1 || u == p.row_units() {
+    if rows == 1 || u == p.row_units() {
         // one pixel, or rows that sit back to back: one contiguous segment
-        store(c, base, u * p.px(), dst, sram(ob));
+        store(c, base, u * rows, dst, sram(ob));
     } else {
         // one segment per pixel, a row apart in DRAM and back to back in SRAM
-        c.set_halves(base, 0x4000 | p.px(), u);
+        c.set_halves(base, 0x4000 | rows, u);
         c.set(base + 1, p.row_units());
         c.set(base + 2, dst);
         c.set(base + 3, u);
@@ -601,21 +669,22 @@ fn split_load(p: &Plan, t: usize) -> bool {
     p.prefetched(t) && p.loads.iter().any(|l| l.tile == t && (p.wide || l.count == 2))
 }
 
-fn linear(p: &Plan, t: usize, prefix_units: u32, index: usize) -> Command {
+fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Command {
     let mut c = Command::default();
+    let Tile { t, parity, start, rows: px } = tile;
+    let prefix_units = p.weight_srcs().2;
     let (a, b) = (p.pe0[t], p.pe1[t]);
-    let parity = p.parity(t);
-    // 0x4: the next tile issues a new scale/bias load
-    let reload = if p.loads.iter().any(|l| l.tile == t + 1) { 0x4 } else { 0 };
+    // In prefill, bit 2 ends every pixel loop, even with no new scale load.
+    let boundary = if batch_input.is_some() { start + px == p.px() } else { p.loads.iter().any(|l| l.tile == t + 1) };
+    let reload = if boundary { 0x4 } else { 0 };
     // a load split between prefetch and tile command leaves both PEs reading from position 0
     let (pos0, pos1) = if split_load(p, t) { (0, 0) } else { p.scale_pos[t] };
     c.set(0, CLS_LINEAR);
     c.set(1, if p.k < 9 { 0x2040_2800 } else { 0x2000_0800 }); // OPAQUE (only K = 8 differs)
     c.set_halves(2, p.layer(), index as u32);
     c.set(13, 0x1_0280); // OPAQUE op flags (FP32 output, per-channel scale/bias)
-    let px = p.px();
     c.set(83, 0x40 * px);
-    pe_block(&mut c, 83, p, a);
+    pe_block(&mut c, 83, p, a, px);
     c.set(107, (pos0 / 32) as u32);
     c.set(108, (pos0 / 32) as u32);
     if p.n != LANES || p.flat_input {
@@ -628,13 +697,13 @@ fn linear(p: &Plan, t: usize, prefix_units: u32, index: usize) -> Command {
     }
     c.set(114, (a / 16) as u32);
     let (ob0, wb0) = p.buffer(0, parity);
-    c.set_bytes(120, [0, wb0 as u8, ob0 as u8, NO_EVENT]);
+    c.set_bytes(120, [batch_input.unwrap_or(0) as u8, wb0 as u8, ob0 as u8, NO_EVENT]);
     let pre = p.prefetched(t);
     // control: 0x1 compute, 0x40 weight fetch on this slot, partial flag when the slot's fetch is
     // the partial last group, 0x4 when the next tile reloads scales
     let mut ctrl0 = 0x1 | reload;
     let mut ctrl1 = 0x1 | reload;
-    if !pre {
+    if !pre && start == 0 {
         ctrl0 |= 0x40;
         ctrl1 |= 0x40;
         if p.compact() {
@@ -660,21 +729,21 @@ fn linear(p: &Plan, t: usize, prefix_units: u32, index: usize) -> Command {
             let tail = (valid1 - s1) as u32;
             scale_load(&mut c, p, 1, s1 as u32, s1 as u32, start1 as u32 + tail, s0 as u32 + tail);
         }
-    } else {
+    } else if start == 0 {
         weight_fetch(&mut c, p, t, prefix_units);
-        if t == 0 {
+        if t == 0 && batch_input.is_none() {
             input_load(&mut c, p);
         }
         if let Some(l) = p.loads.iter().find(|l| l.tile == t) {
             scale_load(&mut c, p, l.count as u32, (l.len / 16) as u32, (l.stride / 16) as u32, (l.src / 16) as u32, 0);
         }
     }
-    if t > 0 && p.double_buffered {
-        store_tile(&mut c, p, t - 1, 0);
+    if let Some(bank) = batch_input {
+        batch::input_load(&mut c, p, tile, bank);
     }
     if b > 0 {
         c.set(168, 0x40 * px);
-        pe_block(&mut c, 168, p, b);
+        pe_block(&mut c, 168, p, b, px);
         c.set(192, (pos1 / 32) as u32);
         c.set(193, (pos1 / 32) as u32);
         c.set(198, 0x4000_0004);
@@ -690,25 +759,28 @@ fn linear(p: &Plan, t: usize, prefix_units: u32, index: usize) -> Command {
         c.set(187, 0x41_0000);
         c.set(205, NONE4);
     }
-    if t > 0 && p.double_buffered && p.pe1[t - 1] > 0 {
-        store_tile(&mut c, p, t - 1, 1);
-    }
     c
 }
 
-fn store_command(p: &Plan, t: usize, index: usize, last: bool) -> Command {
+fn store_results(c: &mut Command, p: &Plan, tile: Tile) {
+    store_tile(c, p, tile, 0);
+    if p.pe1[tile.t] > 0 {
+        store_tile(c, p, tile, 1);
+    }
+}
+
+fn store_command(p: &Plan, tile: Tile, index: usize, last: bool) -> Command {
     let mut c = Command::default();
     c.set(0, CLS_STORE);
     c.set_halves(2, p.layer(), index as u32);
     c.set_halves(94, p.np() as u32, 0);
     c.set(120, NONE4);
     c.set(125, if last { 2 } else { 0 }); // 2 marks the layer's last command
-    store_tile(&mut c, p, t, 0);
+    store_results(&mut c, p, tile);
     c.set(205, NONE4);
-    if p.pe1[t] > 0 {
+    if p.pe1[tile.t] > 0 {
         c.set_halves(179, p.np() as u32, 0);
         c.set(210, if last { 2 } else { 0 });
-        store_tile(&mut c, p, t, 1);
     }
     c
 }
@@ -785,17 +857,22 @@ pub fn tile_commands(p: &Plan, first: usize) -> Vec<Command> {
     let wsrc = p.weight_srcs().2;
     let mut cmds = Vec::new();
     let last = p.tiles() - 1;
+    let tile = |t| Tile { t, parity: p.parity(t), start: 0, rows: p.px() };
     for t in 0..p.tiles() {
         if p.prefetched(t) {
             cmds.push(prefetch(p, t, wsrc, first + cmds.len()));
         }
-        cmds.push(linear(p, t, wsrc, first + cmds.len()));
+        let mut c = linear(p, tile(t), first + cmds.len(), None);
+        if t > 0 && p.double_buffered {
+            store_results(&mut c, p, tile(t - 1));
+        }
+        cmds.push(c);
         if !p.double_buffered {
-            cmds.push(store_command(p, t, first + cmds.len(), t == last));
+            cmds.push(store_command(p, tile(t), first + cmds.len(), t == last));
         }
     }
     if p.double_buffered {
-        cmds.push(store_command(p, last, first + cmds.len(), true));
+        cmds.push(store_command(p, tile(last), first + cmds.len(), true));
     }
     cmds
 }
