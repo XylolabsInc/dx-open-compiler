@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Build reference DXNN files with DEEPX's DX-COM, used only as a black-box oracle in tests.
+"""Build reference DXNN files with DX-COM for parity tests.
 
 This script is not part of the Rust crates, and no crate calls DX-COM. It needs a separate
 DX-COM install (PyPI `dx-com`, under DEEPX's own license, which this project does not bundle).

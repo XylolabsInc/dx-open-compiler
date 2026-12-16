@@ -3,50 +3,46 @@
 
 # DXNN v9 `xylo_ext` and `.dxpack` (`DXPK` v1) Format Extensions
 
-This specification defines two backward-compatible format extensions produced by `dx-open-compiler` (`dxcc-pack` / `dxcc`) and consumed by `dx-open-runtime` (`dx-pack` / `dx_open_pack`):
+Backward-compatible extensions emitted by `dxcc-pack` / `dxcc` and consumed by `dx-pack` / `dx_open_pack` (base DXNN v9 layout in [FORMAT.md](FORMAT.md)):
 
-1. **`xylo_ext`**: an optional JSON extension section inside standard `.dxnn` v9 files.
-2. **`.dxpack` (`DXPK` v1)**: a 4 KiB-aligned, zero-copy `mmap`-ready multi-graph bundle with shared weight deduplication, aligned host tensors, and declarative architecture metadata.
-
-Base DXNN v9 layout and M1A command encoding live in [FORMAT.md](FORMAT.md).
+1. `xylo_ext`: optional JSON section inside standard `.dxnn` v9 files.
+2. `.dxpack` (`DXPK` v1): 4 KiB-aligned, zero-copy `mmap`-ready multi-graph bundle with shared weight deduplication, aligned host tensors, and declarative `ArchSpec`.
 
 ## 1. `.dxnn` v9 `xylo_ext` Optional Section
 
 ### 1.1 Container placement and backward compatibility
 
-`xylo_ext` is stored as a standard DXNN v9 `"str"` section under `header.data.xylo_ext`:
+Stored as a standard DXNN v9 `"str"` section under `header.data.xylo_ext`:
 
 ```json
 "xylo_ext": {"type": "str", "offset": 123456, "size": 512}
 ```
 
-Its payload bytes hold UTF-8 JSON and sit in the container payload alongside `graph_info`, `compile_config`, `rmap`, `weight`, and `rmap_info`. Attaching `xylo_ext` preserves every existing section, updates `payload_offset` and `payload_size`, and recomputes the 32-byte prelude header length and IEEE CRC-32.
+Payload holds UTF-8 JSON alongside `graph_info`, `compile_config`, `rmap`, `weight`, and `rmap_info`. Attaching updates `payload_offset`, `payload_size`, 32-byte prelude header length, and IEEE CRC-32:
 
-Compatibility guarantees:
-- Stock DX-RT and existing `dx-open-runtime` (`dxnn::parse`) look up only known keys under `header.data` (`graph_info`, `compiled_data`, `compile_config`, `ppu`, `bitmatch`) and ignore `xylo_ext`.
-- `header.data.xylo_ext` itself contains only plain ASCII descriptor keys (`type`, `offset`, `size`), so strict header JSON parsers remain unaffected even when the `xylo_ext` payload contains escaped strings or floats.
-- Removing `xylo_ext` (`strip_xylo_ext`) restores the original `.dxnn` container byte for byte.
-- Readers also accept an inline JSON object directly at `header.data.xylo_ext` if it is not a 3-key section descriptor.
+- Stock DX-RT and `dxnn::parse` ignore unknown keys under `header.data` (`header.data.xylo_ext` uses plain ASCII keys `type`, `offset`, `size`).
+- `strip_xylo_ext` restores the original `.dxnn` byte for byte.
+- Readers also accept an inline JSON object at `header.data.xylo_ext` when not a 3-key descriptor.
 
 ### 1.2 Top-level `XyloExt` JSON schema
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `version` | `u32` | Schema version (`1`). |
-| `quant` | `QuantExt` (optional) | Mixed-bitwidth, two-plane residual, outlier channel, and group quantization metadata. |
-| `io_hints` | `IoHints` (optional) | Declarative RGB normalization/letterbox, YOLO decode/NMS, classification Softmax/TopK, and audio Mel/STFT hints. |
-| `hybrid_dag` | `HybridDag` (optional) | Multi-cut CPU/NPU execution DAG connecting NPU subgraphs (`npu_0..k`) with host operators. |
-| `exec_chain` | `ExecChainSpec` (optional) | On-device LPDDR5 inter-graph buffer alias bindings and 3-core async pipeline schedule for `dxm1-open 3.2.2` ABI 4 (`EXEC_CHAIN` / `EXEC_SUBMIT`). |
+| `version` | `u32` | Schema version (`1`) |
+| `quant` | `QuantExt` (optional) | Mixed-bitwidth, two-plane residual, outlier channel, and group quant metadata |
+| `io_hints` | `IoHints` (optional) | Declarative RGB norm/letterbox, YOLO decode/NMS, Softmax/TopK, audio Mel/STFT hints |
+| `hybrid_dag` | `HybridDag` (optional) | Multi-cut CPU/NPU DAG joining NPU subgraphs (`npu_0..k`) with host ops |
+| `exec_chain` | `ExecChainSpec` (optional) | On-device LPDDR5 inter-graph aliases and 3-core async schedule for `dxm1-open 3.2.2` ABI 4 (`EXEC_CHAIN` / `EXEC_SUBMIT`) |
 
 ### 1.3 `quant` (`QuantExt`)
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `default_bits` | `"W2" \| "W4" \| "W6" \| "W8"` | Graph-wide default weight bitwidth. |
-| `two_plane_residual` | `bool` | Whether activations use two-plane INT8 residual encoding (`dxcc ffn2` / `sconv`). |
-| `blocks` | `QuantBlock[]` | Per-block/per-tile overrides: `name`, `cmd_range` (`[start, end]`), `tile_indices`, `weight_bits`, `act_bits`, `two_plane_residual`, `group_size`, `scales`, `zero_points`. |
-| `outliers` | `OutlierChannelSpec[]` | Outlier channel masks and scales: `tensor`, `channel_indices`, `scales`, `zero_points`, optional `host_tensor_ref` in `.dxpack`. |
-| `per_group` | `GroupQuantSpec` (optional) | Group-wise quantization: `group_size`, `symmetric`, `scales`, `zero_points`, `input_scales`, `bias`. |
+| `default_bits` | `"W2" \| "W4" \| "W6" \| "W8"` | Graph-wide default weight bitwidth |
+| `two_plane_residual` | `bool` | Two-plane INT8 residual activations (`dxcc ffn2` / `sconv`) |
+| `blocks` | `QuantBlock[]` | Per-block overrides: `name`, `cmd_range` (`[start, end]`), `tile_indices`, `weight_bits`, `act_bits`, `two_plane_residual`, `group_size`, `scales`, `zero_points` |
+| `outliers` | `OutlierChannelSpec[]` | `tensor`, `channel_indices`, `scales`, `zero_points`, optional `host_tensor_ref` in `.dxpack` |
+| `per_group` | `GroupQuantSpec` (optional) | `group_size`, `symmetric`, `scales`, `zero_points`, `input_scales`, `bias` |
 
 ### 1.4 `io_hints` (`IoHints`)
 
@@ -57,7 +53,7 @@ Compatibility guarantees:
 
 ### 1.5 `hybrid_dag` (`HybridDag`)
 
-A topologically ordered DAG with `inputs: DagTensorSpec[]`, `outputs: DagTensorSpec[]`, and `nodes: DagNode[]` (`id`, `op`, `inputs`, `outputs`). Supported `op` variants:
+Topological DAG (`inputs: DagTensorSpec[]`, `outputs: DagTensorSpec[]`, `nodes: DagNode[]` with `id`, `op`, `inputs`, `outputs`):
 
 | Op | Parameters |
 | --- | --- |
@@ -78,14 +74,12 @@ A topologically ordered DAG with `inputs: DagTensorSpec[]`, `outputs: DagTensorS
 
 ### 1.6 `exec_chain` (`ExecChainSpec`)
 
-Targets `dxm1-open 3.2.2` execution ABI 4 (`FAST_CAPS_V2`, `EXEC_CHAIN`, `EXEC_SUBMIT`, `EXEC_WAIT`):
-- `abi_version`: target ABI (default `4`).
-- `max_chain`: maximum chained plan slots per `EXEC_CHAIN` call (default `8`).
-- `steps`: ordered `ChainStep[]` with `step_id`, `graph_name`, `schedule` (`SingleCore`, `ThreeCoreBatch { batch_group }`, `AsyncOverlap { pipeline_stage }`), `skip_in`, `skip_out`, optional `spin_us`.
-- `aliases`: `BufferAlias[]` binding `(src_step, src_output_offset)` to `(dst_step, dst_input_offset)` for `byte_len` bytes in on-device LPDDR5 (`zero_copy: true` eliminates host round-trips).
-- `async_pipeline`: optional `{ stages, num_cores, use_exec_submit, use_exec_chain }`.
+Targets `dxm1-open 3.2.2` ABI 4 (`FAST_CAPS_V2`, `EXEC_CHAIN`, `EXEC_SUBMIT`, `EXEC_WAIT`):
 
----
+- `abi_version` (default `4`), `max_chain` (default `8`).
+- `steps`: ordered `ChainStep[]` (`step_id`, `graph_name`, `schedule`: `SingleCore` | `ThreeCoreBatch { batch_group }` | `AsyncOverlap { pipeline_stage }`, `skip_in`, `skip_out`, optional `spin_us`).
+- `aliases`: `BufferAlias[]` binding `(src_step, src_output_offset)` to `(dst_step, dst_input_offset)` for `byte_len` LPDDR5 bytes (`zero_copy: true`).
+- `async_pipeline`: optional `{ stages, num_cores, use_exec_submit, use_exec_chain }`.
 
 ## 2. Unified `.dxpack` (`DXPK` v1) Container Format
 
@@ -100,53 +94,53 @@ Targets `dxm1-open 3.2.2` execution ABI 4 (`FAST_CAPS_V2`, `EXEC_CHAIN`, `EXEC_S
 [payload_offset .. total_size) Payload sections (each starts on a 4096-byte boundary)
 ```
 
-Every payload section begins at a 4096-byte boundary (`file_offset % 4096 == 0`), allowing uncompressed sections (weight pools, `rmap` streams, and host tensors such as FP16/BF16 embeddings, norms, and RoPE tables) to be read directly from `mmap` without copying or realignment.
+Every payload section begins on a 4096-byte boundary (`file_offset % 4096 == 0`) for zero-copy `mmap` reads of weight pools, `rmap` streams, and FP16/BF16 host tensors.
 
 ### 2.2 Fixed 64-byte header
 
 | Offset | Size | Type | Field | Description |
 | --- | --- | --- | --- | --- |
-| `0` | `4` | `[u8; 4]` | `magic` | ASCII `"DXPK"` (`44 58 50 4b`). |
-| `4` | `2` | `u16` | `version` | Format version (`1`). |
-| `6` | `2` | `u16` | `flags` | Bit 0: `HAS_SHA256`; bit 1: `HAS_COMPRESSION`; bit 2: `HAS_SHARED_WEIGHT_POOL`. |
-| `8` | `8` | `u64` | `manifest_offset` | 4 KiB-aligned byte offset of the UTF-8 JSON manifest. |
-| `16` | `8` | `u64` | `manifest_size` | Manifest byte length. |
-| `24` | `4` | `u32` | `manifest_crc32` | IEEE CRC-32 of manifest bytes. |
-| `28` | `4` | `u32` | `toc_count` | Number of 96-byte TOC entries. |
-| `32` | `8` | `u64` | `toc_offset` | Byte offset of TOC table (`64`). |
-| `40` | `8` | `u64` | `payload_offset` | 4 KiB-aligned byte offset of the first payload section. |
-| `48` | `8` | `u64` | `total_size` | Exact file length in bytes. |
-| `56` | `4` | `u32` | `header_crc32` | IEEE CRC-32 of header bytes `0..56`. |
-| `60` | `4` | `u32` | `toc_crc32` | IEEE CRC-32 of the TOC table (`toc_offset .. +toc_count * 96`). |
+| `0` | `4` | `[u8; 4]` | `magic` | ASCII `"DXPK"` (`44 58 50 4b`) |
+| `4` | `2` | `u16` | `version` | `1` |
+| `6` | `2` | `u16` | `flags` | Bit 0 `HAS_SHA256`; bit 1 `HAS_COMPRESSION`; bit 2 `HAS_SHARED_WEIGHT_POOL` |
+| `8` | `8` | `u64` | `manifest_offset` | 4 KiB-aligned manifest byte offset |
+| `16` | `8` | `u64` | `manifest_size` | Manifest byte length |
+| `24` | `4` | `u32` | `manifest_crc32` | IEEE CRC-32 of manifest bytes |
+| `28` | `4` | `u32` | `toc_count` | Number of 96-byte TOC entries |
+| `32` | `8` | `u64` | `toc_offset` | `64` |
+| `40` | `8` | `u64` | `payload_offset` | 4 KiB-aligned first payload offset |
+| `48` | `8` | `u64` | `total_size` | Exact file length in bytes |
+| `56` | `4` | `u32` | `header_crc32` | IEEE CRC-32 of header bytes `0..56` |
+| `60` | `4` | `u32` | `toc_crc32` | IEEE CRC-32 of TOC table |
 
 ### 2.3 Fixed 96-byte TOC entry
 
 | Offset | Size | Type | Field | Description |
 | --- | --- | --- | --- | --- |
-| `0` | `4` | `u32` | `section_id` | Sequential section index (`0 .. toc_count - 1`). |
-| `4` | `2` | `u16` | `kind` | `1` WeightPool, `2` GraphRmap, `3` GraphMeta, `4` HostTensor, `5` Tokenizer, `6` ChatTemplate, `7` XyloExt, `8` Custom. |
-| `6` | `1` | `u8` | `compression` | `0` None, `1` LZ4 block (`uncompressed_size` in TOC), `2` Zstd frame. |
-| `7` | `1` | `u8` | `flags` | Bit 0: `PAGE_ALIGNED_4K` (`1` for all v1 sections). |
-| `8` | `8` | `u64` | `file_offset` | 4 KiB-aligned byte offset in file. |
-| `16` | `8` | `u64` | `stored_size` | Byte length on disk. |
-| `24` | `8` | `u64` | `uncompressed_size` | Logical byte length after decompression. |
-| `32` | `4` | `u32` | `stored_crc32` | IEEE CRC-32 of stored bytes on disk. |
-| `36` | `4` | `u32` | `uncompressed_crc32` | IEEE CRC-32 of logical uncompressed bytes. |
-| `40` | `32` | `[u8; 32]` | `sha256` | SHA-256 digest of logical uncompressed bytes. |
-| `72` | `24` | `[u8; 24]` | `reserved` | Zero bytes. |
+| `0` | `4` | `u32` | `section_id` | `0 .. toc_count - 1` |
+| `4` | `2` | `u16` | `kind` | `1` WeightPool, `2` GraphRmap, `3` GraphMeta, `4` HostTensor, `5` Tokenizer, `6` ChatTemplate, `7` XyloExt, `8` Custom |
+| `6` | `1` | `u8` | `compression` | `0` None, `1` LZ4 block, `2` Zstd frame |
+| `7` | `1` | `u8` | `flags` | Bit 0 `PAGE_ALIGNED_4K` (`1` for all v1 sections) |
+| `8` | `8` | `u64` | `file_offset` | 4 KiB-aligned byte offset |
+| `16` | `8` | `u64` | `stored_size` | Byte length on disk |
+| `24` | `8` | `u64` | `uncompressed_size` | Logical byte length |
+| `32` | `4` | `u32` | `stored_crc32` | IEEE CRC-32 of stored bytes |
+| `36` | `4` | `u32` | `uncompressed_crc32` | IEEE CRC-32 of logical bytes |
+| `40` | `32` | `[u8; 32]` | `sha256` | SHA-256 digest of logical bytes |
+| `72` | `24` | `[u8; 24]` | `reserved` | Zero bytes |
 
 ### 2.4 Zero-duplication shared weight pool
 
-Multiple graphs that operate on the same packed weights (`prefill_128`, `prefill_32`, `prefill_8`, `decode_1`, `lm_head`) reference slices `(pool_id, pool_offset, graph_weight_offset, byte_len)` in a single `WeightPool` section:
+Graphs sharing packed weights (`prefill_128`, `prefill_32`, `prefill_8`, `decode_1`, `lm_head`) reference `(pool_id, pool_offset, graph_weight_offset, byte_len)` slices in one `WeightPool`:
 
-1. **Whole-blob deduplication**: graphs with identical SHA-256 weight blobs share one contiguous pool slice (`direct_alias = true`). The runtime uploads that pool slice to LPDDR5 once and binds every referencing graph's `weight_offset` to the same device address, eliminating duplicate LPDDR5 copies and bank swapping on 3.92 GiB DX-M1 modules.
-2. **Tile/chunk-level deduplication**: graphs with partially overlapping weights share identical 4 KiB-aligned chunks within the pool, saving bundle storage while preserving byte-exact reconstruction.
+1. Whole-blob deduplication: identical SHA-256 blobs share one contiguous slice (`direct_alias = true`), uploaded once to LPDDR5 and bound to every referencing graph's `weight_offset` to avoid duplicate LPDDR5 copies and bank swaps on 3.92 GiB DX-M1 modules.
+2. Tile/chunk deduplication: partially overlapping graphs share 4 KiB-aligned pool chunks with byte-exact reconstruction.
 
 ### 2.5 Aligned host tensor store and declarative `ArchSpec`
 
-Host tensors (embeddings, norms, RoPE tables, outlier weights, LM-head shards, ShortConv weights, per-group scales), `tokenizer.json`, and `chat_template.jinja` live in 4 KiB-aligned sections referenced by the manifest.
+Host tensors (embeddings, norms, RoPE tables, outlier weights, LM-head shards, ShortConv weights, per-group scales), `tokenizer.json`, and `chat_template.jinja` sit in 4 KiB-aligned manifest sections.
 
-`ArchSpec` declares the model family (`Llama`, `Qwen2`, `Qwen3`, `Qwen3_5`, `Qwen4`, `Lfm2_5`, `Lfm3`, `Gemma4`, `MiniCpm5`, `Mistral`, `Whisper`, `SenseVoice`, `Vlm`, `OpenPilot`, `Vision`) and all execution hyperparameters (`num_layers`, `hidden_size`, `intermediate_size`, `num_attention_heads`, `num_kv_heads`, `head_dim`, `rope_theta`, `rope_scaling`, `norm_eps`, `norm_type`, `activation`, `vocab_size`, `max_position_embeddings`, `tie_embeddings`, `bos_token_id`, `eos_token_ids`, `layer_kinds`, `short_conv_kernel`, `qk_norm`, `sliding_window`, `vision_encoder`, `audio_encoder`).
+`ArchSpec` families: `Llama`, `Qwen2`, `Qwen3`, `Qwen3_5`, `Qwen4`, `Lfm2_5`, `Lfm3`, `Gemma4`, `MiniCpm5`, `Mistral`, `Whisper`, `SenseVoice`, `Vlm`, `OpenPilot`, `Vision`. Fields: `num_layers`, `hidden_size`, `intermediate_size`, `num_attention_heads`, `num_kv_heads`, `head_dim`, `rope_theta`, `rope_scaling`, `norm_eps`, `norm_type`, `activation`, `vocab_size`, `max_position_embeddings`, `tie_embeddings`, `bos_token_id`, `eos_token_ids`, `layer_kinds`, `short_conv_kernel`, `qk_norm`, `sliding_window`, `vision_encoder`, `audio_encoder`.
 
 ### 2.6 CLI usage
 

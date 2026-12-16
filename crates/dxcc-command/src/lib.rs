@@ -3,8 +3,8 @@
 //! NPU command stream ("rmap" section): fixed-size commands of little-endian 32-bit words.
 //!
 //! Every command we have seen is 240 words (960 bytes). Word 237 holds the XOR of words 0-236;
-//! edited commands with a recomputed checksum run on the device, and DEEPX's driver header lists
-//! a command-checksum error interrupt (ORIGINS.md). Words 238 and 239 have always been zero.
+//! edited commands with a recomputed checksum run on the device, and the hardware exposes
+//! a command-checksum error interrupt. Words 238 and 239 are zero.
 //! `fields` names the words we understand.
 
 pub mod fields;

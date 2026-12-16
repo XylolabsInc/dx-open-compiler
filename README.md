@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup-dark.svg">
@@ -9,13 +12,11 @@
 
 <p align="center">Open-source Rust compiler (<code>dxcc</code>) from ONNX and LLM blocks to DXNN v9 for DEEPX DX-M1.</p>
 
-Compiles LLM/VLM blocks (linear, fused two-plane FFN and ShortConv, 128-token prefill, 6/4/2-bit packed weights) and INT8 CNN graphs to DXNN v9 without vendor `dx-com`. Outputs run on [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
-
-[Engineering documentation](docs/README.md)
+Compiles LLM/VLM blocks (linear, fused two-plane FFN and ShortConv, 128-token prefill, 6/4/2-bit packed weights) and INT8 CNN graphs to DXNN v9 without vendor `dx-com`. Outputs run on [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime). [Engineering documentation](docs/README.md).
 
 ## LLM Decode vs Stock DX-COM 2.5.1
 
-DX-M1 (FW 2.7.6, `dx-open-runtime` Rust). KL and top-1 vs FP32 on WikiText-2 (8×512) and 8 chat prompts.
+Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic). Accelerator: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s), FW 2.7.6, `dx-open-runtime` Rust. KL and top-1 vs FP32 on WikiText-2 (8×512) and 8 chat prompts.
 
 | Model | Compiler / Graph | Wiki KL | top-1 | Chat KL | top-1 | Decode (tokens/s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -48,10 +49,10 @@ Full numbers: [BENCHMARKS.md](BENCHMARKS.md) · Format spec: [FORMAT.md](FORMAT.
 | Fused FFN & ShortConv (`ffn2`, `sconv`) | works | 1.09 to 1.10× faster, 2.5 to 3.5× lower KL |
 | Packed 6/4/2-bit weights (`pack`, `--bits`) | works | LFM3-1.7B W6: 24.2 cool / 23.7 warm tokens per second |
 | Conv 1x1 / 3x3 / depthwise 3x3 | works | 74/78 identical; cosine ≥ 0.99995 |
-| CNN graphs (`dxcc cnn`): conv chains, residual Add, pools, GAP + Gemm, large maps and weights in passes and tiles | works | 198/254 probes identical; on DX-M1 every probed image matches the host model bit for bit |
-| Whole ResNet-50 and MobileNetV2 with RGB input (`dxcc cnn --rgb`) | works | DX-M1 top-1 on 5000 ImageNet images 81.14% / 73.28% with `tools/cnn/gptq_cnn.py` weights (DEEPX Q-Pro 81.12% / 73.04%); logits match the host model bit for bit |
-| RGB stem patches formed on the device (`--rgb`, `PRE_IM2COL`) and images kept in SRAM between layers (default with `--rgb`), with in-place residuals and fused 1x1-3x3 passes | works | Stem commands identical to DX-COM on 14 stems; bit-exact on DX-M1; 3-core FPS ResNet-50 1159.9 to 1163.4 (DEEPX Q-Lite 1048.1 to 1077.0), MobileNetV2 4001.4 to 4002.1 (DEEPX 3479.4 to 3590.3) |
-| Concat, Split, nearest Resize; graphs cut around a host part (`--outputs`, `--host-in`, `--host-out`) | works | Probes and a cut graph bit-exact on DX-M1; YOLO11n host model mAP 41.94 on 500 COCO images (DEEPX Q-Lite 41.97); its first NPU graph bit-exact on DX-M1 |
+| CNN graphs (`dxcc cnn`): conv chains, residual Add, pools, GAP + Gemm, passes and tiles | works | 198/254 probes identical; every probed image bit-exact on DX-M1 |
+| Whole ResNet-50 and MobileNetV2 (`dxcc cnn --rgb`) | works | DX-M1 top-1 on 5000 ImageNet images: 81.14% / 73.28% with `tools/cnn/gptq_cnn.py` (DEEPX Q-Pro 81.12% / 73.04%); logits bit-exact to host model |
+| Device RGB stem (`--rgb`, `PRE_IM2COL`), SRAM-resident images, in-place residuals, fused 1x1-3x3 passes | works | 14 stems identical to DX-COM; bit-exact on DX-M1; 3-core FPS: ResNet-50 1159.9 to 1163.4 (DEEPX Q-Lite 1048.1 to 1077.0), MobileNetV2 4001.4 to 4002.1 (DEEPX 3479.4 to 3590.3) |
+| Concat, Split, nearest Resize, host cuts (`--outputs`, `--host-in`, `--host-out`) | works | Probes and cut graph bit-exact on DX-M1; YOLO11n host model 41.94 mAP on 500 COCO images (DEEPX Q-Lite 41.97); first NPU graph bit-exact on DX-M1 |
 
 ## Build and Usage
 
@@ -62,26 +63,18 @@ cargo build --release
 
 | Command | Action |
 | --- | --- |
-| `dxcc compile` | Compile ONNX with `minmax`/`mse`/`gptq`/`--plus` quantizer |
+| `dxcc compile` | Compile ONNX (`minmax`/`mse`/`gptq`/`--plus`) |
 | `dxcc ffn2` / `sconv` | Fused two-plane gated FFN or LFM3 ShortConv (`--rows N`, `--bits W`) |
 | `dxcc pack` | Repack weights to 6/4/2-bit (`--unpack` restores INT8) |
-| `dxcc cnn` | Compile INT8 CNN graphs and whole models (`--rgb MEAN:STD`, `--rgb-formatter`, `--no-resident`, `--calib-method`, `--outputs`/`--host-in`/`--host-out`, `--probe`, `--emulate`) |
+| `dxcc cnn` | Compile INT8 CNNs (`--rgb MEAN:STD`, `--rgb-formatter`, `--no-resident`, `--calib-method`, `--outputs`/`--host-in`/`--host-out`, `--probe`, `--emulate`) |
 | `dxcc rewrite` | ONNX rewrites (`pow2`, `div-const`, `softmax`, `rmsnorm`, `rotate-half`) |
-| `dxcc inspect` / `sim` / `check` / `validate` | Inspect, host-simulate, and validate DXNN command streams |
-| `dxcc ext-attach` / `ext-inspect` | Attach or inspect optional `xylo_ext` metadata inside `.dxnn` v9 files |
-| `dxcc bundle` / `convert-dir` / `inspect-bundle` | Build, convert (`pack/` + `graphs/`), and verify `.dxpack` (`DXPK` v1) shared-weight bundles |
+| `dxcc inspect` / `sim` / `check` / `validate` | Inspect, host-simulate, compare, validate DXNN command streams |
+| `dxcc ext-attach` / `ext-inspect` | Attach or inspect optional `xylo_ext` metadata in `.dxnn` v9 |
+| `dxcc bundle` / `convert-dir` / `inspect-bundle` | Build, convert (`pack/` + `graphs/`), and inspect `.dxpack` (`DXPK` v1) shared-weight bundles |
 
-For a standalone CNN with multiple float ONNX inputs, pass its first `[N,C,H,W]` calibration
-array with `--calib` and the remaining arrays in ONNX input order with repeated `--calib-extra`.
-The compiler writes `g0.dxnn` and `map.json` in the output directory; its one device input is a
-packed byte region. `--packed-inputs DIR` writes the calibration samples as `DIR/x_0.bin`, etc.,
-and `--check` compares each output of the host emulator with the float model. A synthetic
-input-channel partial has the range name `<split output>__dxcc_partial` in `--ranges-in` and
-`--ranges-out`.
+Multi-input standalone CNNs pass the first `[N,C,H,W]` calibration array via `--calib` and remaining arrays in ONNX order via repeated `--calib-extra` (writes `g0.dxnn` + `map.json` with one packed byte input; `--packed-inputs DIR` writes `DIR/x_0.bin`, etc.; `--check` compares host emulator to float; synthetic input-channel partials use `<split output>__dxcc_partial` in `--ranges-in`/`--ranges-out`).
 
-## Sources and License
-
-Format documented from DX-COM outputs on our own test ONNX models, DX-M1 hardware runs, and public DEEPX GitHub sources/headers ([FORMAT.md](FORMAT.md), [ORIGINS.md](ORIGINS.md)). No DEEPX binary disassembled; no DEEPX code included.
+## License
 
 [Apache-2.0](LICENSE) · [NOTICE](NOTICE)
 

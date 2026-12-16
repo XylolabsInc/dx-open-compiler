@@ -1,17 +1,15 @@
 # Validation
 
-Run host checks before scheduling a silicon run. Keep the input bytes, the expected outputs, the graph hash and the tool revisions together. These checks cover different failure modes.
+Run host checks before scheduling DX-M1 runs ([`main.rs`](../crates/dxcc/src/main.rs), [`m1a_check.rs`](../crates/dxcc-target/src/m1a_check.rs), [`ffn2.py`](../tools/llm/ffn2.py), [`sconv.py`](../tools/llm/sconv.py)):
 
 | Check | What it checks |
 | --- | --- |
-| `dxcc roundtrip model.dxnn` | Read and serialize an existing container byte for byte. Useful for finding changes to the header, descriptor order or payload layout. |
-| `dxcc reemit model.dxnn` / `dxcc refcheck refs` | Rebuild supported linear graphs from decoded tensors, including the command stream. `refcheck` also reports end-to-end quantization matches separately. |
-| `dxcc validate model.dxnn` | Decode each command stream and check class, checksum, SRAM bank words, enabled PE blocks and recognized transfers against the declared ranges. Packed fetches also get width, tile size and alignment checks. |
-| `dxcc check model.onnx model.dxnn --input inputs.npy` | Compare the linear host model with float ONNX. Add `--device outputs.npy` to compare captured device outputs in the same row order. |
-| `dxcc cnn --check` and `--probe` | Compare the CNN host model with float ONNX and inspect intermediate codes, respectively. |
-| `ffn2.py score` and `sconv.py score` | Compare fused graph outputs or a selected stage with the corresponding host model on the same activation rows. |
-
-The commands and metrics are defined in [the CLI](../crates/dxcc/src/main.rs), [the validator](../crates/dxcc-target/src/m1a_check.rs), [the FFN scorer](../tools/llm/ffn2.py) and [the ShortConv scorer](../tools/llm/sconv.py). For execution parity, compare the same encoded input and check finite values, each output's shape and either exact bytes or the error bound measured for that graph path. For accuracy, compare against float with task metrics or use held-out logit traces. A parser or validator pass provides structural evidence. Numeric agreement and command execution still need their own checks.
+| `dxcc roundtrip model.dxnn` | Byte-exact container read/serialize |
+| `dxcc reemit model.dxnn` / `dxcc refcheck refs` | Rebuild supported linear graphs from decoded tensors; report quant parity |
+| `dxcc validate model.dxnn` | Class, checksum, SRAM bank words, PE enables, range bounds, packed fetch width/size/alignment |
+| `dxcc check model.onnx model.dxnn --input inputs.npy` | Linear host emulator vs float ONNX (`--device outputs.npy` compares device outputs) |
+| `dxcc cnn --check` and `--probe` | CNN host emulator vs float ONNX and intermediate image dump |
+| `ffn2.py score` and `sconv.py score` | Fused graph or stage output vs host model |
 
 ## Run tests on the host
 
@@ -21,7 +19,7 @@ cargo test --locked -p dxcc --test two_pixel_tiles
 cargo test --locked -p dxcc --test pack
 ```
 
-These run the included command fixtures, synthetic graphs, packer cases and recorded arithmetic checks. The optional integration test uses `DX_REF_DIR`, a reference directory produced by [the oracle script](../tools/oracle/dxcom_refs.py). To regenerate it, use a separately installed DX-COM 2.5.1 and follow the script's options. Run the check with that directory to exercise the reference path. [DEEPX compiler setup](https://github.com/DEEPX-AI/dx-all-suite#full-workflow-compile-and-run-the-samples)
+Optional DX-COM 2.5.1 reference suite via [`dxcom_refs.py`](../tools/oracle/dxcom_refs.py) ([DEEPX compiler setup](https://github.com/DEEPX-AI/dx-all-suite#full-workflow-compile-and-run-the-samples)):
 
 ```sh
 python3 tools/oracle/dxcom_refs.py refs
@@ -29,21 +27,38 @@ dxcc refcheck refs
 DX_REF_DIR="$PWD/refs" cargo test --locked -p dxcc --test reference
 ```
 
-Use `DXCC_PACK_REF` and `DXCC_ROWS_REF` when you have the graph and command pairs described by [the pack test](../crates/dxcc/tests/pack.rs) and [the many-row test](../crates/dxcc-target/src/m1a_rows.rs). Both tests are marked ignored by default. Compare released artifacts with their exact reference revisions and retain any exclusions. In the original validation corpus, 1008 files passed. The validator targets the forms we emit. Some fused DX-COM graphs use other operand and PE forms and are rejected. See [the validation scope in FORMAT.md](../FORMAT.md#4b-graphs-of-several-layers).
+Ignored fixture suites [`pack.rs`](../crates/dxcc/tests/pack.rs) (`DXCC_PACK_REF`) and [`m1a_rows.rs`](../crates/dxcc-target/src/m1a_rows.rs) (`DXCC_ROWS_REF`) take external graph dirs. `tests/fixtures/rewrite` checks five ONNX rewrite cases against `tract` within `1e-5` of output range (LayerNormalization on DX-M1 has a 4079-channel limit); `graph_directories_match_the_python_packer` reproduces all 197 LFM3-1.7B packed graphs (24 FFN + 13 ShortConv + 48 two-way + 72 three-way FFN slices + 40 LM-head/attention) byte for byte and unpacks each to INT8. 1008 files passed `dxcc validate` (some fused DX-COM graphs use other operand/PE forms and are rejected; [FORMAT.md](../FORMAT.md#4b-graphs-of-several-layers)).
+
+### Reference suites
+
+| Script / set | Cases (unique) | Scope |
+| --- | ---: | --- |
+| `dxcom_refs.py` (`square`) | 26 (26) | `K = N` from 64 to 8192 |
+| `dxcom_refs.py` (`rect`) | 188 (188) | `K` or `N` fixed at 64, 576, 1024, 2048; other 64 to 8192 |
+| `dxcom_refs.py` (`llm`) | 20 (6) | 1-4 B LLM shapes (e.g. `1024 x 6144`, `8960 x 1536`, `2048 x 11008`) |
+| `dxcom_refs.py` (`odd`) | 36 (36) | Widths 8, 16, 32, 48, 72, 100, 200, 600, 1000 |
+| `dxcom_refs.py` (`variants`, `calib`) | 32, 58 | Bias, calibration range, MatMul, named nodes (346 base before `phase2`) |
+| `dxcom_refs.py` (`phase2`) | 116 (104) | Non-64-aligned outputs 16 to 6000; inputs 12288 to 24576; outputs to 12288 (450 total) |
+| `vision_refs.py` | 109 | Single 1x1, 3x3, depthwise convs, activations, pools, residual/concat/resize |
+| `fusion_refs.py` | 76 | Multi-layer conv + elementwise, SwiGLU to `2048 x 7680`, two-pixel linear |
+| `cnn_refs.py` | 279 | Conv chains, depthwise 32 to 576 ch, 25 3-channel stems (64 to 640 px), ResNet-50 / MobileNetV2 blocks |
+| 128-row LFM3 prefill | 3 sets | `2048 x 6144`, `2048 x 3136`, `2048 x 2048`, `2048 x 15360`, `7680 x 2048` + tiled / uint8-cast variants |
+
+Silicon parity checks across linear and single-conv shapes: 11 end-to-end random ONNX linear graphs (4 frames each) matched the host model within `2.6e-5` of range (64-output graph matched within `1.9e-5` on Rust `dx-open-runtime`; a `1024 x 1024` graph matched identically across all four identity profiles). Nineteen single convolutions (1x1, 3x3, depthwise 3x3, stride 1 and 2, 5x7 to 56x56, 16 to 256 ch, 4 frames each) matched within `1.4e-5` of range (98.8% to 100% bit-equal; INT8 zero padding instead of input zero point left up to `1e-2` error; FP32 cosine `>= 0.99995`).
 
 ## First run on a DX-M1
 
-The lab used a device hold, an exclusive reservation of the board for one graph run. The lab ran the host checks, compared the digest of the staged candidate, ran it by itself and then ran a known-good graph. This isolated both bad outputs and device stalls. See [runs S18, S19 and S24](../ORIGINS.md#s-runs-on-our-own-dx-m1-modules).
+Run under an exclusive device hold:
 
-1. Freeze the candidate DXNN and the input tensors. Run `dxcc validate` and save the host model's expected output. If the shape is new, compare the emitted command forms with a reference when available. Verify the file digest after staging it on the device host.
-2. Take the shared device lock and run the candidate alone, with a bounded timeout, on a board clear of other clients. Capture the runtime status and outputs. Check output parity before moving to another candidate.
-3. Run the known-good graph in a separate hold with its fixed inputs and compare to its established outputs. If the candidate times out or leaves the device busy, stop the series and close the device clients. Use `dx_open_rt --recover` according to [the runtime recovery procedure](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/README.md#device), then rerun the known-good graph before resuming device work.
+1. Freeze candidate DXNN and inputs, run `dxcc validate`, save host-model output, diff new shapes against a reference if present, and confirm file digest on the target host.
+2. Acquire the device lock on an idle board, run candidate alone with a bounded timeout, and compare outputs.
+3. Run a known-good graph in a separate hold and compare bytes. On hang/timeout, stop clients, run `dx_open_rt --recover` ([runtime recovery](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/README.md#device)), and confirm the known-good graph before resuming.
 
-[The device runner](../tools/silicon/run_on_device.sh) implements the lock, optional site gate and per-graph timeout. It checks that `/dev/dxrt0` is free of clients and stops on the first failed run. The directory contains `candidate.dxnn` and `known_good.dxnn` with their own `candidate.inputs/` and `known_good.inputs/` directories. Use each graph's input tensor name in `<tensor>_<frame>.bin`. For the generated linear graph in [Architecture](architecture.md), the raw input files use `x`. The arguments below assume four frames in both input sets and an absolute path to the runtime executable. The runner creates each graph's `.out` directory afresh.
+[`run_on_device.sh`](../tools/silicon/run_on_device.sh) enforces the lock, idle check, and per-graph timeout (`candidate.dxnn` + `candidate.inputs/<tensor>_<frame>.bin`, e.g. `x` from [Architecture](architecture.md), plus `known_good.*`; recreates `.out` dirs):
 
 ```sh
 dxcc validate device-run/candidate.dxnn device-run/known_good.dxnn
 bash tools/silicon/run_on_device.sh "$DX_RUNTIME" device-run 4 candidate known_good
 ```
 
-If a graph completes with wrong outputs, inspect the first divergent stage with `--until` or a CNN probe map. A disagreement with float alongside host/device agreement points to quantization or approximation. A disagreement with the device model points to the layout, the command sequence or an arithmetic rule that needs investigation.
+Use `--until` or `--probe` to locate the first divergent stage: float mismatch with host/device agreement points to quantization; host/device mismatch points to layout, command, or arithmetic rules.
