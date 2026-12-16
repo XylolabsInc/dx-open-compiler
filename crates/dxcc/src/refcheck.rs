@@ -113,7 +113,7 @@ pub fn check_case(target: &dyn Target, dir: &Path) -> Result<CaseResult> {
     res.bias_equal = frac_eq(&b, &reference.bias);
     if res.emit_identical.is_some() {
         let samples: Vec<Vec<f32>> = calib.data.chunks_exact(k).map(<[f32]>::to_vec).collect();
-        let opts = dxcc_emit::Options { weights: &MinMax, profile: Profile::dxcom(), calib_method: "minmax".into() };
+        let opts = dxcc_emit::Options { profile: Profile::dxcom(), ..Default::default() };
         let mut cal = dxcc_quant::MinMaxCalibrator::default();
         let (mut d, _) = dxcc_emit::compile_graph(target, &graph, &samples, &mut cal, &opts)?;
         res.end_to_end_identical = Some(d.to_bytes() == raw);
@@ -181,7 +181,7 @@ fn check_conv(target: &dyn Target, dir: &Path, graph: dxcc_ir::Graph, raw: &[u8]
     res.bias_equal = frac_eq(&b2, &b);
     let per = calib.data.len() / calib.shape[0];
     let samples: Vec<Vec<f32>> = calib.data.chunks_exact(per).map(<[f32]>::to_vec).collect();
-    let opts = dxcc_emit::Options { weights: &MinMax, profile: Profile::dxcom(), calib_method: "minmax".into() };
+    let opts = dxcc_emit::Options { profile: Profile::dxcom(), ..Default::default() };
     let mut cal = dxcc_quant::MinMaxCalibrator::default();
     let (mut d, _) = dxcc_emit::compile_graph(target, &graph, &samples, &mut cal, &opts)?;
     res.end_to_end_identical = Some(d.to_bytes() == raw);

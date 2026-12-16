@@ -3,7 +3,7 @@
 //! Integration and round-trip tests for `dxcc-pack` (`xylo_ext` and `.dxpack` DXPK v1).
 
 use dxcc_container::Dxnn;
-use dxcc_emit::{Options, Profile, compile_graph};
+use dxcc_emit::{Options, compile_graph};
 use dxcc_pack::*;
 use dxcc_quant::{MinMaxCalibrator, weight_quantizer};
 use std::borrow::Cow;
@@ -23,7 +23,7 @@ fn compile_real_dxnn(k: usize, n: usize, seed: u64) -> Dxnn {
     let tg = dxcc_target::by_name("M1A").expect("M1A target");
     let wq = weight_quantizer("minmax").expect("minmax quantizer");
     let mut cal = MinMaxCalibrator::default();
-    let opts = Options { weights: wq.as_ref(), profile: Profile::default(), calib_method: "minmax".into() };
+    let opts = Options { weights: wq.as_ref(), ..Default::default() };
     let (dxnn, _) = compile_graph(tg.as_ref(), &graph, &samples, &mut cal, &opts).expect("compile graph");
     dxnn
 }

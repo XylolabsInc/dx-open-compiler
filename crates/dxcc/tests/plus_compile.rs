@@ -4,8 +4,10 @@
 //! the host-side scales applied, must follow the FP32 layer.
 
 use dxcc::{Lcg, cosine, decode_linear};
-use dxcc_emit::{Profile, compile_graph_plus};
+use dxcc_emit::{Profile, compile_graph_plus, compile_graph_plus_with_grid};
+use dxcc_quant::numerics::InputQuant;
 use dxcc_quant::plus::Method;
+use dxcc_quant::{ActivationStats, InputGridKind, InputGridPolicy, Matrix};
 
 fn tokens(rng: &mut Lcg, t: usize, k: usize) -> Vec<Vec<f32>> {
     // a few loud channels and a per-token level, like LLM activations
@@ -55,5 +57,46 @@ fn per_group_graph_with_host_scales_follows_fp32() {
             worst = worst.min(cosine(&y, &r));
         }
         assert!(worst > 0.999, "{method:?}: worst row cosine {worst}");
+    }
+}
+
+#[test]
+fn auto_selects_after_smoothing_and_emits_the_same_grid_for_every_shard() {
+    let target = dxcc_target::by_name("M1A").unwrap();
+    let k = 64;
+    let w: Vec<f32> = (0..k * k).map(|i| 1.0 + (i % 3) as f32 / 8.0).collect();
+    let model = dxcc_onnx::linear_model(k, k, &w, None, true, 18);
+    let graph = dxcc_onnx::from_model(&dxcc_onnx::decode_model(&model).unwrap()).unwrap();
+    for (kind, iq) in
+        [(InputGridKind::SymmetricUnit, InputQuant::symmetric_unit()), (InputGridKind::ZeroExactUnit, InputQuant::zero_exact_unit())]
+    {
+        let mut data = vec![0.0; k * k];
+        for (i, row) in data.chunks_exact_mut(k).enumerate() {
+            if kind == InputGridKind::SymmetricUnit {
+                for (c, v) in row.iter_mut().enumerate() {
+                    *v = if c % 2 == 0 { 0.006 } else { -0.006 };
+                }
+            }
+            row[i] = 2.0 + (i % 4) as f32;
+        }
+        let calib = Matrix::new(k, k, data);
+        for method in [Method::Rtn, Method::Search, Method::Gptq, Method::Plus] {
+            let pc =
+                compile_graph_plus_with_grid(target.as_ref(), &graph, &calib, method, &Profile::own(), Some(32), InputGridPolicy::Auto)
+                    .unwrap();
+            assert_eq!((pc.grid.kind, pc.host.clip), (kind, 1.0));
+            assert_eq!((pc.inv, pc.off), (iq.inv, iq.off));
+            let scaled = (&calib).into_iter().map(|row| row.iter().zip(&pc.host.in_scale).map(|(x, s)| x * s).collect::<Vec<_>>());
+            assert_eq!(pc.grid.stats, ActivationStats::from_rows(scaled, true).unwrap());
+            assert_eq!(pc.graphs.len(), 2);
+            for g in &pc.graphs {
+                let layer = decode_linear(target.as_ref(), g).unwrap();
+                assert_eq!((layer.inv, layer.off), (iq.inv, iq.off));
+                if kind == InputGridKind::ZeroExactUnit && matches!(method, Method::Rtn | Method::Search) {
+                    assert!(layer.q.iter().all(|&v| v > 0));
+                    assert_eq!(layer.simulate(&[0.0; 64]), [0.0; 32]);
+                }
+            }
+        }
     }
 }

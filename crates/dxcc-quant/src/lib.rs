@@ -9,7 +9,9 @@
 //!   INT8 weights and one step per output channel out.
 //! * [`ActivationCalibrator`]: observe batches, report a `(lo, hi)` range.
 
+pub mod grid;
 pub mod numerics;
+pub use grid::{ActivationStats, GridDecision, InputGridKind, InputGridPolicy, select_input_grid};
 
 /// Threads for the matrix products of the quantizers (0: all cores).
 pub fn set_threads(n: usize) {
@@ -36,6 +38,15 @@ impl Matrix {
     }
     pub fn row(&self, r: usize) -> &[f32] {
         &self.data[r * self.cols..(r + 1) * self.cols]
+    }
+}
+
+impl<'a> IntoIterator for &'a Matrix {
+    type Item = &'a [f32];
+    type IntoIter = std::slice::ChunksExact<'a, f32>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.chunks_exact(self.cols.max(1))
     }
 }
 

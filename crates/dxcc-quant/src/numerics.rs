@@ -39,6 +39,32 @@ pub struct InputQuant {
 }
 
 impl InputQuant {
+    /// Mid-riser grid. Signed values just either side of zero use adjacent codes.
+    pub fn symmetric_unit() -> Self {
+        Self::from_range(-1.0, 1.0).unwrap()
+    }
+
+    /// Mid-tread grid. The conversion offset includes STEP_EPS, but the code for zero
+    /// is exactly 0. Reconstruct relative to that code to avoid a residual DC bias.
+    pub fn zero_exact_unit() -> Self {
+        Self::from_range(-128.0 / 127.0, 1.0).unwrap()
+    }
+
+    /// Fix the code for zero at 0. The negative side has 128 steps and the positive
+    /// side has 127, so the larger required step covers both ends without clipping.
+    /// A constant calibration set is valid here, including the all-zero case.
+    pub fn zero_exact_from_range(lo: f32, hi: f32) -> Result<Self, crate::QuantError> {
+        if !(lo.is_finite() && hi.is_finite() && hi >= lo) {
+            return Err(crate::QuantError::Range(format!("[{lo}, {hi}]")));
+        }
+        let mut scale = (-lo / 128.0).max(hi / 127.0) + STEP_EPS;
+        // For large steps STEP_EPS can round away after a downward division.
+        if 127.0 * scale < hi {
+            scale = scale.next_up();
+        }
+        Ok(Self { inv: r15(1.0 / scale), off: 0.0, scale, zero_point: 0.0 })
+    }
+
     /// Constants for a calibration range, computed the way our reference compiles store them.
     pub fn from_range(lo: f32, hi: f32) -> Result<InputQuant, crate::QuantError> {
         if !(lo.is_finite() && hi.is_finite() && hi > lo) {
@@ -56,7 +82,7 @@ impl InputQuant {
     }
 
     /// The device's conversion of one input value: the input is truncated to FP24, the product
-    /// and the sum are rounded to FP24, then rounded half to even (fit to device outputs, S3).
+    /// and the sum are rounded to FP24, then rounded half to even.
     pub fn quantize(&self, x: f32) -> i8 {
         let t = r15(r15(t15(x) * self.inv) + self.off);
         t.round_ties_even().clamp(-128.0, 127.0) as i8
@@ -114,13 +140,31 @@ mod tests {
     }
 
     #[test]
-    fn symmetric_range_constants() {
-        // [-1, 1] -> 0x42FEFF00 / 0xBF007F00 in our reference compiles
-        let iq = InputQuant::from_range(-1.0, 1.0).unwrap();
+    fn input_range_constants() {
+        let iq = InputQuant::symmetric_unit();
+        assert_eq!(iq, InputQuant::from_range(-1.0, 1.0).unwrap());
         assert_eq!(iq.inv.to_bits(), 0x42FE_FF00);
         assert_eq!(iq.off.to_bits(), 0xBF00_7F00);
+        let iq = InputQuant::zero_exact_unit();
+        assert_eq!(iq, InputQuant::from_range(-128.0 / 127.0, 1.0).unwrap());
+        assert_eq!(iq.inv.to_bits(), 0x42FD_FF00);
+        assert_eq!(iq.off.to_bits(), 0xBAFD_FF00);
         let iq = InputQuant::from_range(0.0, 1.0).unwrap();
         assert_eq!(iq.inv.to_bits(), 0x437E_FE00);
         assert_eq!(iq.off, -128.0);
+    }
+
+    #[test]
+    fn snapped_ranges_keep_zero_and_cover_both_endpoints() {
+        for (lo, hi) in [(-8.0, 0.5), (-2.5, 31.0), (0.1, 4.2), (-1.7, -0.2), (-1e-10, 1e-10), (0.0, 0.0), (-1.0, 2037.0)] {
+            let iq = InputQuant::zero_exact_from_range(lo, hi).unwrap();
+            assert_eq!((iq.off, iq.zero_point, iq.quantize(0.0)), (0.0, 0.0, 0));
+            assert!(-128.0 * iq.scale <= lo && 127.0 * iq.scale >= hi);
+            for x in [lo, hi] {
+                assert_eq!(r15(t15(x) * iq.inv).round_ties_even(), iq.quantize(x) as f32);
+            }
+        }
+        assert!(InputQuant::zero_exact_from_range(1.0, -1.0).is_err());
+        assert!(InputQuant::zero_exact_from_range(f32::NAN, 2.0).is_err());
     }
 }

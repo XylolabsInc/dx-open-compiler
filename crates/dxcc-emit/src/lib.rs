@@ -14,7 +14,7 @@ use dxcc_container::{Dxnn, Kind};
 use dxcc_ir::{Attr, FoldAddBias, FoldMulScale, Graph, LowerConv, LowerLinear, Op, Pass, run_passes};
 use dxcc_onnx::{VisNode, VisProfile, vis_model};
 use dxcc_quant::numerics::{InputQuant, fold_prefix};
-use dxcc_quant::{ActivationCalibrator, Matrix, WeightQuantizer};
+use dxcc_quant::{ActivationCalibrator, GridDecision, InputGridPolicy, Matrix, MinMax, WeightQuantizer};
 use dxcc_target::{ConvData, ConvSpec, LinearData, LinearSpec, NpuGraph, Target, TargetError};
 pub use meta::Profile;
 use serde_json::json;
@@ -191,6 +191,13 @@ pub struct Options<'a> {
     pub weights: &'a dyn WeightQuantizer,
     pub profile: Profile,
     pub calib_method: String,
+    pub input_grid: InputGridPolicy,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Self { weights: &MinMax, profile: Profile::default(), calib_method: "minmax".into(), input_grid: InputGridPolicy::Calibrated }
+    }
 }
 
 /// What the quantizer decided, for reports and host simulation.
@@ -203,10 +210,9 @@ pub struct Quantized {
     pub bias: Vec<f32>,
     pub iq: InputQuant,
     pub range: (f32, f32),
+    pub grid: GridDecision,
 }
 
-/// Compile a phase-1 graph: one Linear (after folding constant Add / Mul) reading the graph input.
-/// `samples` are calibration values of the graph input, one Vec per sample.
 /// Rewrites, lowering to `Linear` and the folds after it.
 pub fn prepare(g: &mut Graph) -> Result<Vec<String>, EmitError> {
     let mut passes: Vec<&dyn Pass> = dxcc_ir::rewrite::all().to_vec();
@@ -222,6 +228,17 @@ pub fn prepare(g: &mut Graph) -> Result<Vec<String>, EmitError> {
     }
 }
 
+/// Raw graph inputs use the calibrated interval in the original activation units.
+fn calibrated_grid(
+    samples: &[Vec<f32>],
+    calibrator: &dyn ActivationCalibrator,
+    policy: InputGridPolicy,
+) -> Result<GridDecision, EmitError> {
+    let range = calibrator.range().ok_or_else(|| EmitError::Graph("no calibration samples".into()))?;
+    Ok(GridDecision::from_rows(samples, policy, false, Some(range))?)
+}
+
+/// Compile one linear layer or convolution with one raw input tensor per calibration sample.
 pub fn compile_graph(
     target: &dyn Target,
     graph: &Graph,
@@ -259,8 +276,8 @@ pub fn compile_graph(
         }
         Matrix::new(samples.len(), k, data)
     };
-    let range = calibrator.range().ok_or_else(|| EmitError::Graph("no calibration samples".into()))?;
-    let iq = InputQuant::from_range(range.0, range.1)?;
+    let grid = calibrated_grid(samples, calibrator, opts.input_grid)?;
+    let iq = grid.iq;
     let w = Matrix::new(n, k, weight.clone());
     let qw = opts.weights.quantize(&w, Some(&x))?;
     let (scale, bprefix) = fold_prefix(&qw.q, n, k, &qw.step, &iq, bias.as_deref());
@@ -280,7 +297,7 @@ pub fn compile_graph(
     };
     let data = LinearData { q: &qw.q, scale: &scale, bias: &bprefix, inv: iq.inv, off: iq.off };
     let d = emit_linear(target, &layer, &data, &opts.profile)?;
-    Ok((d, Quantized { spec, q: qw.q, step: qw.step, scale, bias: bprefix, iq, range }))
+    Ok((d, Quantized { spec, q: qw.q, step: qw.step, scale, bias: bprefix, iq, range: grid.range, grid }))
 }
 
 /// One convolution from already-quantized tensors.
@@ -311,8 +328,8 @@ fn compile_conv(
         }
         calibrator.observe(x);
     }
-    let range = calibrator.range().ok_or_else(|| EmitError::Graph("no calibration samples".into()))?;
-    let iq = InputQuant::from_range(range.0, range.1)?;
+    let grid = calibrated_grid(samples, calibrator, opts.input_grid)?;
+    let iq = grid.iq;
     let w = Matrix::new(*n, width, weight.clone());
     let qw = opts.weights.quantize(&w, None)?;
     let (scale, bprefix) = fold_prefix(&qw.q, *n, width, &qw.step, &iq, bias.as_deref());
@@ -332,7 +349,7 @@ fn compile_conv(
     };
     let d = assemble(target, &meta, &graph, &opts.profile);
     let lspec = LinearSpec { k: width, n: *n, flat_input: false };
-    Ok((d, Quantized { spec: lspec, q: qw.q, step: qw.step, scale, bias: bprefix, iq, range }))
+    Ok((d, Quantized { spec: lspec, q: qw.q, step: qw.step, scale, bias: bprefix, iq, range: grid.range, grid }))
 }
 
 /// What the per-group quantizer chose, for the host side of a `plus` graph.
@@ -353,6 +370,7 @@ pub struct PlusCompiled {
     /// One file per output shard (one in all if unsharded).
     pub graphs: Vec<Dxnn>,
     pub host: HostScales,
+    pub grid: GridDecision,
     /// INT8 rows [n x k], prefix scale and bias [n], input conversion constants.
     pub q: Vec<i8>,
     pub scale: Vec<f32>,
@@ -374,7 +392,19 @@ pub fn compile_graph_plus(
     profile: &Profile,
     shard: Option<usize>,
 ) -> Result<PlusCompiled, EmitError> {
-    use dxcc_quant::plus::{INV_UNIT, OFF_UNIT, quantize_group};
+    compile_graph_plus_with_grid(target, graph, samples, method, profile, shard, InputGridPolicy::Calibrated)
+}
+
+/// As [`compile_graph_plus`], selecting one input grid for all shards before fitting weights.
+pub fn compile_graph_plus_with_grid(
+    target: &dyn Target,
+    graph: &Graph,
+    samples: &Matrix,
+    method: dxcc_quant::plus::Method,
+    profile: &Profile,
+    shard: Option<usize>,
+    policy: InputGridPolicy,
+) -> Result<PlusCompiled, EmitError> {
     let mut g = graph.clone();
     prepare(&mut g)?;
     if g.nodes.len() != 1 || g.inputs.len() != 1 || g.outputs.len() != 1 {
@@ -393,10 +423,9 @@ pub fn compile_graph_plus(
         return Err(EmitError::Graph(format!("calibration has {} x {} values, the input has {k} channels", samples.rows, samples.cols)));
     }
     let w = Matrix::new(n, k, weight.clone());
-    let r = quantize_group(samples, &w, method, INV_UNIT, OFF_UNIT)?;
-    // the clip moves into the graph's input range; the host gain stays max|x * in_scale|
-    let iq = InputQuant::from_range(-r.clip, r.clip)?;
-    let (scale, bprefix) = r.prefix(k, iq.inv, iq.off);
+    let (r, grid) = dxcc_quant::plus::quantize_group_with_grid(samples, &w, method, policy)?;
+    let iq = grid.iq;
+    let (scale, bprefix) = r.prefix(k, iq.inv, grid.reconstruction_offset());
     let flat = input.shape.len() == 2;
     let method_name = format!("{method:?}").to_lowercase();
     let size = shard.unwrap_or(n).max(1);
@@ -425,14 +454,14 @@ pub fn compile_graph_plus(
         graphs.push(emit_linear(target, &layer, &ld, profile)?);
     }
     let host = HostScales { method: method_name, alpha: r.alpha, clip: r.clip, in_scale: r.in_scale, bias: bias.clone() };
-    Ok(PlusCompiled { graphs, host, q: r.q, scale, bias: bprefix, inv: iq.inv, off: iq.off })
+    Ok(PlusCompiled { graphs, host, grid, q: r.q, scale, bias: bprefix, inv: iq.inv, off: iq.off })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use dxcc_ir::{Node, Tensor, Value};
-    use dxcc_quant::{MinMax, MinMaxCalibrator};
+    use dxcc_quant::MinMaxCalibrator;
 
     #[test]
     fn folds_run_to_a_fixed_point() {
@@ -471,7 +500,7 @@ mod tests {
         let t = dxcc_target::by_name("M1A").unwrap();
         for (k, n, flat) in [(64, 64, false), (1024, 1024, false), (2048, 2048, true)] {
             let g = model(k, n, flat);
-            let opts = Options { weights: &MinMax, profile: Profile::default(), calib_method: "minmax".into() };
+            let opts = Options::default();
             let (mut d, q) = compile_graph(t.as_ref(), &g, &samples(k), &mut MinMaxCalibrator::default(), &opts).unwrap();
             let raw = d.to_bytes();
             let back = Dxnn::from_bytes(&raw).unwrap();
@@ -480,6 +509,37 @@ mod tests {
             assert!(cmds.iter().all(|c| c.checksum_ok()));
             let (q2, s2, b2) = t.unpack_linear(q.spec, back.section(&["compiled_data", "M1A_4K", GRAPH, "weight"]).unwrap()).unwrap();
             assert_eq!((q2, s2, b2), (q.q.clone(), q.scale.clone(), q.bias.clone()));
+        }
+    }
+
+    #[test]
+    fn raw_linear_and_convolution_share_the_calibrated_grid() {
+        use dxcc_quant::InputGridKind;
+        let t = dxcc_target::by_name("M1A").unwrap();
+        let mut conv = Graph::default();
+        conv.inputs.push(Value { name: "x".into(), shape: vec![1, 64, 8, 4] });
+        conv.outputs.push(Value { name: "y".into(), shape: vec![1, 64, 4, 2] });
+        let mut node = Node::new("conv", "Conv", &["x", "w"], &["y"]);
+        node.op = Op::Conv2d { n: 64, c: 64, k: 3, s: 2, depthwise: false, weight: vec![1.0; 64 * 64 * 9], bias: None };
+        conv.nodes.push(node);
+        for g in [model(64, 64, true), conv] {
+            let mut row = vec![0.0; g.inputs[0].shape.iter().product()];
+            row[..2].copy_from_slice(&[-2.0, 9.0]);
+            let samples = [row];
+            for policy in [InputGridPolicy::Calibrated, InputGridPolicy::Auto] {
+                let opts = Options { input_grid: policy, ..Default::default() };
+                let (d, q) = compile_graph(t.as_ref(), &g, &samples, &mut MinMaxCalibrator::default(), &opts).unwrap();
+                let rmap = d.section(&["compiled_data", t.npu_name(), GRAPH, "rmap"]).unwrap();
+                assert_eq!(t.input_constants(q.spec, rmap).unwrap(), (q.iq.inv, q.iq.off));
+                assert_eq!(q.grid.stats.row_max_max, 9.0);
+                if policy == InputGridPolicy::Auto {
+                    assert_eq!(q.grid.kind, InputGridKind::CalibratedZeroExact);
+                    assert_eq!(q.iq, InputQuant::zero_exact_from_range(-2.0, 9.0).unwrap());
+                    assert!(q.bias.iter().all(|&v| v == 0.0));
+                } else {
+                    assert_eq!(q.iq, InputQuant::from_range(-2.0, 9.0).unwrap());
+                }
+            }
         }
     }
 
