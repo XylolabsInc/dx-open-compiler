@@ -19,6 +19,16 @@ B   = r15(bias - s_w * s * zp * sum(q_w))
 
 The prefix uses the unrounded zero point in its correction. On a symmetric `[-1, 1]` calibration range the reference graph has `inv = 127.49805` and `off = -0.50193787`. Exact zero becomes code `-1`, so every zero in a sparse row can contribute a small bias. An integral zero point keeps zero exact. The two-plane graphs use `off = 0`. The sparse-input probes measured host/device agreement within `1.5e-5` even when almost all inputs were zero. See [the grid derivation](../FORMAT.md#5-quantization-constants) and [run S11](../ORIGINS.md#s-runs-on-our-own-dx-m1-modules).
 
+### Zero on the grid: open finding
+
+Runtimes that scale each row to a maximum of 1 before the NPU converts it need a calibration range that covers `[-1, 1]`. A narrower or asymmetric range clips the largest entries of every row. Moving zero onto the grid with the range `[-128/127, 1]` (`inv = 126.99805`, `off = -0.0019378`) removes both the clipping and the half-step bias, but on DX-M1 it does not always help:
+
+- SmolVLA, clipped and sparse-positive inputs. DX-COM calibrated 13 of the 198 SmolVLA row graphs to asymmetric ranges: all 12 vision feed-forward down projections, whose inputs come after GELU and are mostly small and positive, and one time-embedding projection. `vision_00_down` was about `[-0.68, 1.0]`. Rows scaled to +-1 clipped, and only 15 of 64 evaluation cases stayed within tolerance on the device. With every graph compiled on the zero-exact range and GPTQ 8-bit weights, 63 of 64 passed.
+- Qwen3-0.6B, a clipped range. Twelve down projections were compiled with a +-0.95 range. Rewriting only those 12 to the zero-exact range lowered chat KL after a 16-row prompt from 0.0270 to 0.0173 and token-by-token chat KL from 0.0406 to 0.0347. WikiText-2 KL fell 3 to 5%, and the 33-item answer check went from 21 to 22.
+- Qwen3-0.6B, every graph. Rewriting all 243 graphs lowered WikiText-2 KL by 8 to 9% and chat KL after the prompt by 45%. Token-by-token chat KL rose 46%, from 0.0406 to 0.0595. The loss sits in the chat-template and prompt rows of four prompts, where one outlier dominates the row and most entries fall below one 8-bit step. The symmetric grid keeps their sign as +-0.5 step; the zero-exact grid rounds them to zero.
+
+Fix only graphs whose range is narrower than the runtime's row scaling, one graph at a time, and measure KL on the prompt path and token by token, plus the answer check, each time.
+
 ## Choosing the quantizer
 
 | Entry point | Weight or activation policy in the code |
