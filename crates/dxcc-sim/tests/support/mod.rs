@@ -304,10 +304,6 @@ pub fn probes() -> Result<Vec<Probe>> {
             128,
         )?,
     ];
-    for case in &mut cases {
-        case.record_on_silicon = true;
-    }
-
     let (inv, off) = symmetric()?;
     cases.extend([
         ffn()?,
@@ -320,5 +316,8 @@ pub fn probes() -> Result<Vec<Probe>> {
         )?,
         chain()?,
     ]);
+    for case in &mut cases {
+        case.record_on_silicon = true;
+    }
     Ok(cases)
 }
