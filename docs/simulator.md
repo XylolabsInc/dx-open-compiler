@@ -30,7 +30,7 @@ and reports the frame and element of the first mismatch.
 ## Coverage
 
 Word offsets and command indices are zero-based. `coverage` lists command counts, the
-word offsets interpreted or checked in each command form, and the widths of fetched
+word offsets each command form reads or validates, and the widths of fetched
 weight tiles. Every command checks the stream index, XOR at word 237, and reserved words
 238 and 239. The executor reports the command index and offending word for unknown
 command forms, unexpected nonzero words, unsupported descriptors, and invalid memory
@@ -38,13 +38,13 @@ accesses. Tensor metadata errors identify the invalid section or layout.
 
 | Command | Supported forms and fields |
 | --- | --- |
-| `0x820` FP32 to INT8 | Clamp and affine constants at 14–21, conversion dimensions at 83–119, FP32 INPUT or OUTPUT loads at 134–138, INT8 blocked results, and elementwise quantizers using the operation at 13, second operand at 126–129, and table at 24–70. |
-| `0x2008` FP32 MAC | INT8 weights at 130–133 and 215–218, 2-, 4-, 6- and 8-bit full groups, 8-bit partial output groups, and shared or repeated weight tiles. Includes row linears, 1×1 and 3×3 dense convolution, 3×3 depthwise convolution, and INT8 dequantization using words 17–18. |
-| `0x808` INT8 compute | Convolution requantization, clamps, 16-segment activations, and residual add before or after activation. Uses convolution dimensions, padding and stride at 94–101, separate PE1 scale loads at 150–155 when selected, and the residual operand and scale at 21, 120, 126–129 and the corresponding PE1 words. |
-| `0x808` image operations | Max and Q24 average pooling, global average fused into an INT8 convolution, one-pixel INT8 requantization, and nearest ×2 upsampling. Uses pooling fields 10–12 and the image dimensions at 94–101. |
+| `0x820` FP32 to INT8 | Clamp and affine constants at 14 to 21, conversion dimensions at 83 to 119, FP32 INPUT or OUTPUT loads at 134 to 138, INT8 blocked results, and elementwise quantizers using the operation at 13, second operand at 126 to 129, and table at 24 to 70. |
+| `0x2008` FP32 MAC | INT8 weights at 130 to 133 and 215 to 218, 2-, 4-, 6- and 8-bit full groups, 8-bit partial output groups, and shared or repeated weight tiles. Includes row linears, 1×1 and 3×3 dense convolution, 3×3 depthwise convolution, and INT8 dequantization using words 17 to 18. |
+| `0x808` INT8 compute | Convolution requantization, clamps, 16-segment activations, and residual add before or after activation. Uses convolution dimensions, padding and stride at 94 to 101, separate PE1 scale loads at 150 to 155 when selected, and the residual operand and scale at 21, 120, 126 to 129 and the corresponding PE1 words. |
+| `0x808` image operations | Max and Q24 average pooling, global average fused into an INT8 convolution, one-pixel INT8 requantization, and nearest ×2 upsampling. Uses pooling fields 10 to 12 and the image dimensions at 94 to 101. |
 | `0x2020` FP32 elementwise | Scale, add, multiply, activation table, and compact copy. Includes a per-channel FP32 constant from the weight section and direct FP32 reads from the graph input. |
-| `0x0` prefetch | Weight and input loads and contiguous or two-segment scale/bias loads at 144–155. Ordinary tile reuse and partial-group prefetches share the same SRAM bank addresses as their consumers. |
-| `0x800` / `0x2000` stores | INT8 and FP32, including segmented and embedded stores at 139–143 and 224–228, PE0 and PE1, and the previous command's result in double-buffered streams. |
+| `0x0` prefetch | Weight and input loads and contiguous or two-segment scale/bias loads at 144 to 155. Ordinary tile reuse and partial-group prefetches share the same SRAM bank addresses as their consumers. |
+| `0x800` / `0x2000` stores | INT8 and FP32, including segmented and embedded stores at 139 to 143 and 224 to 228, PE0 and PE1, and the previous command's result in double-buffered streams. |
 
 The supported container form has one compiled NPU graph and one ALIGNED FLOAT32 input and
 output. For DX-COM 2.5.1 row linears, both `dtype` and `dtype_encoded` are FLOAT32
