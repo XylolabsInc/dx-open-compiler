@@ -1523,7 +1523,11 @@ pub fn unpack_conv_weights(p: &ConvPlan, blob: &[u8]) -> Result<Unpacked, Target
 
 pub fn compile_conv(spec: ConvSpec, d: &ConvData) -> Result<NpuGraph, TargetError> {
     let p = conv_plan(spec)?;
-    let mut cmds = vec![input_convert(&p, d.inv, d.off), store_input(&p), convolution(&p), store_output(&p)];
+    let mac = convolution(&p);
+    if let Some(reason) = crate::m1a_check::unsupported_row_linear(&mac) {
+        return unsupported(reason);
+    }
+    let mut cmds = vec![input_convert(&p, d.inv, d.off), store_input(&p), mac, store_output(&p)];
     if p.compact() {
         cmds.push(compact_copy(&p));
         cmds.push(compact_store(&p));

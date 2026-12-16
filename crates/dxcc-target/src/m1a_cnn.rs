@@ -2447,6 +2447,9 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
             }
         }
     }
+    if let Some(reason) = cmds.iter().find_map(crate::m1a_check::unsupported_row_linear) {
+        return unsupported(reason);
+    }
     for (i, c) in cmds.iter_mut().enumerate() {
         c.set_halves(2, c.high(2), i as u32);
         c.seal();

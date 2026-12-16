@@ -1,0 +1,25 @@
+[package]
+name = "dxcc-sim"
+description = "Host simulator for documented DX-M1 command streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+dxcc-command.workspace = true
+dxcc-container.workspace = true
+dxcc-target.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+
+dxcc-emit.workspace = true
+dxcc-quant.workspace = true

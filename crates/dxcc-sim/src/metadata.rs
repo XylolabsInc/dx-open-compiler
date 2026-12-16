@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+use dxcc_container::Dxnn;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{Error, Result};
+
+pub(crate) const TARGET: &str = "M1A_4K";
+
+#[derive(Debug, Deserialize)]
+struct Region {
+    name: String,
+    size: usize,
+    offset: usize,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Tensor {
+    name: String,
+    dtype: String,
+    dtype_encoded: String,
+    layout: String,
+    shape: Vec<usize>,
+    shape_encoded: Vec<usize>,
+    align_unit: usize,
+    transpose: Option<String>,
+    scale: Option<f64>,
+    bias: Option<f64>,
+    memory: Region,
+}
+
+#[derive(Debug, Deserialize)]
+struct Info {
+    inputs: Vec<Tensor>,
+    outputs: Vec<Tensor>,
+    memory: Vec<Region>,
+    counts: Counts,
+}
+
+#[derive(Debug, Deserialize)]
+struct Counts {
+    cmd: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct Io {
+    pub(crate) name: String,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) channels: usize,
+    pub(crate) pixels: usize,
+    pub(crate) row: usize,
+    pub(crate) size: usize,
+    pub(crate) offset: usize,
+    pub(crate) transposed: bool,
+}
+
+impl Io {
+    pub(crate) fn elements(&self) -> usize {
+        self.channels * self.pixels
+    }
+
+    pub(crate) fn logical_index(&self, pixel: usize, channel: usize) -> usize {
+        if self.transposed { channel * self.pixels + pixel } else { pixel * self.channels + channel }
+    }
+}
+
+pub(crate) struct Metadata<'a> {
+    pub(crate) graph: String,
+    pub(crate) input: Io,
+    pub(crate) output: Io,
+    pub(crate) input_bytes: usize,
+    pub(crate) output_bytes: usize,
+    pub(crate) commands: usize,
+    pub(crate) rmap: &'a [u8],
+    pub(crate) weight: &'a [u8],
+}
+
+fn format_error(reason: impl Into<String>) -> Error {
+    Error::Format(reason.into())
+}
+
+fn io(mut tensors: Vec<Tensor>, region: &str, region_bytes: usize) -> Result<Io> {
+    if tensors.len() != 1 {
+        return Err(format_error(format!("expected one {region} tensor, found {}", tensors.len())));
+    }
+    let t = tensors.pop().unwrap();
+    let bad = |reason| format_error(format!("{region} tensor {:?}: {reason}", t.name));
+    if t.dtype != "FLOAT32" || t.dtype_encoded != "FLOAT32" || t.layout != "ALIGNED" || t.scale.is_some() || t.bias.is_some() {
+        return Err(bad("expected ALIGNED FLOAT32 with null scale and bias"));
+    }
+    if t.memory.name != region || t.memory.kind != "DRAM" || !t.memory.offset.is_multiple_of(64) {
+        return Err(bad("unsupported I/O memory descriptor"));
+    }
+    let transpose = if region == "INPUT" { "CHANNEL_FIRST_TO_LAST" } else { "CHANNEL_LAST_TO_FIRST" };
+    let (channels, pixels, transposed) = match (t.shape.as_slice(), t.shape_encoded.as_slice(), t.transpose.as_deref()) {
+        ([1, c], [1, e], None) if c == e => (*c, 1, false),
+        ([1, c, h, w], [1, eh, ew, ec], tr)
+            if (c, h, w) == (ec, eh, ew) && (tr == Some(transpose) || (tr.is_none() && t.shape == t.shape_encoded)) =>
+        {
+            (*c, h.checked_mul(*w).ok_or_else(|| bad("shape overflows"))?, tr.is_some())
+        }
+        _ => return Err(bad("unsupported shape, encoded shape or transpose")),
+    };
+    if channels == 0 || pixels == 0 || !matches!(t.align_unit, 16 | 64) {
+        return Err(bad("empty tensor or unsupported alignment"));
+    }
+    let row = channels.checked_next_multiple_of(t.align_unit).ok_or_else(|| bad("alignment overflows"))?;
+    let encoded = row.checked_mul(pixels).and_then(|v| v.checked_mul(4));
+    if encoded != Some(t.memory.size) || t.memory.offset.checked_add(t.memory.size).is_none_or(|end| end > region_bytes) {
+        return Err(bad("size disagrees with the aligned shape or lies outside the memory region"));
+    }
+    Ok(Io { name: t.name, shape: t.shape, channels, pixels, row, size: t.memory.size, offset: t.memory.offset, transposed })
+}
+
+impl<'a> Metadata<'a> {
+    pub(crate) fn read(d: &'a Dxnn) -> Result<Self> {
+        let h = &d.header;
+        let hw = &h["hw_config"];
+        if d.flags != 0
+            || h["schema_version"] != 1
+            || h["version"] != 9
+            || hw["chip_version"] != "M1A"
+            || hw["mac"] != 4
+            || hw["is_unsigned"] != false
+        {
+            return Err(format_error("expected a DXNN v9, M1A 4K, signed INT8 graph"));
+        }
+        let compiled = h["data"]["compiled_data"].as_object().ok_or_else(|| format_error("missing compiled_data"))?;
+        let targets = compiled.get(TARGET).and_then(Value::as_object).filter(|v| v.len() == 1 && compiled.len() == 1);
+        let (graph, _) = targets.and_then(|v| v.iter().next()).ok_or_else(|| format_error("expected one compiled M1A_4K graph"))?;
+        let gi = d.section_json(&["graph_info"]).ok_or_else(|| format_error("missing or invalid graph_info"))?;
+        let npu = gi["graphs"].as_array().filter(|g| g.len() == 1).and_then(|g| g.first());
+        if gi["offloading"] == true
+            || gi["toposort_order"] != serde_json::json!([graph])
+            || npu.is_none_or(|g| g["name"] != graph.as_str() || g["device"] != "NPU")
+        {
+            return Err(format_error("expected a single NPU graph in graph_info"));
+        }
+        let section =
+            |name| d.section(&["compiled_data", TARGET, graph, name]).ok_or_else(|| format_error(format!("missing {name} section")));
+        let info: Info = serde_json::from_slice(section("rmap_info")?).map_err(|e| format_error(format!("rmap_info: {e}")))?;
+        let rmap = section("rmap")?;
+        let weight = section("weight")?;
+        let region = |name| {
+            let mut rs = info.memory.iter().filter(|r| r.name == name);
+            rs.next()
+                .filter(|r| rs.next().is_none() && r.offset == 0 && r.kind == "DRAM")
+                .map(|r| r.size)
+                .ok_or_else(|| format_error(format!("invalid or missing {name} memory region")))
+        };
+        let input_bytes = region("INPUT")?;
+        let output_bytes = region("OUTPUT")?;
+        if info.memory.len() != 5 || region("TEMP")? != 0 || region("RMAP")? != rmap.len() || region("WEIGHT")? != weight.len() {
+            return Err(format_error("unsupported memory regions or section sizes"));
+        }
+        let input = io(info.inputs, "INPUT", input_bytes)?;
+        let output = io(info.outputs, "OUTPUT", output_bytes)?;
+        if gi["inputs"] != serde_json::json!([input.name]) || gi["outputs"] != serde_json::json!([output.name]) {
+            return Err(format_error("graph_info and rmap_info tensor names differ"));
+        }
+        Ok(Self { graph: graph.clone(), input, output, input_bytes, output_bytes, commands: info.counts.cmd, rmap, weight })
+    }
+}

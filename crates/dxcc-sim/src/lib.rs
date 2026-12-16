@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+//! Execute a documented M1A_4K command stream on the host with one FP32 input and output.
+//! The graph is decoded once. Each run starts with fresh DRAM and SRAM state.
+
+#![forbid(unsafe_code)]
+
+mod decode;
+mod execute;
+mod fp24;
+mod metadata;
+
+pub mod golden;
+pub mod latency;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+use dxcc_command::COMMAND_BYTES;
+use dxcc_container::Dxnn;
+
+use decode::{Limits, Step};
+use metadata::{Io, Metadata};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Container(#[from] dxcc_container::Error),
+    #[error("{0}")]
+    Format(String),
+    #[error("command {command}, word {word}: {reason}")]
+    Command { command: usize, word: usize, reason: String },
+    #[error("{0}")]
+    Input(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A checked DXNN graph. Inputs and outputs are unpadded FP32 tensors in logical shape order.
+pub struct Graph {
+    name: String,
+    input: Io,
+    output: Io,
+    input_bytes: usize,
+    output_bytes: usize,
+    weights: Vec<u8>,
+    steps: Vec<Step>,
+}
+
+/// The command forms and packed weight widths present in a decoded graph.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Coverage {
+    pub commands: usize,
+    pub kinds: BTreeMap<&'static str, usize>,
+    pub weight_fetches: BTreeMap<u8, usize>,
+    pub fields: BTreeMap<&'static str, BTreeSet<usize>>,
+}
+
+impl Graph {
+    /// Load one DXNN v9 file.
+    pub fn read(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_dxnn(&Dxnn::read(path)?)
+    }
+
+    /// Decode one DXNN v9 file in memory.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_dxnn(&Dxnn::from_bytes(bytes)?)
+    }
+
+    /// Decode the executable command stream of a DXNN v9 container.
+    pub fn from_dxnn(file: &Dxnn) -> Result<Self> {
+        let m = Metadata::read(file)?;
+        let commands = dxcc_command::decode(m.rmap).map_err(|e| Error::Command {
+            command: m.rmap.len() / COMMAND_BYTES,
+            word: m.rmap.len() % COMMAND_BYTES / 4,
+            reason: e.to_string(),
+        })?;
+        if commands.is_empty() || m.commands != commands.len() {
+            return Err(Error::Format("rmap length disagrees with the declared command count or is empty".into()));
+        }
+        let limits = Limits { input: m.input_bytes, output: m.output_bytes, weights: m.weight.len() };
+        let steps = commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, limits)).collect::<Result<_>>()?;
+        Ok(Self {
+            name: m.graph,
+            input: m.input,
+            output: m.output,
+            input_bytes: m.input_bytes,
+            output_bytes: m.output_bytes,
+            weights: m.weight.to_vec(),
+            steps,
+        })
+    }
+
+    /// The graph name stored in the DXNN file.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn input_shape(&self) -> &[usize] {
+        &self.input.shape
+    }
+
+    pub fn output_shape(&self) -> &[usize] {
+        &self.output.shape
+    }
+
+    pub fn input_name(&self) -> &str {
+        &self.input.name
+    }
+
+    pub fn output_name(&self) -> &str {
+        &self.output.name
+    }
+
+    pub fn coverage(&self) -> Coverage {
+        let mut coverage =
+            Coverage { commands: self.steps.len(), kinds: BTreeMap::new(), weight_fetches: BTreeMap::new(), fields: BTreeMap::new() };
+        for step in &self.steps {
+            *coverage.kinds.entry(step.kind).or_default() += 1;
+            coverage.fields.entry(step.kind).or_default().extend(&step.fields);
+            if step.kind != "multiply-constant" {
+                for f in &step.fetches {
+                    *coverage.weight_fetches.entry(f.bits).or_default() += 1;
+                }
+            }
+        }
+        coverage
+    }
+
+    /// Run one frame in the logical layout described by the graph's input and output shapes.
+    pub fn run(&self, input: &[f32]) -> Result<Vec<f32>> {
+        if input.len() != self.input.elements() {
+            return Err(Error::Input(format!(
+                "got {} FP32 inputs, expected {} for shape {:?}",
+                input.len(),
+                self.input.elements(),
+                self.input.shape
+            )));
+        }
+        if let Some(i) = input.iter().position(|v| !v.is_finite()) {
+            return Err(Error::Input(format!("input value {i} is not finite")));
+        }
+        self.execute(input)
+    }
+
+    /// Run a positive number of concatenated, unpadded little-endian FP32 frames.
+    pub fn run_bytes(&self, input: &[u8], frames: usize) -> Result<Vec<u8>> {
+        let one = 4 * self.input.elements();
+        if frames == 0 || one.checked_mul(frames) != Some(input.len()) {
+            return Err(Error::Input(format!("got {} input bytes, expected {frames} positive frame(s) of {one} bytes each", input.len())));
+        }
+        let mut output = Vec::new();
+        for frame in input.chunks_exact(one) {
+            let values: Vec<f32> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+            output.extend(self.run(&values)?.into_iter().flat_map(f32::to_le_bytes));
+        }
+        Ok(output)
+    }
+}

@@ -5,6 +5,7 @@ Start with [Architecture](architecture.md) for a build from generated inputs. Re
 | Topic | What it covers |
 | --- | --- |
 | [DXNN format](dxnn-format.md) | File layout, graph metadata, compatibility profiles and bundles |
+| [Simulator](simulator.md) | Host command execution, accuracy and approximate latency |
 | [Command stream](command-stream.md) | Command fields, tiling, memory and comparisons with reference compiles |
 | [CNN lowering](cnn-lowering.md) | Operator patterns, SRAM scheduling and the YOLO11n graph cut |
 | [LLM graphs](llm-graphs.md) | Decode, prefill, feed-forward slices and host-side graph contracts |
