@@ -9,7 +9,7 @@ Qwen3-0.6B (`tools/llm/qwen3_plus.py`):
 | Pack | WikiText-2 KL | top-1 | Chat KL | top-1 |
 | --- | ---: | ---: | ---: | ---: |
 | dxcc, per-group quantizer, WikiText calibration | 0.0146 | 93.4% | 0.0438 | 89.7% |
-| DX-COM ([Xylolabs/Qwen3-0.6B-DX-M1](https://huggingface.co/Xylolabs/Qwen3-0.6B-DX-M1)) | 0.0446 | 88.4% | 0.0314 | 92.9% |
+| DX-COM ([Xylolabs/Qwen3-0.6B-DEEPX](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX)) | 0.0446 | 88.4% | 0.0314 | 92.9% |
 | llama.cpp Q4_K_M weights, FP32 activations | 0.117 | 83.3% | 0.266 | 83.3% |
 
 LFM3-1.7B (`tools/llm/lfm3_plus.py`):
@@ -17,7 +17,7 @@ LFM3-1.7B (`tools/llm/lfm3_plus.py`):
 | Pack | WikiText-2 KL | top-1 | Chat KL | top-1 |
 | --- | ---: | ---: | ---: | ---: |
 | dxcc, per-group quantizer, WikiText calibration | 0.0268 | 91.0% | 0.0655 | 84.8% |
-| DX-COM, chat calibration ([Xylolabs/LFM3-1.7B-DX-M1](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1)) | 0.0480 | 88.6% | 0.0236 | 92.1% |
+| DX-COM, chat calibration ([Xylolabs/LFM3-1.7B-DEEPX](https://huggingface.co/Xylolabs/LFM3-1.7B-DEEPX)) | 0.0480 | 88.6% | 0.0236 | 92.1% |
 
 Both compilers emit the same command streams, so decode speed is the same: 28.0 and 28.2 ms per token for Qwen3-0.6B, 56.7 ms for LFM3-1.7B (five alternating pairs of 128 tokens). Each pack does best on the data it was calibrated on.
 
