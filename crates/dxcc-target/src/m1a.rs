@@ -2,9 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! DX-M1, chip version "M1A" in its 4K-MAC configuration ("M1A_4K").
 //!
-//! Every value here comes from black-box comparison of reference files we compiled from our own
-//! ONNX models (ORIGINS.md). Words whose meaning we do not know are written as the constant every
-//! reference compile carries and are marked OPAQUE.
+//! Constant fields whose meaning is unknown are marked OPAQUE.
 //!
 //! Lowering of one linear layer y = W x + b (W is N x K):
 //!

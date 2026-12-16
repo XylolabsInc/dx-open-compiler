@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-"""Reference compiles of small vision graphs with DEEPX's DX-COM (black-box oracle, as dxcom_refs.py).
+"""Reference compiles of small vision graphs with DX-COM (as dxcom_refs.py).
 
 Each case is a tiny ONNX model on an NCHW image: pointwise and 3x3 convolutions, depthwise
 convolutions, activations, pooling, residual Add, Mul, Concat and nearest Resize. For every case
