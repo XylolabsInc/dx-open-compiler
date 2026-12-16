@@ -15,31 +15,31 @@ const LOW_GAIN: f32 = 33.0 / 8192.0; // exactly representable by the device, abo
 
 fn shape(t: &Value, expected: &str) -> Result<(usize, usize, usize)> {
     let dims: Vec<usize> = serde_json::from_value(t["shape"].clone())?;
-    let pad = |c: usize| c.next_multiple_of(64);
     let [1, c @ 1..=16384, 1, rows @ 2..=512] = dims[..] else { bail!("expected [1,C,1,rows] on {expected}") };
+    let align = if expected == "OUTPUT" && c <= 64 && t["align_unit"] == 16 { 16 } else { 64 };
     ensure!(
         t["dtype"] == "FLOAT32"
             && t["dtype_encoded"] == "FLOAT32"
             && t["layout"] == "ALIGNED"
             && t["scale"].is_null()
             && t["bias"].is_null()
-            && t["align_unit"] == 64
+            && t["align_unit"] == align
             && t["transpose"] == if expected == "INPUT" { "CHANNEL_FIRST_TO_LAST" } else { "CHANNEL_LAST_TO_FIRST" }
             && t["shape_encoded"] == json!([1, 1, rows, c])
             && t["memory"]["name"] == expected
             && t["memory"]["offset"] == 0
-            && t["memory"]["size"] == 4 * rows * pad(c),
+            && t["memory"]["size"] == 4 * rows * c.next_multiple_of(align),
         "unexpected FP32 row tensor in {expected}"
     );
-    Ok((c, pad(c), rows))
+    Ok((c, rows, align))
 }
 
-fn tensor(ch: usize, planes: usize, rows: usize, input: bool) -> TensorLayout {
+fn tensor(ch: usize, planes: usize, rows: usize, align_unit: usize, input: bool) -> TensorLayout {
     TensorLayout {
         shape_encoded: vec![1, planes, rows, ch],
-        align_unit: 64,
+        align_unit,
         transpose: Some(if input { "CHANNEL_FIRST_TO_LAST" } else { "CHANNEL_LAST_TO_FIRST" }),
-        size: planes * rows * if input { ch } else { 4 * ch.next_multiple_of(64) },
+        size: planes * rows * if input { ch } else { 4 * ch.next_multiple_of(align_unit) },
         name_encoded: if input { "%arg0" } else { "%out" },
         region: if input { "INPUT" } else { "OUTPUT" },
         formatted: input.then_some(FORMATTED_SCALE_BIAS),
@@ -48,7 +48,7 @@ fn tensor(ch: usize, planes: usize, rows: usize, input: bool) -> TensorLayout {
 
 /// Identify the conversion prefix, including stores overlapped with the next conversion.
 /// Verify that the stores describe a complete channel-blocked tensor.
-fn conversion(cmds: &[Command], k: u32, rows: u32) -> Result<(usize, u32, f32, f32)> {
+fn conversion(cmds: &[Command], logical_k: u32, rows: u32) -> Result<(usize, u32, f32, f32)> {
     let first = cmds.first().context("empty rmap")?;
     let (inv, off) = grid(first)?;
     let base = cmds
@@ -57,28 +57,31 @@ fn conversion(cmds: &[Command], k: u32, rows: u32) -> Result<(usize, u32, f32, f
         .find(|c| c.get(139) != 0)
         .context("missing conversion store")?
         .get(141);
-    let block = k / 64;
+    let blocks = logical_k.div_ceil(64);
     let (mut converted, mut stored) = (0, 0);
     for (i, c) in cmds.iter().enumerate() {
         match c.get(0) {
             0x820 => {
                 let px = c.low(97);
-                let units = 4 * block * px;
+                let units = 4 * blocks * px;
+                // A narrow conversion can name only the valid channels in word 97.
+                // The FP32 load and the INT8 store still use 64 lanes per row.
+                let narrow = logical_k < 64 && c.high(97) == logical_k && c.get(94) == 0x40_0040;
+                let padded = c.high(97) == 64 * blocks && c.get(1) == 0x4040_2000;
                 ensure!(
                     c.high(2) == first.high(2)
-                        && c.get(1) == 0x4040_2000
+                        && (padded || narrow && matches!(c.get(1), 0x4000_0000 | 0x4040_2000))
                         && c.get(13) == 0x60_0088
                         && c.get(14) == 127
                         && c.get(15) == (-128i32 as u32)
                         && c.get(17) == inv.to_bits()
                         && c.get(18) == off.to_bits()
-                        && c.high(97) == k
                         && px > 0
                         && c.get(96) == px
                         && c.high(134) == 0x4001
                         && c.low(134) == units
                         && c.get(135) == units
-                        && c.get(136) == 4 * block * converted
+                        && c.get(136) == 4 * blocks * converted
                         && c.get(137) == units,
                     "unsupported row conversion at command {i}"
                 );
@@ -93,12 +96,12 @@ fn conversion(cmds: &[Command], k: u32, rows: u32) -> Result<(usize, u32, f32, f
         if c.get(139) != 0 {
             let (high, len) = (c.high(139), c.low(139));
             let px = if high == 0x4001 {
-                ensure!(len.is_multiple_of(block), "misaligned contiguous conversion store");
-                let px = len / block;
-                ensure!(block == 1 || (stored == 0 && px == rows), "a contiguous store cannot describe a partial multi-block tensor");
+                ensure!(len.is_multiple_of(blocks), "misaligned contiguous conversion store");
+                let px = len / blocks;
+                ensure!(blocks == 1 || (stored == 0 && px == rows), "a contiguous store cannot describe a partial multi-block tensor");
                 px
             } else {
-                ensure!(high == 0x4000 | block && c.get(140) == rows, "unsupported blocked conversion store");
+                ensure!(high == 0x4000 | blocks && c.get(140) == rows, "unsupported blocked conversion store");
                 len
             };
             ensure!(
@@ -186,7 +189,7 @@ fn grid(c: &Command) -> Result<(f32, f32)> {
     Ok((inv, off))
 }
 
-fn projection(weight: &[u8], stored_k: usize, k: usize, n: usize, rows: usize, two_plane: bool) -> Result<NpuGraph> {
+fn projection(weight: &[u8], stored_k: usize, k: usize, n: usize, rows: usize) -> Result<NpuGraph> {
     ensure!(n >= 128 && n.is_multiple_of(64) && weight.len() == n * (8 + stored_k), "row rebuild requires full INT8 output tiles");
     let (sb, tiles) = weight.split_at(8 * n);
     let sb: Vec<_> = sb.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
@@ -200,15 +203,10 @@ fn projection(weight: &[u8], stored_k: usize, k: usize, n: usize, rows: usize, t
         }
     }
     let mut g = GraphBuilder::new(rows * n);
-    g.output_layout(tensor(n, 1, rows, false));
-    let planes = if two_plane { 2 } else { 1 };
-    let x = g.input_blocks(k, planes * rows, tensor(k, planes, rows, true))?;
+    g.output_layout(tensor(n, 1, rows, 64, false));
+    let x = g.input_blocks(k, 2 * rows, tensor(k, 2, rows, 64, true))?;
     let hi = g.output();
     let coeffs = (&codes[..], &sb[..n], &sb[n..]);
-    if !two_plane {
-        g.linear_rows(x, (0, rows), coeffs, hi)?;
-        return Ok(g.finish()?);
-    }
     let lo = g.alloc_f32(rows * n)?;
     g.linear_rows_split(x, (0, 2 * rows), coeffs, (hi, Some((rows, lo))))?;
     let tmp = g.alloc_f32((rows * n).min(ELEMENTWISE_CHUNK))?;
@@ -231,8 +229,10 @@ pub fn reemit(source: &Path, output: &Path, profile: &str, two_plane: bool) -> R
     else {
         bail!("expected one row input and output")
     };
-    let (logical_k, k, rows) = shape(input, "INPUT")?;
-    let (n, _, output_rows) = shape(out, "OUTPUT")?;
+    let (logical_k, rows, _) = shape(input, "INPUT")?;
+    let (n, output_rows, output_align) = shape(out, "OUTPUT")?;
+    // The input buffer uses physical lanes even when the linear has fewer weight rows.
+    let k = logical_k.next_multiple_of(64);
     let mut cmds = decode(section("rmap")?)?;
     ensure!(
         info["counts"]["cmd"] == cmds.len()
@@ -241,38 +241,20 @@ pub fn reemit(source: &Path, output: &Path, profile: &str, two_plane: bool) -> R
         "unexpected command stream or row geometry"
     );
     let weight = section("weight")?;
-    let (inv, off) = grid(cmds.first().context("empty rmap")?)?;
-    let start = cmds.iter().position(|c| !matches!(c.get(0), 0x820 | 0x800)).context("missing row linear")?;
-    let prefix = &cmds[..start];
-    ensure!(prefix.iter().filter(|c| c.get(0) == 0x820).all(|c| grid(c).is_ok_and(|g| g == (inv, off))), "row input conversions disagree");
-    // The narrow-input form can store just K INT8 weight rows. Rebuild that linear
-    // with zero columns up to 64 to expose a valid host-blocked tensor.
-    let rebuild = logical_k < 64 && weight.len() == n * (8 + logical_k);
-    let scratch = if rebuild { 0 } else { conversion(&cmds, k as u32, rows as u32)?.1 };
+    let (start, scratch, inv, off) = conversion(&cmds, logical_k as u32, rows as u32)?;
     let mut linear = cmds.split_off(start);
     let packed = linear
         .iter()
         .any(|c| [(130, 125), (215, 210)].into_iter().any(|(fetch, ctrl)| c.get(fetch) != 0 && ((c.get(ctrl) >> 4) & 15) != 4));
     ensure!(!packed && linear.iter().any(|c| c.get(0) == 0x2008), "expected INT8 linear weights");
-    if rebuild {
-        ensure!(
-            linear.iter().all(
-                |c| matches!(c.get(0), 0 | 0x2000) || (c.get(0) == 0x2008 && c.get(13) == 0x1_0280 && c.high(99) as usize == logical_k)
-            ),
-            "unsupported narrow row projection"
-        );
-    } else {
-        retarget(&mut linear, scratch, k as u32, rows as u32)?;
-    }
+    retarget(&mut linear, scratch, k as u32, rows as u32)?;
     let (graph, planes, extra) = if two_plane {
         // With a full normalized range, 1 / LOW_GAIN covers the FP24-rounded coarse
         // quantizer's residual without clipping on the release grid.
         let radius = (128.0 + off).min(127.0 - off) / inv;
         ensure!(radius >= 1.0 && inv * radius >= 126.0, "one-call planes require a near-symmetric grid covering [-1,1]");
-        let stored_k = if rebuild { logical_k } else { k };
-        (projection(weight, stored_k, k, n, rows, true)?, 2, json!({"kind":"projection2", "low_gain_bits": LOW_GAIN.to_bits()}))
-    } else if rebuild {
-        (projection(weight, logical_k, k, n, rows, false)?, 1, json!({"kind":"single"}))
+        let stored_k = if logical_k < 64 && weight.len() == n * (8 + logical_k) { logical_k } else { k };
+        (projection(weight, stored_k, k, n, rows)?, 2, json!({"kind":"projection2", "low_gain_bits": LOW_GAIN.to_bits()}))
     } else {
         let rmap = encode(&mut linear, true);
         let output_arena = info["memory"]
@@ -282,11 +264,12 @@ pub fn reemit(source: &Path, output: &Path, profile: &str, two_plane: bool) -> R
             .find(|m| m["name"] == "OUTPUT")
             .and_then(|m| m["size"].as_u64())
             .context("OUTPUT size")? as usize;
-        let output_layout = tensor(n, 1, rows, false);
+        let input_layout = tensor(k, 1, rows, 64, true);
+        let output_layout = tensor(n, 1, rows, output_align, false);
         let memory = vec![
             MemRegion { name: "RMAP", size: rmap.len() },
             MemRegion { name: "WEIGHT", size: weight.len() },
-            MemRegion { name: "INPUT", size: k * rows },
+            MemRegion { name: "INPUT", size: input_layout.size },
             MemRegion { name: "OUTPUT", size: output_arena.max(output_layout.size) },
             MemRegion { name: "TEMP", size: 0 },
         ];
@@ -297,7 +280,7 @@ pub fn reemit(source: &Path, output: &Path, profile: &str, two_plane: bool) -> R
                 rmap,
                 weight: weight.to_vec(),
                 memory,
-                input: tensor(k, 1, rows, true),
+                input: input_layout,
                 output: output_layout,
                 own_lowering: Some("host-encoded VLA row linear"),
             },
@@ -311,4 +294,52 @@ pub fn reemit(source: &Path, output: &Path, profile: &str, two_plane: bool) -> R
     meta["inv_bits"] = json!(inv.to_bits());
     meta["off_bits"] = json!(off.to_bits());
     super::write_graph_with_input(&graph, "vla_row", profile, output, (vec![1, k, planes, rows], vec![1, n, 1, rows]), Some(meta))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dxcc_target::m1a_rows::{convert, store_blocks};
+
+    #[test]
+    fn narrow_input_loads_one_padded_block() {
+        let (mut conv, bank) = convert(64, 64, (0, false), 127.0, 0.0);
+        conv.set(1, 0x4000_0000);
+        conv.set_halves(97, 32, 64);
+        let store = store_blocks(64, 64, bank, (0xc00, 64, 0));
+        let mut linear = Command::default();
+        linear.set(0, 0x2008);
+        linear.set_halves(2, 3, 2);
+        linear.set(13, 0x1_0280);
+        linear.set(96, 64);
+        linear.set_halves(99, 32, 0x840);
+        linear.set_halves(134, 0xc001, 64);
+        linear.set(135, 64);
+        linear.set(136, 0xc00);
+        linear.set(137, 64);
+        let mut cmds = [conv, store, linear];
+        let (start, scratch, inv, off) = conversion(&cmds, 32, 64).unwrap();
+        assert_eq!((start, scratch, inv, off), (2, 0xc00, 127.0, 0.0));
+        retarget(&mut cmds[start..], scratch, 64, 64).unwrap();
+        let load = &cmds[start];
+        assert_eq!(load.high(99), 32);
+        assert_eq!([load.get(134), load.get(135), load.get(136), load.get(137)], [0x4001_0040, 64, 0, 64]);
+        assert_eq!(tensor(64, 1, 64, 64, true).size, 4096);
+    }
+
+    #[test]
+    fn narrow_output_keeps_its_alignment() {
+        for (channels, size) in [(32, 8192), (64, 16384)] {
+            let out = json!({
+                "shape": [1, channels, 1, 64], "shape_encoded": [1, 1, 64, channels],
+                "dtype": "FLOAT32", "dtype_encoded": "FLOAT32", "layout": "ALIGNED", "align_unit": 16,
+                "transpose": "CHANNEL_LAST_TO_FIRST", "memory": {"name": "OUTPUT", "offset": 0, "size": size}
+            });
+            let (n, rows, align) = shape(&out, "OUTPUT").unwrap();
+            let layout = tensor(n, 1, rows, align, false);
+            assert_eq!(layout.shape_encoded, [1, 1, 64, channels]);
+            assert_eq!(layout.align_unit, 16);
+            assert_eq!(layout.size, size);
+        }
+    }
 }
