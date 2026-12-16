@@ -21,7 +21,7 @@ Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe
 | + Fused 1x1-3x3 passes (MobileNetV2) | | | 3914.5 / 3920.3 | 3580.2 / 3590.3 |
 | All three forms (final) | 1159.9 / 1163.4 | 1048.3 / 1077.0 | 4001.4 / 4002.1 | 3479.4 / 3488.5 |
 
-Resident passes cut per-frame device DRAM traffic from 61.3 to 28.9 MB (ResNet-50) and 30.1 to 4.9 MB (MobileNetV2; [FORMAT.md](../FORMAT.md#4d-convolutional-graphs)). Cut YOLO11n host model scored 41.94 mAP on 500 COCO images vs 41.97 Q-Lite; full silicon pipeline for final graph 1 remains open ([YOLO11n cut](cnn-lowering.md#yolo11n-graph-1), [coverage](../README.md#coverage-vs-dx-com-251)).
+Switching from the older formatter stem (61.3 MB ResNet-50, 30.1 MB MobileNetV2) to `PRE_IM2COL` without residency cut per-frame device DRAM traffic to 59.0 MB and 25.2 MB, and SRAM-resident passes cut it further to 28.9 MB and 4.9 MB ([FORMAT.md](../FORMAT.md#4d-convolutional-graphs)). Cut YOLO11n host model scored 41.94 mAP on 500 COCO images vs 41.97 Q-Lite; full silicon pipeline for final graph 1 remains open ([YOLO11n cut](cnn-lowering.md#yolo11n-graph-1), [coverage](../README.md#coverage-vs-dx-com-251)).
 
 ## Decode with the same open runtime
 

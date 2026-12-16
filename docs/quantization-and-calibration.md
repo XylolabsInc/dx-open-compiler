@@ -17,7 +17,7 @@ S   = r15(s_w * s)
 B   = r15(bias - s_w * s * zp * sum(q_w))
 ```
 
-On symmetric `[-1, 1]`, `inv = 127.49805` and `off = -0.50193787`, so exact `0` becomes code `-1` and adds a small per-zero bias (sparse-input silicon probes matched within `1.5e-5`; [FORMAT.md](../FORMAT.md#5-quantization-constants)). Two-plane graphs use `off = 0` so zero stays exact.
+On symmetric `[-1, 1]` (`s = 2 / 255 + 2^-23`, `1 / s` ≈ 127.498), `inv = 127.49805` (`0x42FEFF00`) and `off = r15(-128 + 1 / s) = -0.50193787` (`-0.50194`, `0xBF007F00`), so exact `0` maps to code `-1` and adds a small per-zero bias (sparse-input silicon probes matched within `1.5e-5`; [FORMAT.md](../FORMAT.md#5-quantization-constants)). Both `dxcc compile --plus` (`InputQuant::from_range(-clip, clip)` in `dxcc-emit`) and absmax-normalized DX-COM packs carry this zero-to-`-1` bias. Calibrating single-plane graphs with `[-128 / 127, 1]` keeps zero exact at code `0` (`inv = 126.998`, `0x42FDFF00`; `off = -0.0019`, `0xBAFDFF00`). Two-plane graphs use `off = 0` so zero stays exact.
 
 ### Zero on the grid: open finding
 

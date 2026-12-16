@@ -14,8 +14,10 @@ Little-endian prelude ([`dxcc-container`](../crates/dxcc-container/src/lib.rs)):
 | 16 | 4 | IEEE CRC-32 of header JSON bytes |
 | 20 | 4 | Flags, emitted as zero |
 | 24 | 8 | Reserved bytes, emitted as zero |
-| 32 | `L` | Compact JSON header (max 16 MiB) |
+| 32 | `L` | Compact JSON header (max 16 MiB in DX-RT; max 4 MiB in `dx-open-runtime`) |
 | `32 + L` | `payload_size` | Section bytes |
+
+DX-RT accepts JSON headers up to 16 MiB, whereas `dx-open-runtime` caps both the JSON header and each metadata text section at 4 MiB; a `dxcc` file with a 4 to 16 MiB header loads in DX-RT and fails in `dx-open-runtime`.
 
 Header records `schema_version = 1`, `version = 9`, `payload_offset`, `payload_size`, `hw_config` (`M1A`, `mac = 4`, `is_unsigned = false`), and `data` descriptors relative to `payload_offset` ([FORMAT.md](../FORMAT.md#1-container), [`dxcc-emit`](../crates/dxcc-emit/src/lib.rs)):
 

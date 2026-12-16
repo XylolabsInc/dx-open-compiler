@@ -21,14 +21,14 @@ Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe
 | Model | Compiler / Graph | Wiki KL | top-1 | Chat KL | top-1 | Decode (tokens/s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Qwen3-0.6B | Stock `DX-COM 2.5.1` (INT8) | 0.0446 | 88.4% | 0.0314 | 92.9% | 35.8 |
-| Qwen3-0.6B | `dxcc` whole pack (INT8) | 0.0146 | 93.4% | 0.0438 | 89.7% | 35.7 |
+| Qwen3-0.6B | `dxcc` whole pack (INT8) | 0.0146 | 93.4% | 0.0438 | 89.7% | 35.7* |
 | Qwen3-0.6B | `dxcc` fused FFN (`dxcc ffn2`, INT8) | 0.0138 | 92.3% | 0.0125 | 97.4% | 39.4 |
 | LFM3-1.7B | Stock `DX-COM 2.5.1` (`96+head`, INT8) | 0.0488 | 88.4% | 0.0264 | 90.1% | 17.9 |
-| LFM3-1.7B | `dxcc` whole pack (INT8) | 0.0268 | 91.0% | 0.0655 | 84.8% | 17.6 |
+| LFM3-1.7B | `dxcc` whole pack (INT8) | 0.0268 | 91.0% | 0.0655 | 84.8% | 17.6* |
 | LFM3-1.7B | `dxcc` fused FFN + ShortConv (`59+head`, INT8) | 0.0180 | 93.0% | 0.0075 | 94.4% | 19.5 |
 | LFM3-1.7B | `dxcc` fused FFN + ShortConv + packed W6 (`3.2.2`) | 0.0474 | - | 0.0360 | - | 24.2 cool / 23.7 warm |
 
-`DX-COM 2.5.1` emits INT8 only. Packed W6 scores 8/8 answers vs 7/8 on fused INT8 (20.6 cool / 18.8 warm tokens per second on `3.2.2`).
+\* Whole-pack `dxcc` rows come from the earlier pack-vs-pack series (28.0 vs 28.2 ms on Qwen3-0.6B; 56.7 ms for both on LFM3-1.7B, where the deployed DX-COM pack traced under the standard LFM3 build scored 0.0480 / 88.6% Wiki and 0.0236 / 92.1% chat): both compilers emit identical command streams and decode at the same speed. Stock `DX-COM 2.5.1` and fused rows come from the later paired fused-graph series under the prototype fused-mode build. `DX-COM 2.5.1` emits INT8 only. Packed W6 scores 8/8 answers vs 7/8 on fused INT8 (20.6 cool / 18.8 warm tokens per second on `3.2.2`).
 
 ## Single-Block and Prefill vs DX-COM 2.5.1
 
@@ -51,7 +51,7 @@ Full numbers: [BENCHMARKS.md](BENCHMARKS.md) · Format spec: [FORMAT.md](FORMAT.
 | Conv 1x1 / 3x3 / depthwise 3x3 | works | 74/78 identical; cosine ≥ 0.99995 |
 | CNN graphs (`dxcc cnn`): conv chains, residual Add, pools, GAP + Gemm, passes and tiles | works | 198/254 probes identical; every probed image bit-exact on DX-M1 |
 | Whole ResNet-50 and MobileNetV2 (`dxcc cnn --rgb`) | works | DX-M1 top-1 on 5000 ImageNet images: 81.14% / 73.28% with `tools/cnn/gptq_cnn.py` (DEEPX Q-Pro 81.12% / 73.04%); logits bit-exact to host model |
-| Device RGB stem (`--rgb`, `PRE_IM2COL`), SRAM-resident images, in-place residuals, fused 1x1-3x3 passes | works | 14 stems identical to DX-COM; bit-exact on DX-M1; 3-core FPS: ResNet-50 1159.9 to 1163.4 (DEEPX Q-Lite 1048.1 to 1077.0), MobileNetV2 4001.4 to 4002.1 (DEEPX 3479.4 to 3590.3) |
+| Device RGB stem (`--rgb`, `PRE_IM2COL`), SRAM-resident images, in-place residuals, fused 1x1-3x3 passes | works | 14 stems identical to DX-COM; bit-exact on DX-M1; 3-core FPS: ResNet-50 1159.9 to 1163.4 (DEEPX Q-Lite 1048.3 to 1077.0), MobileNetV2 4001.4 to 4002.1 (DEEPX Q-Lite 3479.4 to 3488.5) |
 | Concat, Split, nearest Resize, host cuts (`--outputs`, `--host-in`, `--host-out`) | works | Probes and cut graph bit-exact on DX-M1; YOLO11n host model 41.94 mAP on 500 COCO images (DEEPX Q-Lite 41.97); first NPU graph bit-exact on DX-M1 |
 
 ## Build and Usage

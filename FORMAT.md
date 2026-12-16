@@ -130,7 +130,7 @@ w = 2, 16 bytes per row:  byte 0 = lane 3 << 6 | lane 2 << 4 | lane 1 << 2 | lan
 | down projection | 2705 | 3520 | 4890 | 6615 |
 | two-plane feed-forward block | 894 | 1181 | 1705 | |
 
-On one core, multipliers limit packed graphs to ~38 to 58 G weights per second, so W6 and W4 take 0.79 to 0.85 of INT8 time. INT8 already reads DRAM at ~43 GB per second; packed widths reach that rate only across all three cores.
+On one core, multipliers limit packed graphs to ~38 to 58 G weights per second, so W6 and W4 take 0.79 to 0.85 of INT8 time. One-core INT8 weight and prefix streaming reaches 41.8 GB per second (`gate/up`) and 32.2 GB per second (`down`); ~43 GB per second is the three-core INT8 rate from `run_model` inferences per second. Across all three cores, W6 and W4 approach that DRAM ceiling, whereas W2 stays compute-limited at 30.8 GB per second (`gate/up`) and 26.1 GB per second (`down`).
 
 ## 4. Tiling and SRAM
 
@@ -277,7 +277,7 @@ Special ops & SRAM residency:
 - Concat and Split: Concat reserves whole 64-channel blocks (sole-concat conv/upsample stores put whole-image channels in word 94/179; consumers zero padding weights and fold scale/zp). Split is zero-command (sole-split conv emits per-part convs, as in C2f and C3k2).
 - Nearest 2x Resize (`0x808`, word 1 `0x2040_2080`, word 13 `0x188`, 17/21 scale, 16/18 off, `cp << 16 | 2 << 11 | 2 << 6`, word 101 `0x42`): double-buffered passes above 4 banks/PE (YOLO11n 40 x 40 to 80 x 80: 2 passes of 10 input rows/PE).
 - Concat + Split input-channel decomposition (1x1 conv over two-part concat before/after Resize): computes early input + bias into calibrated INT8 partial (`<split>__dxcc_partial`), then adds partial via residual load after Resize (word 13 `0x17289` for 128-to-32, 80x80). Adds an INT8 rounding step, so accuracy must be evaluated separately.
-- SRAM residency (`opt_level` 1 vs golden level 0; default with `--rgb`): omits writer store and reader load, sets bit 2 of word 125 (210), uses word 113 `0x2000_0000 | pixels`, 114 stride, 104 (189) row offset; 3x3 boundary rows copy via class `0` `0xD0` (`0xD000_0000 | blocks << 16 | pixels`); word 101 high half skips extra rows; 6 ResNet-50/MobileNetV2 blocks and whole models match bit for bit. Three more forms cut DRAM traffic from 61.3 to 28.9 MB (ResNet-50) and 30.1 to 4.9 MB (MobileNetV2) bit-exactly on DX-M1:
+- SRAM residency (`opt_level` 1 vs golden level 0; default with `--rgb`): omits writer store and reader load, sets bit 2 of word 125 (210), uses word 113 `0x2000_0000 | pixels`, 114 stride, 104 (189) row offset; 3x3 boundary rows copy via class `0` `0xD0` (`0xD000_0000 | blocks << 16 | pixels`); word 101 high half skips extra rows; 6 ResNet-50/MobileNetV2 blocks and whole models match bit for bit. Switching from the older formatter stem (61.3 MB ResNet-50, 30.1 MB MobileNetV2) to `PRE_IM2COL` without residency cuts per-frame DRAM traffic to 59.0 and 25.2 MB; three more resident forms cut traffic further from 59.0 to 28.9 MB (ResNet-50) and 25.2 to 4.9 MB (MobileNetV2) bit-exactly on DX-M1:
   1. In-place dead-residual overwrite (word 120 output bank = residual bank; keeps ResNet-50 56 x 56 in SRAM; not emitted by DX-COM level 1).
   2. Fused 1x1 -> 3x3 row passes through `<= 2` banks/PE (words 103 and 188 input offsets; MobileNetV2 112 x 112 expansion + stride-2 dw in 4 pass pairs).
   3. Resident converted RGB rows in SRAM (word 125 bit 2, word 189 PE1 offset, class `0` boundary copies, words 103 and 188 formatter offsets).
@@ -292,7 +292,7 @@ FP32 unless stated:
 - `w_s = absmax / 127 + eps`; `q = round_half_even(w / w_s)`;
 - `S = r15(w_s * s)`; `B = r15(b - w_s * s * zp * sum(q))` with `zp = -128 - lo / s` (96% exact, rest within a few ULPs).
 
-A range symmetric about zero (`lo = -hi`) gives `off = r15(-128 + 127.5)` ≈ -0.502, so exact 0 maps to code -1 (-0.498 steps, `-0.498 S sum(q)` on zero rows). Silicon matches within `1.5e-5` (outputs up to 2) over 1, 16, and 64 pixels with offsets 0, -0.5, and -0.502 and 0% to 99% zero inputs. Whole-number offsets keep zero exact; two-plane quantizers (sec 4b) use `off = 0` (`[-128 s, 127 s]`).
+A range symmetric about zero (`lo = -hi`, e.g. `[-1, 1]` with `s = 2 / 255 + 2^-23`, `1 / s` ≈ 127.498) gives `off = r15(-128 + 1 / s) = -0.50194` (`0xBF007F00`, pinned in `numerics.rs` `symmetric_range_constants`; using exact 127.5 would give `r15(-128 + 127.5) = -0.5` and round half-to-even to code 0). Exact 0 therefore maps to code -1 (-0.498 steps, `-0.498 S sum(q)` on zero rows). Both `dxcc compile --plus` (`InputQuant::from_range(-clip, clip)`) and absmax-normalized DX-COM packs carry this zero-to-`-1` bias. Silicon matches within `1.5e-5` (outputs up to 2) over 1, 16, and 64 pixels with offsets 0, -0.5, and -0.502 and 0% to 99% zero inputs. Calibrating with `[-128 / 127, 1]` keeps zero exact (`inv = 126.998`, `off = -0.0019`, code 0); two-plane quantizers (sec 4b) use `off = 0` (`[-128 s, 127 s]`).
 
 ## 6. Not yet understood
 

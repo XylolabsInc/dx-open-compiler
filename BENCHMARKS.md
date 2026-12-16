@@ -12,14 +12,14 @@ Qwen3-0.6B (`tools/llm/qwen3_plus.py`):
 | DX-COM ([Xylolabs/Qwen3-0.6B-DEEPX](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX)) | 0.0446 | 88.4% | 0.0314 | 92.9% |
 | llama.cpp Q4_K_M weights, FP32 activations | 0.117 | 83.3% | 0.266 | 83.3% |
 
-LFM3-1.7B (`tools/llm/lfm3_plus.py`):
+LFM3-1.7B (`tools/llm/lfm3_plus.py`, whole-pack series under the standard LFM3 runtime build):
 
 | Pack | WikiText-2 KL | top-1 | Chat KL | top-1 |
 | --- | ---: | ---: | ---: | ---: |
 | dxcc, per-group quantizer, WikiText calibration | 0.0268 | 91.0% | 0.0655 | 84.8% |
 | DX-COM, chat calibration ([Xylolabs/LFM3-1.7B-DEEPX](https://huggingface.co/Xylolabs/LFM3-1.7B-DEEPX)) | 0.0480 | 88.6% | 0.0236 | 92.1% |
 
-Identical command streams yield identical decode speeds: 28.0 vs 28.2 ms per token (Qwen3-0.6B) and 56.7 ms (LFM3-1.7B), mean of five alternating pairs of 128 tokens.
+Identical command streams yield identical decode speeds: 28.0 vs 28.2 ms per token (Qwen3-0.6B) and 56.7 ms (LFM3-1.7B), mean of five alternating pairs of 128 tokens. The fused-graph series below re-traced the same deployed DX-COM LFM3-1.7B pack under the prototype fused-mode runtime build and measured 0.0488 / 88.4% Wiki and 0.0264 / 90.1% chat.
 
 ## Linear chains in one graph
 
@@ -41,12 +41,12 @@ Token peaks reach 12 to 60 times RMS, breaking a single static range. `dxcc ffn2
 
 A fitted SiLU table raises these to 0.99992, 0.99980, and 0.99977 on silicon (exact SiLU: 0.99993, 0.99981, 0.99978); unfitted 6-digit silicon cosines are 0.999891, 0.999709, and 0.999750 (3 of 122880 plane values differ by 1 unit). Device-side input splits match host splits (gate/up stage within 0.05 at outputs near 100; layers 0, 12, and 23 over 302 rows within 1e-3; all 24 layers over 8 rows within 5e-4).
 
-All 24 LFM3-1.7B FFNs fused (device-side split; rest from deployed DX-COM pack; five alternating 128-token pairs):
+All 24 LFM3-1.7B FFNs fused (device-side split; rest from deployed DX-COM pack; prototype fused-mode runtime build, five alternating 128-token pairs):
 
 | LFM3-1.7B feed-forward blocks | WikiText-2 KL | top-1 | Chat KL | top-1 | Decode |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Two-plane graphs, one call per layer | 0.0283 | 91.6% | 0.0092 | 97.7% | 54.3 ms |
-| Deployed gate/up and down graphs, host SiLU and rescale | 0.0488 | 88.4% | 0.0264 | 90.1% | 56.0 ms |
+| Deployed gate/up and down graphs, host SiLU and rescale (fused-mode build) | 0.0488 | 88.4% | 0.0264 | 90.1% | 56.0 ms |
 
 Per-block call on driver 3.1.0 (five alternating pairs of 300 calls): 1.40 ms wall (1.396 ms; 1.32 ms / 1.317 ms device) vs 0.87 + 0.57 = 1.44 ms (0.866 + 0.573 ms wall; 1.27 ms / 0.773 + 0.493 ms device) before host SiLU and rescale.
 
@@ -57,7 +57,7 @@ Adding all 13 fused ShortConv graphs (`dxcc sconv`, `tools/llm/sconv.py`; 6 prio
 | Fused feed-forward (down projection in two K slices) and ShortConv graphs | 0.0180 | 93.0% | 0.0075 | 94.4% | 51.2 ms | 59 + head |
 | Fused feed-forward and ShortConv graphs | 0.0182 | 93.0% | 0.0071 | 96.4% | 53.8 ms | 59 + head |
 | Fused feed-forward graphs | 0.0283 | 91.6% | 0.0092 | 97.7% | 54.4 ms | 72 + head |
-| Deployed graphs | 0.0488 | 88.4% | 0.0264 | 90.1% | 56.0 ms | 96 + head |
+| Deployed graphs (fused-mode build) | 0.0488 | 88.4% | 0.0264 | 90.1% | 56.0 ms | 96 + head |
 
 Mean of five alternating 128-token rounds (third row from earlier series). Splitting the 7680-wide down projection into two slices of 3840 (`down_split` in `ffn2.json`; all 24 layers within 5e-4 of host model) enables double buffering and cuts layer-0 block time from 1.31 ms (1.422 ms wall) to 1.20 ms (1.315 ms wall). Fastest stack per-token breakdown: layer device 37.7 ms (38.0 ms deployed), LM head 6.5 ms, host/gap 6.7 ms (11.1 ms deployed).
 
