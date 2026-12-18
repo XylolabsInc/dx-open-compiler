@@ -17,7 +17,7 @@ Field-by-field DXNN v9 container and DX-M1 (M1A) command stream specification (4
 
 Header keys in order: `schema_version` (1), `version` (9), `payload_offset` (`= 32 + L`), `payload_size`, `hw_config` (`chip_version` `"M1A"`, `mac` 4, `is_unsigned` false), `data`.
 
-`data` holds `{"type": "bytes" | "str", "offset", "size"}` descriptors (payload-relative; empty = offset 0, size 0) in key order: `merged_model`, `npu_models`, `cpu_models`, `graph_info`, `compile_config`, `compiled_data` → `M1A_4K` → `npu_0` → `{rmap, weight, rmap_info}`, `vis_npu_models` → `npu_0`, `vis_cpu_models`. Payload packs sections back to back without padding: `vis_npu_models/npu_0`, `compile_config`, `graph_info`, then per-graph `rmap`, `weight`, `rmap_info`. Reader also accepts optional `bitmatch` and `ppu` sections.
+`data` holds `{"type": "bytes" | "str", "offset", "size"}` descriptors (payload-relative; empty = offset 0, size 0) in key order: `merged_model`, `npu_models`, `cpu_models`, `graph_info`, `compile_config`, `compiled_data` -> `M1A_4K` -> `npu_0` -> `{rmap, weight, rmap_info}`, `vis_npu_models` -> `npu_0`, `vis_cpu_models`. Payload packs sections back to back without padding: `vis_npu_models/npu_0`, `compile_config`, `graph_info`, then per-graph `rmap`, `weight`, `rmap_info`. Reader also accepts optional `bitmatch` and `ppu` sections.
 
 ### Metadata sections
 

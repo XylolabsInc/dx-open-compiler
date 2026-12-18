@@ -1,14 +1,14 @@
 <!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# DXNN v9 `xylo_ext` and `.dxpack` (`DXPK` v1) Format Extensions
+# DXNN v9 `xylo_ext` and `.dxpack` (`DXPK` v1) format extensions
 
 Backward-compatible extensions emitted by `dxcc-pack` / `dxcc` and consumed by `dx-pack` / `dx_open_pack` (base DXNN v9 layout in [FORMAT.md](FORMAT.md)):
 
 1. `xylo_ext`: optional JSON section inside standard `.dxnn` v9 files.
 2. `.dxpack` (`DXPK` v1): 4 KiB-aligned, zero-copy `mmap`-ready multi-graph bundle with shared weight deduplication, aligned host tensors, and declarative `ArchSpec`.
 
-## 1. `.dxnn` v9 `xylo_ext` Optional Section
+## 1. `.dxnn` v9 `xylo_ext` optional section
 
 ### 1.1 Container placement and backward compatibility
 
@@ -81,7 +81,7 @@ Declarative schedule schema targeting `dxm1-open 3.2.2` ABI 4 (`FAST_CAPS_V2`, `
 - `aliases`: declarative `BufferAlias[]` describing `(src_step, src_output_offset)` to `(dst_step, dst_input_offset)` for `byte_len` LPDDR5 bytes (`zero_copy: true`).
 - `async_pipeline`: optional declarative `{ stages, num_cores, use_exec_submit, use_exec_chain }`.
 
-## 2. Unified `.dxpack` (`DXPK` v1) Container Format
+## 2. Unified `.dxpack` (`DXPK` v1) container format
 
 ### 2.1 File layout
 

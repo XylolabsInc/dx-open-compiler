@@ -33,7 +33,15 @@ python3 tools/llm/ffn2.py emulate --dir prepared --w13 W13.npy --w2 W2.npy --x X
 
 First two contracts live in [`main.rs`](../crates/dxcc/src/main.rs) and [`m1a_graph.rs`](../crates/dxcc-target/src/m1a_graph.rs); the third follows the [LFM3 runtime loader](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/crates/dx-llm/src/lfm3.rs#L669-L701) (keep `l00_ffn.dxnn` present and set `LFM3_TILE_SPEC=ffn:T`).
 
-On DX-M1, cutting the 7680-wide LFM3 down projection into two K slices of 3840 enabled double-buffered tiling and cut layer-0 fused block device time from 1.310 ms (1.422 ms wall) to 1.204 ms (1.315 ms wall), with all 24 layers within `5e-4` of the host model. Packed W6 silicon parity: 37 GPTQ LFM3-1.7B decode graphs (24 two-plane FFNs + 13 in-place ShortConv) matched host models within `1.1e-3` (min per-row cosine `0.9999997`), a layer-5 block with large random biases matched within `4.6e-5`, and 120 128-token W6 prefill FFN slices (48 two-way + 72 three-way, `dxcc ffn2 --rows 128`) matched within `4.9e-4` (min cosine `0.9999994`; 512- and 640-channel chunks byte-identical). Decode FFN slicing is off by default and has no silicon parity run.
+On DX-M1, cutting the 7680-wide LFM3 down projection into two K slices of 3840 enabled double-buffered tiling and cut layer-0 fused block device time from 1.310 ms (1.422 ms wall) to 1.204 ms (1.315 ms wall), with all 24 layers within `5e-4` of the host model.
+
+Packed W6 silicon parity:
+
+- 37 GPTQ LFM3-1.7B decode graphs (24 two-plane FFNs + 13 in-place ShortConv) matched host models within `1.1e-3` (min per-row cosine `0.9999997`).
+- A layer-5 block with large random biases matched within `4.6e-5`.
+- 120 128-token W6 prefill FFN slices (48 two-way + 72 three-way, `dxcc ffn2 --rows 128`) matched within `4.9e-4` (min cosine `0.9999994`; 512- and 640-channel chunks byte-identical).
+
+Decode FFN slicing is off by default and has no silicon parity run.
 
 ## Prefill graphs
 
@@ -43,11 +51,11 @@ Dense packs use 16-row `pXX_{qkv,o,mlp_in,mlp_out}` graphs + optional `balanced_
 
 ## Outliers
 
-Standalone dense down projections move top-`k` scaled channels to host BF16 (`outlier_k.txt`, `down_wt.bf16`), zeroing them on NPU. Fused FFNs lack a host boundary and depend on fitted ranges + two-plane inputs; keep an unfused reference on outlier-heavy layers ([`dense.rs`](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/crates/dx-llm/src/dense.rs#L12-L27), [BENCHMARKS.md](../BENCHMARKS.md#linear-chains-in-one-graph)).
+Standalone dense down projections move top-`k` scaled channels to host BF16 (`outlier_k.txt`, `down_wt.bf16`), zeroing them on NPU. Fused FFNs lack a host boundary and depend on fitted ranges and two-plane inputs, so keep an unfused reference on outlier-heavy layers ([`dense.rs`](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/crates/dx-llm/src/dense.rs#L12-L27), [BENCHMARKS.md](../BENCHMARKS.md#linear-chains-in-one-graph)).
 
 ## Multi-layer decode, chain, and prefill emitters
 
-Additional subcommands emit native SRAM RMSNorm and multi-layer fused decode/prefill graphs (`dxcc rmsnorm`, `dxcc mega`, `dxcc conv-mega`, `dxcc lfm-chain`, `dxcc gemma4-mega`, `dxcc shortconv2`, `dxcc ffn2 --prefill-seq S`, and `dxcc compile --k-split` / `--prefill-seq S`).
+These subcommands emit native SRAM RMSNorm and multi-layer fused decode/prefill graphs (`dxcc rmsnorm`, `dxcc mega`, `dxcc conv-mega`, `dxcc lfm-chain`, `dxcc gemma4-mega`, `dxcc shortconv2`, `dxcc ffn2 --prefill-seq S`, and `dxcc compile --k-split` / `--prefill-seq S`).
 
 | Emitter | Graph scope | Silicon parity status |
 | --- | --- | --- |
@@ -62,5 +70,5 @@ Additional subcommands emit native SRAM RMSNorm and multi-layer fused decode/pre
 Three opt-in CLI flags alter the emitted command stream (all default to off; see [FORMAT.md](../FORMAT.md#4b-graphs-of-several-layers)):
 
 - `--compact-ops` (`ffn2`, `sconv`): opts into scaled binary add, SRAM `0x8080` `SiLU * up` multiply, and free-list arena compaction (saving 7-9 commands on two-plane FFN and 2 commands on ShortConv). Off by default so standalone `ffn2` and `sconv` decode graphs preserve `main`'s shipped emission byte-for-byte.
-- `--fast-rsqrt` (`rmsnorm`, `mega`, `conv-mega`, `lfm-chain`, `gemma4-mega`): replaces the default 3-table PWL reciprocal square root seed + 1-step Newton update (6 SRAM commands per RMSNorm) with a 1-table PWL seed + 1-step Newton update (4 SRAM commands, saving 2 commands per RMSNorm). Covers variances `[9.5e-7, 1024]` (`eps < 1e-5`) or `[3.8e-6, 4096]` (`eps >= 1e-5`) to `~3.4e-4` relative error; outside that variance range the 1-table seed saturates, so keep it off when activations can fall outside those bounds. In end-to-end Llama-3.2-3B-Instruct evaluation it shifted WikiText-2 KL by `+0.000003` with `512/512` top-1 agreement against the 3-table emitter.
+- `--fast-rsqrt` (`rmsnorm`, `mega`, `conv-mega`, `lfm-chain`, `gemma4-mega`): replaces the default 3-table PWL reciprocal square root seed + 1-step Newton update (6 SRAM commands per RMSNorm) with a 1-table PWL seed + 1-step Newton update (4 SRAM commands, saving 2 commands per RMSNorm). Covers variances `[9.5e-7, 1024]` (`eps < 1e-5`) or `[3.8e-6, 4096]` (`eps >= 1e-5`) to `~3.4e-4` relative error; outside that variance range the 1-table seed saturates, so keep it off when activations can fall outside those bounds. In end-to-end Llama-3.2-3B-Instruct evaluation, it shifted WikiText-2 KL by `+0.000003` with `512/512` top-1 agreement against the 3-table emitter.
 - `--fuse-add-rms` (`mega` with `--one-plane-norm`): merges residual `Add`, `OUTPUT` DRAM store of the residual sum, `RMSNorm`, and INT8 quantization into one SRAM layer (`add_rmsnorm_quant`), skipping the DRAM re-read of the residual sum. Matches separate `Add` + `rmsnorm_quant` in host command replay (no per-graph parity record).
