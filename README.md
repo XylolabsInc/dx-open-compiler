@@ -44,12 +44,12 @@ Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe
 
 | Target | Parity / result |
 | --- | --- |
-| Linear / 1x1 conv / MatMul / Gemm | 449/450 identical to DX-COM; cosine >= 0.99994 |
+| Linear / 1x1 conv / MatMul / Gemm | 449/450 re-emitted command streams match DX-COM from decoded INT8 tensors; ONNX output cosine >= 0.99994 |
 | Whole LLM packs (`dxcc compile --plus`) | Identical streams; lower Wiki KL |
 | Fused FFN & ShortConv (`ffn2`, `sconv`) | 1.09 to 1.10x faster, 2.5 to 3.5x lower KL |
 | Packed 6/4/2-bit weights (`pack`, `--bits`) | LFM3-1.7B W6: 24.2 cool / 23.7 warm tok/s |
-| Conv 1x1 / 3x3 / depthwise 3x3 | 74/78 identical; cosine >= 0.99995 |
-| CNN graphs (`dxcc cnn`), pools, residual Add, GAP + Gemm | 198/254 probes identical; every probed image bit-exact on DX-M1 |
+| Conv 1x1 / 3x3 / depthwise 3x3 | 74/78 supported single-conv re-emits match DX-COM (71/109 across full `vision_refs.py` set); cosine >= 0.99995 |
+| CNN graphs (`dxcc cnn`), pools, residual Add, GAP + Gemm | 198/254 small CNN probes match modulo placement/constants (`254` non-stem probes of `279` `cnn_refs.py` cases); recorded probe images bit-exact on DX-M1 |
 | ResNet-50 & MobileNetV2 (`--rgb`, SRAM-resident, fused 1x1-3x3) | 5,000 ImageNet top-1: 81.14% / 73.28% (Q-Pro 81.12% / 73.04%); 3-core FPS: 1159.9-1163.4 / 4001.4-4002.1 (Q-Lite 1048.3-1077.0 / 3479.4-3488.5) |
 | Concat, Split, nearest Resize, host cuts (`--outputs`, `--host-in`/`--host-out`) | Probes and cut graph bit-exact on DX-M1; YOLO11n 41.94 mAP on 500 COCO images (Q-Lite 41.97; [docs/results.md](docs/results.md)) |
 

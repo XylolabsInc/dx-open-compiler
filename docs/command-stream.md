@@ -44,6 +44,12 @@ Two pixels share weights and interleave INT8 inputs by 64-channel block (back-to
 
 ## Compare with DX-COM output
 
-Re-emission parity from identical INT8 tensors: 449/450 linear, 74/78 single conv, 198/254 small CNN probes ([coverage](../README.md#coverage-vs-dx-com-251), [CNN probe exceptions](../FORMAT.md#4d-convolutional-graphs)).
+Parity evidence by comparison grade (distinct from full-file byte equality):
+
+| Evidence grade | Corpus and result |
+| --- | --- |
+| Decoded-tensor re-emission (exact command bytes) | 449/450 linear graphs (`dxcom_refs.py`) and 74/78 supported single-conv graphs re-emitted from decoded INT8 tensors ([coverage](../README.md#coverage-vs-dx-com-251)). |
+| Masked command match (modulo placement, indices, constants) | 71/109 broader single-layer graphs (`vision_refs.py`) and 198/254 small non-stem CNN probes out of 279 `cnn_refs.py` cases including stems ([CNN probe exceptions](../FORMAT.md#4d-convolutional-graphs)). |
+| Silicon outputs (bitwise and tolerance) | Bitwise equality on recorded linear/CNN probes; FP32 tolerance metrics (`cosine >= 0.99994`, range error `<= 2.6e-5`) where end-to-end quantization differs ([validation](validation.md)). |
 
 `dxcc diff` diffs word by word in order. [`twin_check.py`](../tools/cnn/twin_check.py) matches each command against any reference command modulo addresses, indices, quant constants, tables, pad zero points, and checksums, plus two [YOLO11n](cnn-lowering.md#yolo11n-graph-1) exceptions: leading byte-input conversions/stores and parent-width concat-part stores. Open fields (per-PE mixed widths, rank-2 multi-tile input, prefetch scale offsets): [FORMAT.md](../FORMAT.md#6-not-yet-understood).

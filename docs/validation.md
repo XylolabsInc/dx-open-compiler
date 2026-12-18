@@ -30,7 +30,7 @@ dxcc refcheck refs
 DX_REF_DIR="$PWD/refs" cargo test --locked -p dxcc --test reference
 ```
 
-Ignored fixture suites [`pack.rs`](../crates/dxcc/tests/pack.rs) (`DXCC_PACK_REF`) and [`m1a_rows.rs`](../crates/dxcc-target/src/m1a_rows.rs) (`DXCC_ROWS_REF`) take external graph dirs. `tests/fixtures/rewrite` checks five ONNX rewrite cases against `tract` within `1e-5` of output range (LayerNormalization on DX-M1 has a 4079-channel limit); `graph_directories_match_the_python_packer` reproduces all 197 LFM3-1.7B packed graphs (24 FFN + 13 ShortConv + 48 two-way + 72 three-way FFN slices + 40 LM-head/attention) byte for byte and unpacks each to INT8. 1008 files passed `dxcc validate` (some fused DX-COM graphs use other operand/PE forms and are rejected; [FORMAT.md](../FORMAT.md#4b-graphs-of-several-layers)).
+Ignored fixture suites [`pack.rs`](../crates/dxcc/tests/pack.rs) (`DXCC_PACK_REF`) and [`m1a_rows.rs`](../crates/dxcc-target/src/m1a_rows.rs) (`DXCC_ROWS_REF`) take external graph dirs. `tests/fixtures/rewrite` checks five ONNX rewrite cases against `tract` within `1e-5` of output range (the 4,079-channel cap is DX-COM's `LayerNormalization` admission rule, `D < 4080` before CPU fallback, not a DX-M1 hardware channel limit); `graph_directories_match_the_python_packer` reproduces all 197 LFM3-1.7B packed graphs (24 FFN + 13 ShortConv + 48 two-way + 72 three-way FFN slices + 40 LM-head/attention) byte for byte and unpacks each to INT8. 1008 files passed `dxcc validate` (some fused DX-COM graphs use other operand/PE forms and are rejected; [FORMAT.md](../FORMAT.md#4b-graphs-of-several-layers)).
 
 ### Reference suites
 
