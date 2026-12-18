@@ -132,6 +132,9 @@ pub struct Tile {
     /// Equal halves of the length word, whole groups of 64 outputs, and a length of n K bits / 8
     /// bytes: a weight tile this module can rewrite.
     pub ok: bool,
+    /// Non-tile weight fetch with equal length halves and no prefix load (such as an RMSNorm
+    /// gamma prefetch): stays INT8, and can relocate verbatim when `compact_prefetch` is set.
+    pub movable_raw: bool,
 }
 
 /// Every weight fetch of a command stream, in command order.
@@ -146,7 +149,8 @@ pub fn tiles(cmds: &[Command]) -> Vec<Tile> {
             let (hi, lo) = (c.high(s.len) as usize, c.low(s.len) as usize);
             let bits = width(c.get(s.ctrl));
             let ok = hi == lo && n > 0 && n.is_multiple_of(LANES) && bits.is_some_and(|b| n * k * b as usize == 8 * UNIT * hi);
-            out.push(Tile { cmd: i, pe, n, k, src: c.get(s.src) as usize * UNIT, len: hi * UNIT, bits, ok });
+            let movable_raw = !ok && hi == lo && hi > 0 && c.get(PREFIX_LOAD) == 0;
+            out.push(Tile { cmd: i, pe, n, k, src: c.get(s.src) as usize * UNIT, len: hi * UNIT, bits, ok, movable_raw });
         }
     }
     out
@@ -226,6 +230,7 @@ fn relayout(
     tiles: &[Tile],
     data: &[Vec<u8>],
     compact: bool,
+    compact_prefetch: bool,
 ) -> Result<(Vec<u8>, bool, usize), TargetError> {
     let mut order: Vec<usize> = (0..tiles.len()).collect();
     order.sort_by_key(|&i| (tiles[i].src, tiles[i].cmd, tiles[i].pe));
@@ -257,7 +262,8 @@ fn relayout(
         cur = cur.max(a1);
     }
     let movable = gaps.iter().all(|&(g0, g1)| refs.iter().filter(|r| (g0..g1).contains(&r.2)).map(|r| r.2).min() == Some(g0));
-    let moved_together = compact && movable && tiles.iter().all(|t| t.ok);
+    let tiles_movable = tiles.iter().zip(data).all(|(t, d)| t.ok || (compact_prefetch && t.movable_raw && d.len() == t.len));
+    let moved_together = compact && movable && tiles_movable;
     let mut out;
     let mut moved: Vec<(usize, usize, usize)> = Vec::new();
     if moved_together {
@@ -308,6 +314,18 @@ fn relayout(
 /// lengths set and every checksum recomputed. With `compact` the tiles move together and the
 /// returned weight section is shorter (see [`relayout`] for when they stay in place).
 pub fn pack(cmds: &mut [Command], weight: &[u8], widths: &Widths, compact: bool) -> Result<(Vec<u8>, Report), TargetError> {
+    pack_with_prefetch(cmds, weight, widths, compact, false)
+}
+
+/// Like [`pack`], with `compact_prefetch` allowing verbatim relocation of non-tile raw prefetches
+/// (such as RMSNorm gamma loads in fused `mega` / `sconv` graphs) during weight-section compaction.
+pub fn pack_with_prefetch(
+    cmds: &mut [Command],
+    weight: &[u8],
+    widths: &Widths,
+    compact: bool,
+    compact_prefetch: bool,
+) -> Result<(Vec<u8>, Report), TargetError> {
     widths.check()?;
     let ts = tiles(cmds);
     let mut rep = Report { weight_bytes: (weight.len(), weight.len()), ..Report::default() };
@@ -360,7 +378,7 @@ pub fn pack(cmds: &mut [Command], weight: &[u8], widths: &Widths, compact: bool)
         let b = bits_of[&t.cmd];
         data.push(if b == 8 { bytes.to_vec() } else { pack_rows(&bytes.iter().map(|&v| v as i8).collect::<Vec<_>>(), b) });
     }
-    let (out, compacted, moved) = relayout(cmds, weight, &ts, &data, compact)?;
+    let (out, compacted, moved) = relayout(cmds, weight, &ts, &data, compact, compact_prefetch)?;
     if compact && !compacted {
         rep.notes.push("data between the tiles that no prefix word names: packed in place".into());
     }
@@ -411,7 +429,7 @@ pub fn unpack(cmds: &mut [Command], weight: &[u8]) -> Result<(Vec<u8>, usize), T
             .ok_or_else(|| TargetError::Invalid(format!("command {}: weight fetch outside the section", t.cmd)))?;
         data.push(if p { unpack_rows(bytes, t.bits.unwrap()).into_iter().map(|v| v as u8).collect() } else { bytes.to_vec() });
     }
-    let (out, _, _) = relayout(cmds, weight, &ts, &data, true)?;
+    let (out, _, _) = relayout(cmds, weight, &ts, &data, true, true)?;
     let mut done: Vec<usize> = Vec::new();
     for ((t, d), &p) in ts.iter().zip(&data).zip(&packed) {
         if p {

@@ -46,6 +46,21 @@ fn matches_the_python_packer() {
 }
 
 #[test]
+fn compact_prefetch_relocates_raw_fetches_and_roundtrips() {
+    let orig = fixture("sconv.dxnn");
+    let mut d = Dxnn::from_bytes(&orig).unwrap();
+    let reps = dxcc::pack_file_with_prefetch(&mut d, &Widths::all(Width::Auto), true, true).unwrap();
+    assert_eq!(reps.len(), 1);
+    assert!(reps[0].1.compacted, "sconv.dxnn should compact when compact_prefetch is enabled");
+    assert!(reps[0].1.weight_bytes.1 < reps[0].1.weight_bytes.0, "weight section did not shrink: {:?}", reps[0].1.weight_bytes);
+    assert!(passes_checks(&d));
+    let packed = d.to_bytes();
+    let mut back = Dxnn::from_bytes(&packed).unwrap();
+    assert!(dxcc::unpack_file(&mut back).unwrap() > 0);
+    assert!(back.to_bytes() == orig, "unpacked compact-prefetch file differs from original INT8");
+}
+
+#[test]
 fn widths_from_json() {
     let v = serde_json::json!({"default": "auto", "layers": {"3": 6}, "commands": {"12": 8}});
     let w = dxcc::widths_from_json(&v).unwrap();
