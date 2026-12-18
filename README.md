@@ -14,7 +14,7 @@
 
 <p align="center"><a href="docs/README.md">Docs</a> · <a href="https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md">Benchmarks</a> · <a href="https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md">FORMAT.md</a> · <a href="FORMAT_EXT.md">FORMAT_EXT.md</a></p>
 
-Compiles LLM/VLM blocks (linear, fused two-plane FFN and ShortConv, 128-token prefill, 6/4/2-bit packed weights) and INT8 CNN graphs to DXNN v9 without vendor `dx-com`. Outputs run on [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
+Compiles LLM/VLM blocks (linear, fused two-plane FFN and ShortConv, 128-token prefill, 6/4/2-bit packed weights) and INT8 CNN graphs to DXNN v9 without vendor `dx-com`. Outputs run on [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) and [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (packaged together in [dx-open-suite](https://github.com/XylolabsInc/dx-open-suite)).
 
 ## LLM decode vs stock DX-COM 2.5.1
 
@@ -65,7 +65,7 @@ cargo build --release
 | `dxcc compile` | Compile ONNX (`minmax`/`mse`/`gptq`/`--plus`) |
 | `dxcc ffn2` / `sconv` | Fused two-plane gated FFN or LFM3 ShortConv (`--rows N`, `--bits W`) |
 | `dxcc vla-row` | Re-emit a compiled VLA row projection for host-encoded INT8 rows (`--two-plane`) |
-| `dxcc pack` | Repack weights to 6/4/2-bit (`--unpack` restores INT8) |
+| `dxcc pack` | Repack weights to 6/4/2-bit (`--compact-prefetch` relocates raw prefetches, `--unpack` restores INT8) |
 | `dxcc cnn` | Compile INT8 CNNs (`--rgb`, `--rgb-formatter`, `--no-resident`, `--calib-method`, `--outputs`/`--host-in`/`--host-out`, `--probe`, `--emulate`) |
 | `dxcc rewrite` | ONNX rewrites (`pow2`, `div-const`, `softmax`, `rmsnorm`, `rotate-half`) |
 | `dxcc inspect` / `sim` / `check` / `validate` | Inspect, host-simulate, compare, and validate DXNN command streams |
