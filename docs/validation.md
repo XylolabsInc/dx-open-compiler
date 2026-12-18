@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # Validation
 
 Run host checks before scheduling DX-M1 runs ([`main.rs`](../crates/dxcc/src/main.rs), [`m1a_check.rs`](../crates/dxcc-target/src/m1a_check.rs), [`ffn2.py`](../tools/llm/ffn2.py), [`sconv.py`](../tools/llm/sconv.py)):
@@ -52,7 +55,7 @@ Run under an exclusive device hold:
 
 1. Freeze candidate DXNN and inputs, run `dxcc validate`, save host-model output, diff new shapes against a reference if present, and confirm file digest on the target host.
 2. Acquire the device lock on an idle board, run candidate alone with a bounded timeout, and compare outputs.
-3. Run a known-good graph in a separate hold and compare bytes. On hang/timeout, stop clients, run `dx_open_rt --recover` ([runtime recovery](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/README.md#device)), and confirm the known-good graph before resuming.
+3. Run a known-good graph in a separate hold and compare bytes. On hang/timeout, stop clients, run `dx_open_rt --recover` ([runtime recovery](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/troubleshooting.md#recover-a-fenced-device)), and confirm the known-good graph before resuming.
 
 [`run_on_device.sh`](../tools/silicon/run_on_device.sh) enforces the lock, idle check, and per-graph timeout (`candidate.dxnn` + `candidate.inputs/<tensor>_<frame>.bin`, e.g. `x` from [Architecture](architecture.md), plus `known_good.*`; recreates `.out` dirs):
 

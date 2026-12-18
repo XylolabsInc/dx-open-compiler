@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # Benchmarks
 
 Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic). Accelerator: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s), [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) (Rust). KL and top-1 compare token-by-token logits to FP32 on WikiText-2 (8 x 512 tokens) and 8 chat prompts (16 generated tokens each).

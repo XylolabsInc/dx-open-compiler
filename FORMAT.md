@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # DXNN v9 and the M1A command stream
 
 Field-by-field DXNN v9 container and DX-M1 (M1A) command stream specification (450 linear cases plus vision, fusion, CNN and prefill sets, and DX-M1 silicon measurements).
@@ -28,7 +31,7 @@ Header keys in order: `schema_version` (1), `version` (9), `payload_offset` (`= 
 | `rmap_info` | 2-space JSON | versions, graph name, `mac` 4096, `size` (region sum), `counts` (layers, commands), regions `RMAP`, `WEIGHT`, `INPUT`, `OUTPUT`, `TEMP`, I/O tensors |
 | `vis_npu_models/npu_0` | ONNX `ModelProto`, no initializers | nodes with sorted attrs (`dilations` added to Conv), IR 10, opset 21 |
 
-`rmap_info` tensors: `FLOAT32`, `ALIGNED`, `align_unit` 64 for inputs and 16 (`<= 64` ch) or 64 (`> 64` ch) for outputs. NCHW `[1, C, 1, 1]` stores channel-last (`shape_encoded` `[1, 1, 1, C]`, `CHANNEL_FIRST_TO_LAST` / `CHANNEL_LAST_TO_FIRST`); rank-2 `[1, C]` is untransposed. `INPUT` = 4 bytes × input width rounded up to 64; `OUTPUT` holds aligned FP32 outputs followed by align-64 INT8 input copy.
+`rmap_info` tensors: `FLOAT32`, `ALIGNED`, `align_unit` 64 for inputs and 16 (`<= 64` ch) or 64 (`> 64` ch) for outputs. NCHW `[1, C, 1, 1]` stores channel-last (`shape_encoded` `[1, 1, 1, C]`, `CHANNEL_FIRST_TO_LAST` / `CHANNEL_LAST_TO_FIRST`); rank-2 `[1, C]` is untransposed. `INPUT` = 4 bytes x input width rounded up to 64; `OUTPUT` holds aligned FP32 outputs followed by align-64 INT8 input copy.
 
 ## 2. Commands
 
@@ -93,7 +96,7 @@ DX-M1 natively reads 6-, 4-, and 2-bit weights (DX-COM 2.5.1 emits INT8 only; `w
 | Word (PE0 / PE1) | Content |
 | --- | --- |
 | 125 / 210, bits 4-7 | weight width / 2 on fetching command: 4 (INT8), 3 (6-bit), 2 (4-bit), 1 (2-bit) |
-| 131 / 216 | fetch length in 64-byte units (both halves): INT8 length × width / 8 |
+| 131 / 216 | fetch length in 64-byte units (both halves): INT8 length x width / 8 |
 | 132 / 217 | tile source in 64-byte units from weight base |
 | 94 / 179, low half | output channels `n` of tile |
 | 99 / 184, high half | input rows `K` of tile (INT8 tile = `n K` bytes) |
@@ -111,7 +114,7 @@ w = 2, 16 bytes per row:  byte 0 = lane 3 << 6 | lane 2 << 4 | lane 1 << 2 | lan
 - Only the fetching command carries width; subsequent many-pixel groups (sec 4c) reusing SRAM keep 0 in bits 4-7 and still compute packed.
 - Short fetches compute with stale SRAM. Hardware sweep of 12,288 compute-command field edits (rounds of 5,459 and 6,829, recovered by least squares over 2,304 random inputs; INT8 baseline R² 0.999998) recovered signed 6-, 4-, and 2-bit LSB-first lanes at median correlation 1.000 (R² 0.999998) for bits 4-7 = 3, 2, 1; 390 invalid edits (~3%) hung the NPU until reset. Always run `dxcc validate`.
 
-`dxcc pack` (`--bits W` or `auto`) repacks tiles, sets width/fetch/checksums, and compacts `WEIGHT` when gaps are named by prefix loads (146, 148); unnamed constants (ShortConv, sec 4b) keep tiles in place. `--unpack` restores INT8 byte for byte; `dxcc ffn2 --bits` and `sconv --bits` emit packed directly. `dxcc validate` refuses non-linear packed fetches, unequal length halves, wrong length (`!= n K w / 8`), and width `> 4`.
+`dxcc pack` (`--bits W` or `auto`) repacks tiles, sets width/fetch/checksums, and compacts `WEIGHT` when gaps are named by prefix loads (146, 148); `--compact-prefetch` also relocates non-tile raw prefetches (such as RMSNorm gamma loads in `mega`/`sconv`), while unnamed constants without that flag keep tiles in place. `--unpack` restores INT8 byte for byte; `dxcc ffn2 --bits` and `sconv --bits` emit packed directly. `dxcc validate` refuses non-linear packed fetches, unequal length halves, wrong length (`!= n K w / 8`), and width `> 4`.
 
 1-core device time on DX-M1 module 1, LFM3-1.7B shapes:
 
@@ -165,7 +168,7 @@ Single NCHW conv uses 4 commands: input convert (layer 1), INT8 store (layer 1),
 | Word | Content |
 | --- | --- |
 | 1 | mode: `0x2000_0200` 2 PEs splitting rows, `0x2000_0800` 1 PE; 1x1 adds `0x2000` and `F << 20`, `F = min(16, 512 / C, ceil(16 x pixels / C))` when `F >= 4` |
-| 83 | 64 × output pixels of PE |
+| 83 | 64 x output pixels of PE |
 | 92, 93 | `chunk = min(pixels, 32)` (16 for 16-ch inputs) at w92[16-23]; `r << 26 \| (pixels - r)` in w93, `r = (pixels - 1) % chunk + 1` |
 | 95 | PE output rows `<< 16 \|` output width |
 | 96 | PE output pixels |
@@ -178,7 +181,7 @@ Single NCHW conv uses 4 commands: input convert (layer 1), INT8 store (layer 1),
 | 120, 205 | SRAM banks (input, weights, output; `0x3F` none) |
 | 131 | `K' << 16 \| K'`, `K' = C k^2 N / 64` |
 | 134, 135, 137 | PE input pixels (135 scaled by `C / 64`, max `H W`) |
-| 136 | output pixels × `N / 16` of whole layer |
+| 136 | output pixels x `N / 16` of whole layer |
 | 221 | word 136 + PE1 first input pixel |
 
 For 16, 32, or 48 outputs: compute 64 lanes (w94/98/114/116 use 64; w125 `0x41 | N / 16 << 11`; w144 byte 1 `0xC0` below 32 outputs), store to 64-lane FP32 scratch, copy valid channels via `0x2020` (layer 5, `* 1.0`), final store (7 layers, output `%12`).
@@ -213,7 +216,7 @@ Elementwise (`0x2020`, FP32 in and out):
 - Leaving PE1 bank word 205 = 0 (instead of `0x3F3F_3F3F`) stalled DX-M1 until recovery. `dxcc validate` passes all 1008 files (635 refs, 114 DX-COM LFM3, 259 ours) + 18 ShortConv graphs; rejects DX-COM fused LFM3 graphs with word 13 set + word 83 zero or mismatched word 126 loads.
 - Native SRAM RMSNorm (`m1a_graph::rmsnorm`, `rmsnorm_quant`) prefetches input into bank 1 and gamma into bank 4, squares into bank 6 (`0xa0`), sums into bank 0 (`word 121/122`), forms `mean + eps` in bank 2 (`0x80`), runs reciprocal square root, broadcasts (`0x8080`, `word 75`), and multiplies by gamma. By default, reciprocal square root emits 3 chained PWL tables (`0x1080`, `0x5080`, `0x5080`) plus 3 Newton refinement commands (`0x8080`, 6 commands total). Opt-in `--fast-rsqrt` emits 1 shifted PWL table (`0x1080`) plus the same 3 Newton commands (4 commands total, `~3.4e-4` relative error on `[9.5e-7, 1024]` for `eps < 1e-5` or `[3.8e-6, 4096]` for `eps >= 1e-5`).
 - Opt-in `--fuse-add-rms` (`dxcc mega --one-plane-norm`, `add_rmsnorm_quant`; no per-graph parity record) prefetches gamma into bank 4, runs residual `Add` (`0x2020`, `0x6080`) into bank 1, writes the residual sum with an intermediate `0x2000` store (`word 125 = 0`, keeping the layer open), then runs the SRAM RMSNorm + INT8 quantization directly from bank 1 and bank 4 without re-reading the sum from DRAM.
-- Opt-in `--compact-ops` (`dxcc ffn2`, `dxcc sconv`; no per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published) enables scaled binary `Add` (`0x6080`/`0x60_6088` with non-unit `w17`/`w21`), SRAM `0x8080` `SiLU * up` multiply, and free-list arena compaction; default emission stays byte-identical to `main`.
+- Opt-in `--compact-ops` (`dxcc ffn2`, `dxcc sconv`; end-to-end LFM3 `lfm-chain` KL 0.0315 at 22.27 tokens per second, no isolated per-graph parity record) enables scaled binary `Add` (`0x6080`/`0x60_6088` with non-unit `w17`/`w21`), SRAM `0x8080` `SiLU * up` multiply, and free-list arena compaction; default emission stays byte-identical to `main`.
 
 ## 4c. Many pixels
 
@@ -223,7 +226,7 @@ Linear layer runs pixel groups (`<= 64` px/group; first fetches tile weights, ot
 
 | Word (PE1 at +85) | Content |
 | --- | --- |
-| 83 | 64 × pixels of group |
+| 83 | 64 x pixels of group |
 | 92 | `0x8100_0100 \| min(px, 32) << 16` |
 | 93 | `r << 26 \| (px - r)`, `r = (px - 1) % min(px, 32) + 1` |
 | 95, 96 | `1 << 16 \| px`, `px` |
@@ -244,9 +247,9 @@ Banks: PE0 weights from 0, PE1 weights next, then per buffer (group input, PE0 o
 
 `dxcc cnn` (`m1a_cnn`) keeps intermediates as blocked INT8 `[c / 64][h w][64]` in `OUTPUT` (or SRAM); only the last layer writes FP32.
 
-A convolution whose result feeds another layer is class `0x808` instead of `0x2008`. Its per-channel scale and bias already hold the next layer's quantization (`S' = S / s_out`, `B' = B / s_out + zp_out`), the result is rounded half to even and clamped to words 14 and 15 (127, -128), and a class `0x800` command stores it, one segment per block of 64 output channels, blocks `ho wo` pixels apart. Against an FP32 result: word 113 is `0x2000_0000`, 114 and 115 are 0, 116 is the output pixels times the output blocks and 118 is `0x1E00`. When PE1 works on its own rows or channels, words 150-155 load the scales and biases a second time, into scale memories `0x1000_0000` and `0x1400_0000` (PE1's own channels under a channel split).
+A convolution whose result feeds another layer is class `0x808` instead of `0x2008`. Its per-channel scale and bias already hold the next layer's quantization (`S' = S / s_out`, `B' = B / s_out + zp_out`), the result is rounded half to even and clamped to words 14 and 15 (127, -128), and a class `0x800` command stores it, one segment per block of 64 output channels, blocks `ho wo` pixels apart. Against an FP32 result: word 113 is `0x2000_0000`, 114 and 115 are 0, 116 is the output pixels times the output blocks and 118 is `0x1E00`. When PE1 works on its own rows or channels, words 150-155 load the scales and biases a second time, into PE1 scale and bias memories (`0x10 << 24` and `0x14 << 24`, covering PE1's own channels under a channel split).
 
-- Activation/fusion (word 13): `0x1_0280` + `0x400` ReLU, `0xC00` ReLU6, `0x800` leaky ReLU, `0x1000` table, `0x6000` residual add (`0x4000` for table-before-add, residual × word 21 added after table with zp in intercepts), plus `0x10E` (2 PEs, no add) or `0x8` (INT8). Clamps run in output codes: word 20 (and 19 on 2-PE path) = `zp_out`, word 23 = `6 / s_out + zp_out`. Sigmoid, SiLU, and HardSwish fold output quant into the 16-segment table.
+- Activation/fusion (word 13): `0x1_0280` + `0x400` ReLU, `0xC00` ReLU6, `0x800` leaky ReLU, `0x1000` table, `0x6000` residual add (`0x4000` for table-before-add, residual x word 21 added after table with zp in intercepts), plus `0x10E` (2 PEs, no add) or `0x8` (INT8). Clamps run in output codes: word 20 (and 19 on 2-PE path) = `zp_out`, word 23 = `6 / s_out + zp_out`. Sigmoid, SiLU, and HardSwish fold output quant into the 16-segment table.
 - Fused residual add: conv input moves to second-operand load (126-129 / 211-214, class `0x0300 + in_blocks`), main load reads residual into top byte of word 120 (205), word 21 = `m = s_res / s_out`, bias adds `zp_out - m zp_res`; device adds `R(t15(m) * code)` before activation. Above 64 outputs requires pixel batching (word 1 `0x40_2000`; without it DX-M1 stalled until recovery).
 - Arithmetic: every FP24 multiply and add rounds its exact result once to 15 mantissa bits, ties to even: `y = R(R(t15(S) * R(acc)) + t15(B))`, residual `R(y + R(t15(m) * code))`, table `R(R(t15(slope) * y) + t15(icpt))`, then half-to-even INT8. Twice-rounded FP32->FP24 compounded to cosine 0.992 on ResNet-50; on four residual probes (200 704 FP32 values) once-rounded matches 100%, twice-rounded 99.83%, fused/truncating at most 89%; on 75 Qwen3-0.6B W6 linear graphs (2 362 368 outputs, 8 frames each) once-rounded misses 0 vs twice-rounded 4 554 (0.19%). Whole ResNet-50 and MobileNetV2 (100 images each) match bit for bit on DX-M1.
 - Probe graph (`dxcc cnn --probe DIR`): disables `OUTPUT` reuse, exports whole `OUTPUT` as FP32 `[1, units x 16]` with `DIR/map.json` and `--emulate` host values.
@@ -274,7 +277,7 @@ Special ops & SRAM residency:
 | 94 | `3 k^2 << 16 \| lanes` on first command, `lanes << 16 \| lanes` on others |
 | 95-99 | rows and width, pixels, `3 << 16 \|` input rows, input width `<< 16`, `3 << 16 \| k << 11 \| k << 6` |
 | 100, 101 | pad code and padding as for convolutions; stride |
-| 116 | pixels × `lanes / 64` |
+| 116 | pixels x `lanes / 64` |
 | 134-138 | PE input rows from converted copy (class `0xC001`) |
 
 - Concat and Split: Concat reserves whole 64-channel blocks (sole-concat conv/upsample stores put whole-image channels in word 94/179; consumers zero padding weights and fold scale/zp). Split is zero-command (sole-split conv emits per-part convs, as in C2f and C3k2).

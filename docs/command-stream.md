@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # M1A command stream
 
 `rmap` holds 960-byte commands (240 little-endian 32-bit words): word 0 = class, word 2 = `layer << 16 | cmd_idx`, word 237 = XOR(0..236), words 238 and 239 = 0. PE0 and PE1 slots sit 85 words apart ([`dxcc-command`](../crates/dxcc-command/src/lib.rs), [`fields.rs`](../crates/dxcc-command/src/fields.rs), [FORMAT.md](../FORMAT.md#2-commands), [debug header](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/blob/815a0383a823e92592a2c0e5016d954ac59f5627/modules/include/npu_reg_debug_DX_V3.h)).
@@ -41,6 +44,6 @@ Two pixels share weights and interleave INT8 inputs by 64-channel block (back-to
 
 ## Compare with DX-COM output
 
-Re-emission parity from identical INT8 tensors: 449/450 linear, 74/78 single conv, 198/254 small CNN probes ([original comparison](https://github.com/XylolabsInc/dx-open-compiler/blob/7ff7535/README.md#status), [coverage](../README.md#coverage-vs-dx-com-251), [CNN probe exceptions](../FORMAT.md#4d-convolutional-graphs)).
+Re-emission parity from identical INT8 tensors: 449/450 linear, 74/78 single conv, 198/254 small CNN probes ([coverage](../README.md#coverage-vs-dx-com-251), [CNN probe exceptions](../FORMAT.md#4d-convolutional-graphs)).
 
 `dxcc diff` diffs word by word in order. [`twin_check.py`](../tools/cnn/twin_check.py) matches each command against any reference command modulo addresses, indices, quant constants, tables, pad zero points, and checksums, plus two [YOLO11n](cnn-lowering.md#yolo11n-graph-1) exceptions: leading byte-input conversions/stores and parent-width concat-part stores. Open fields (per-PE mixed widths, rank-2 multi-tile input, prefetch scale offsets): [FORMAT.md](../FORMAT.md#6-not-yet-understood).

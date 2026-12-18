@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # Compiler architecture
 
 `dxcc` builds executable NPU graphs in DXNN with separate CLI entry points ([`main.rs`](../crates/dxcc/src/main.rs)):

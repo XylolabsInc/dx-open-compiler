@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # DXNN as emitted by dxcc
 
 DXNN v9 container and metadata layout emitted by `dxcc`, matching the [public v9 parser](https://github.com/DEEPX-AI/dx_rt/blob/9b815efa31c1f81440e7ee3c79ba85a5bd28ca1a/lib/include/dxrt/parsers/v9_model_parser.h) on prelude and optional `bitmatch`/`ppu` sections.

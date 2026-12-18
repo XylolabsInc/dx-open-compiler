@@ -1,6 +1,9 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # LLM graphs
 
-Host code owns embeddings, normalization, RoPE, KV-cache attention, residual state, and sampling; DX-M1 runs per-layer projections (`qkv`, `o`, `mlp_in`, `mlp_out`, or LFM3 `operator_in`/`operator_out`) and sharded LM heads ([runtime pack layouts](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/README.md#pack-layouts)). Fused FFN and ShortConv graphs replace their split pairs.
+Host code owns embeddings, normalization, RoPE, KV-cache attention, residual state, and sampling; DX-M1 runs per-layer projections (`qkv`, `o`, `mlp_in`, `mlp_out`, or LFM3 `operator_in`/`operator_out`) and sharded LM heads ([runtime pack layouts](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md#pack-layouts)). Fused FFN and ShortConv graphs replace their split pairs.
 
 [`qwen3_plus.py`](../tools/llm/qwen3_plus.py) and [`lfm3_plus.py`](../tools/llm/lfm3_plus.py) calibrate in layer order under modeled device arithmetic, call `dxcc compile --plus`, write ordered host scales, and optionally score logits ([quantization-and-calibration.md](quantization-and-calibration.md)):
 
@@ -31,7 +34,7 @@ python3 tools/llm/ffn2.py emulate --dir prepared --w13 W13.npy --w2 W2.npy --x X
 | `down_split` in `ffn2.json` | Down-projection K inside one fused graph | Add partial sums on device (down bias on first K slice) |
 | `lXX_ffn_tT_J.dxnn` | Intermediate FFN channels across T graphs (64-channel cuts) | Same input to all slices; host sums FP32 partials in J order (down bias on slice 0) |
 
-First two contracts live in [`main.rs`](../crates/dxcc/src/main.rs) and [`m1a_graph.rs`](../crates/dxcc-target/src/m1a_graph.rs); the third follows the [LFM3 runtime loader](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/crates/dx-llm/src/lfm3.rs#L669-L701) (keep `l00_ffn.dxnn` present and set `LFM3_TILE_SPEC=ffn:T`).
+First two contracts live in [`main.rs`](../crates/dxcc/src/main.rs) and [`m1a_graph.rs`](../crates/dxcc-target/src/m1a_graph.rs); the third follows the [LFM3 runtime loader](https://github.com/XylolabsInc/dx-open-runtime/blob/main/runtime/crates/dx-llm/src/lfm3.rs) (keep `l00_ffn.dxnn` present and set `LFM3_TILE_SPEC=ffn:T`).
 
 On DX-M1, cutting the 7680-wide LFM3 down projection into two K slices of 3840 enabled double-buffered tiling and cut layer-0 fused block device time from 1.310 ms (1.422 ms wall) to 1.204 ms (1.315 ms wall), with all 24 layers within `5e-4` of the host model.
 
@@ -45,13 +48,13 @@ Decode FFN slicing is off by default and has no silicon parity run.
 
 ## Prefill graphs
 
-Dense packs use 16-row `pXX_{qkv,o,mlp_in,mlp_out}` graphs + optional `balanced_prefill.f32`, swapping prefill and decode banks when memory requires ([runtime LLM docs](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/README.md#llm-decoding)).
+Dense packs use 16-row `pXX_{qkv,o,mlp_in,mlp_out}` graphs + optional `balanced_prefill.f32`, swapping prefill and decode banks when memory requires ([runtime LLM docs](https://github.com/XylolabsInc/dx-open-runtime/blob/main/runtime/README.md#llm-decoding)).
 
-`dxcc ffn2 prepared --rows 128 -o ffn-prefill.dxnn` builds 128-row fused prefill FFN (`ffn2.py inputs --rows 128`): `FORMATTED` input `[1, D, 2, M]` in `[D/64][2M][64]` order (high planes then low planes per block), FP32 output `[1, D, 1, M]` (`--raw-io` flattens to raw FP32). LFM3 uses `pXX_ffn_tT_J` + `pffn_manifest.json` ([pack layouts](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/README.md#pack-layouts), [FORMAT.md](../FORMAT.md#4c-many-pixels)).
+`dxcc ffn2 prepared --rows 128 -o ffn-prefill.dxnn` builds 128-row fused prefill FFN (`ffn2.py inputs --rows 128`): `FORMATTED` input `[1, D, 2, M]` in `[D/64][2M][64]` order (high planes then low planes per block), FP32 output `[1, D, 1, M]` (`--raw-io` flattens to raw FP32). LFM3 uses `pXX_ffn_tT_J` + `pffn_manifest.json` ([pack layouts](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md#pack-layouts), [FORMAT.md](../FORMAT.md#4c-many-pixels)).
 
 ## Outliers
 
-Standalone dense down projections move top-`k` scaled channels to host BF16 (`outlier_k.txt`, `down_wt.bf16`), zeroing them on NPU. Fused FFNs lack a host boundary and depend on fitted ranges and two-plane inputs, so keep an unfused reference on outlier-heavy layers ([`dense.rs`](https://github.com/XylolabsInc/dx-open-runtime/blob/496a7ac46b430df06659bcd5dbdeb5c6dc9dc0e3/runtime/crates/dx-llm/src/dense.rs#L12-L27), [BENCHMARKS.md](../BENCHMARKS.md#linear-chains-in-one-graph)).
+Standalone dense down projections move top-`k` scaled channels to host BF16 (`outlier_k.txt`, `down_wt.bf16`), zeroing them on NPU. Fused FFNs lack a host boundary and depend on fitted ranges and two-plane inputs, so keep an unfused reference on outlier-heavy layers ([`dense.rs`](https://github.com/XylolabsInc/dx-open-runtime/blob/main/runtime/crates/dx-llm/src/dense.rs), [BENCHMARKS.md](../BENCHMARKS.md#linear-chains-in-one-graph)).
 
 ## Multi-layer decode, chain, and prefill emitters
 
@@ -59,13 +62,15 @@ These subcommands emit native SRAM RMSNorm and multi-layer fused decode/prefill 
 
 | Emitter | Graph scope | Silicon parity status |
 | --- | --- | --- |
-| `dxcc rmsnorm` | Standalone SRAM RMSNorm (`--fast-rsqrt` optional) | No per-graph parity record (`m1a_check` + host command replay) |
-| `dxcc mega` (incl. `fused_head`, `split-a`/`split-b`) | Attention `o_proj`, residuals, RMSNorm, SwiGLU FFN, optional next QKV or LM head | No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published |
-| `dxcc conv-mega` | 4-tap or pre-summed 1-tap ShortConv, residuals, RMSNorm, SwiGLU FFN, optional next projection | No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published |
-| `dxcc lfm-chain` (incl. `fused_head`) | Optional attention post-block + K consecutive ShortConv+FFN blocks + next projection or LM head | No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published |
-| `dxcc gemma4-mega` | Gemma 4 post-attention `o_proj`, GeLU FFN, PLE gate/up, next QKV or final RMSNorm | No per-graph parity record (`m1a_check` + host command replay) |
-| `dxcc shortconv2` | ShortConv with host-summed past taps returning output + current `B * x_in` | No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published |
-| `dxcc ffn2 --prefill-seq S` | Batched `[1, D, 1, S]` fused FFN (`S <= 128`, or `S <= 64` with `--two-plane-down`) | No per-graph parity record (`m1a_check` + host command replay) |
+| `dxcc rmsnorm` | Standalone SRAM RMSNorm (`--fast-rsqrt` optional) | Host check and command replay only |
+| `dxcc mega` (incl. `fused_head`, `split-a`/`split-b`) | Attention `o_proj`, residuals, RMSNorm, SwiGLU FFN, optional next QKV or LM head | End-to-end LFM3 chain* |
+| `dxcc conv-mega` | 4-tap or pre-summed 1-tap ShortConv, residuals, RMSNorm, SwiGLU FFN, optional next projection | End-to-end LFM3 chain* |
+| `dxcc lfm-chain` (incl. `fused_head`) | Optional attention post-block + K consecutive ShortConv+FFN blocks + next projection or LM head | End-to-end LFM3 chain* |
+| `dxcc gemma4-mega` | Gemma 4 post-attention `o_proj`, GeLU FFN, PLE gate/up, next QKV or final RMSNorm | Host check and command replay only |
+| `dxcc shortconv2` | ShortConv with host-summed past taps returning output + current `B * x_in` | End-to-end LFM3 chain* |
+| `dxcc ffn2 --prefill-seq S` | Batched `[1, D, 1, S]` fused FFN (`S <= 128`, or `S <= 64` with `--two-plane-down`) | Host check and command replay only |
+
+\* No isolated per-graph parity record; exercised end to end in the published LFM3 `lfm-chain` run (WikiText-2 KL 0.0315, 22.27 tokens per second).
 
 Three opt-in CLI flags alter the emitted command stream (all default to off; see [FORMAT.md](../FORMAT.md#4b-graphs-of-several-layers)):
 
