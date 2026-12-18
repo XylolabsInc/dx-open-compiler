@@ -21,10 +21,12 @@ Put the binary on `PATH` or prefix each subcommand with `cargo run -p dxcc-sim -
 
 Word offsets and command indices are zero-based. `coverage` prints command counts, the word offsets read or enforced per command form, and fetched tile widths. Every command checks the stream index, XOR at word 237, and zero reserved words 238 and 239; unknown command forms, unexpected nonzero words, unsupported descriptors, and invalid memory or tensor layouts fail with the offending index or field.
 
+Per command, [`execute.rs`](../crates/dxcc-sim/src/execute.rs) executes in a fixed functional order: store older results, load operands, fetch weights and prefixes, then compute; for dual-PE `Image` and `Dot` operations, both slots read their operands before either slot commits its result to SRAM. This ordering is an emulator assumption, not an established hardware pipeline order.
+
 | Command | Supported forms and fields |
 | --- | --- |
 | `0x820` FP32 to INT8 | Clamp and affine constants (14 to 21), conversion dimensions (83 to 119), FP32 `INPUT` or `OUTPUT` loads (134 to 138), blocked INT8 results, and elementwise quantizers (op word 13, second operand 126 to 129, table 24 to 70). |
-| `0x2008` FP32 MAC | INT8 weights (130 to 133, 215 to 218), 2-, 4-, 6-, and 8-bit full groups, 8-bit partial output groups, and shared or repeated weight tiles. Covers row linears, 1x1 and 3x3 dense conv, 3x3 depthwise conv, and INT8 dequantization (words 17 to 18). |
+| `0x2008` Integer dot product (FP32 output) | INT8 weights (130 to 133, 215 to 218), 2-, 4-, 6-, and 8-bit full groups, 8-bit partial output groups, and shared or repeated weight tiles. Covers row linears, 1x1 and 3x3 dense conv, 3x3 depthwise conv, and weightless INT8 dequantization (words 17 to 18). |
 | `0x808` INT8 compute | Conv requantization, clamps, 16-segment activations, and residual add before or after activation. Uses conv dimensions, padding, and stride (94 to 101), separate PE1 scale loads (150 to 155), and residual operand/scale (21, 120, 126 to 129, plus PE1 mirrors). |
 | `0x808` image ops | Max and Q24 average pooling, global average fused into INT8 conv, one-pixel INT8 requantization, and nearest 2x upsampling (pooling fields 10 to 12, image dimensions 94 to 101). |
 | `0x2020` FP32 elementwise | Scale, add, multiply, activation table, and compact copy, including per-channel FP32 weight constants and direct FP32 `INPUT` reads. |
@@ -39,7 +41,7 @@ Unsupported forms: `FORMATTED` and raw INT8 graph inputs, multi-I/O and CPU subg
 
 ## Accuracy
 
-With `t15` truncating FP32 to 15 mantissa bits and `R` rounding once to 15 bits (ties to even), input quantization computes `clamp(round_half_even(R(R(t15(x) * INV) + OFF)), -128, 127)`, the MAC accumulates signed INT8 products as integers, and FP32 requantization computes `R(R(t15(S) * R(acc)) + t15(B))` ([FORMAT.md section 4d](../FORMAT.md#4d-convolutional-graphs)).
+With `t15` truncating FP32 to 15 mantissa bits and `R` rounding once to 15 bits (ties to even), input quantization computes `clamp(round_half_even(R(R(t15(x) * INV) + OFF)), -128, 127)`. The dot product accumulates signed INT8 products using `i64` accumulators in [`execute.rs`](../crates/dxcc-sim/src/execute.rs) (hardware accumulator width is unresolved), then applies FP32 requantization `R(R(t15(S) * R(acc)) + t15(B))` before storing FP32 or INT8 results ([FORMAT.md section 4d](../FORMAT.md#4d-convolutional-graphs)).
 
 | Path | Accuracy | Evidence |
 | --- | --- | --- |
@@ -54,12 +56,12 @@ Run the suite with `cargo test -p dxcc-sim`, or generate the probe kit with `car
 
 ## Approximate latency
 
-`time` estimates single-core serial NPU time and host/DMA overhead from command counts, weight and prefix DMA bytes, fetched pre-packing INT8 weight counts, padded MACs, and aligned host I/O ([packed timings](../FORMAT.md#3a-packed-weights), [BENCHMARKS.md](../BENCHMARKS.md)). The NPU fit uses the single-core projection and FFN timings (with the 128-row gate/up and down pair as one aggregate constraint); the host/DMA fit uses single-call fused overhead and the median overhead of 48 serial vision stages (786 calls and total I/O bytes).
+`time` estimates single-core serial NPU time and host/DMA overhead from command counts, weight and prefix DMA bytes, fetched pre-packing INT8 weight counts, padded MACs, and aligned host I/O ([`latency.rs`](../crates/dxcc-sim/src/latency.rs), [packed timings](../FORMAT.md#3a-packed-weights), [BENCHMARKS.md](../BENCHMARKS.md)). `Graph::work()` also computes `device_tensor_bytes` (device load and store tensor traffic), but `approximate_latency()` does not use `device_tensor_bytes` in the fit. The NPU fit uses the single-core projection and FFN timings (with the 128-row gate/up and down pair as one aggregate constraint); the host/DMA fit uses single-call fused overhead and the median overhead of 48 serial vision stages (786 calls and total I/O bytes).
 
 - NPU (µs): `115.885 + 4.861 * commands + 8.097 * weight_and_prefix_MB + 3.870 * M_fetched_weights + 0.554 * M_padded_MACs`
 - Host/DMA (µs): `74.168` per submission `+ 0.356` per decimal kB of aligned host I/O
 
-Small graphs and other host/controller setups are extrapolations; queueing, multi-core overlap, thermal throttling, host preprocessing, and device recovery are outside the model.
+This regression provides no pipeline model, per-unit cycle schedule, or stall counters. Since DX-M1 firmware 2.5.0, firmware-reported `inf_time` includes PPCPU time (`dx_fw` release notes). Small graphs and other host/controller setups are extrapolations; queueing, multi-core overlap, thermal throttling, host preprocessing, and device recovery are outside the model.
 
 | Approximate holdout | Measured | Estimate | Absolute error |
 | --- | ---: | ---: | ---: |

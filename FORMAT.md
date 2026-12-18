@@ -288,7 +288,7 @@ Special ops & SRAM residency:
   2. Fused 1x1 -> 3x3 row passes through `<= 2` banks/PE (words 103 and 188 input offsets; MobileNetV2 112 x 112 expansion + stride-2 dw in 4 pass pairs).
   3. Resident converted RGB rows in SRAM (word 125 bit 2, word 189 PE1 offset, class `0` boundary copies, words 103 and 188 formatter offsets).
 - Host cuts (`--outputs`, `--host-in`, `--host-out`, used for YOLO11n attention): `g0` exports packed FP32 `[1, words]` at `OUTPUT` 0; `g1` reads `UINT8 PRE_FORMATTER` (`codes + 128`) via `u - 128`; silicon bit-exact.
-- Coverage vs DX-COM: 198/254 small CNN graphs and 71/109 single layers match word for word aside from placement/constants (diffs: 10 odd-row 80 to 144 ch 1-PE vs 4/3 split, 4 1000-way whole-group vs prefetch, 1 leaky ReLU table, unlowered 5x5/7x7 dw, GAP outputs, RGB oracle gaps).
+- Coverage vs DX-COM (by evidence grade): 449/450 linear (`dxcom_refs.py`, decoded-tensor re-emit) and 74/78 single conv exact command bytes; 198/254 small CNN probe graphs (excluding the 25 3-channel stems of the 279-case `cnn_refs.py` set) and 71/109 broader `vision_refs.py` single layers match word for word under masked comparison modulo placement and constants (diffs: 10 odd-row 80 to 144 ch 1-PE vs 4/3 split, 4 1000-way whole-group vs prefetch, 1 leaky ReLU table, unlowered 5x5/7x7 dw, GAP outputs, RGB oracle gaps). Bitwise silicon output parity and tolerance metrics are tracked separately ([docs/validation.md](docs/validation.md)).
 
 ## 5. Quantization constants
 
