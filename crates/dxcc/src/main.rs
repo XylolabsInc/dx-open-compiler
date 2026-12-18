@@ -420,6 +420,9 @@ enum Cmd {
         /// Pack each tile where it is: the fetches shrink, the weight section keeps its size
         #[arg(long)]
         in_place: bool,
+        /// Also relocate non-tile raw prefetches (e.g., RMSNorm gamma loads in mega/sconv) during compaction
+        #[arg(long)]
+        compact_prefetch: bool,
         /// Write the INT8 form of a packed file instead
         #[arg(long)]
         unpack: bool,
@@ -1338,14 +1341,14 @@ fn main() -> Result<()> {
                 g.weight.len()
             );
         }
-        Cmd::Pack { input, output, bits, in_place, unpack, report } => {
+        Cmd::Pack { input, output, bits, in_place, compact_prefetch, unpack, report } => {
             let mut d = Dxnn::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let reps = if unpack {
                 let n = dxcc::unpack_file(&mut d)?;
                 println!("{}: {n} commands back to INT8", output.display());
                 Vec::new()
             } else {
-                dxcc::pack_file(&mut d, &dxcc::parse_widths(&bits)?, !in_place)?
+                dxcc::pack_file_with_prefetch(&mut d, &dxcc::parse_widths(&bits)?, !in_place, compact_prefetch)?
             };
             let issues = validate(&d)?;
             if !issues.is_empty() {

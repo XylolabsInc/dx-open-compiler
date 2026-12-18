@@ -221,12 +221,18 @@ fn replace_weight(d: &mut Dxnn, rmap_path: &[String], rmap: Vec<u8>, weight: Vec
 /// Stores the weights of every NPU graph of `d` packed (see [`m1a_pack::pack`]): command
 /// streams, weight sections and rmap_info sizes; the container header follows when it is written.
 pub fn pack_file(d: &mut Dxnn, widths: &Widths, compact: bool) -> Result<Vec<(String, Report)>> {
+    pack_file_with_prefetch(d, widths, compact, false)
+}
+
+/// Like [`pack_file`], with `compact_prefetch` enabling verbatim relocation of non-tile raw
+/// prefetches (e.g., RMSNorm gamma loads in `mega` / `sconv` graphs) when compacting weights.
+pub fn pack_file_with_prefetch(d: &mut Dxnn, widths: &Widths, compact: bool, compact_prefetch: bool) -> Result<Vec<(String, Report)>> {
     let mut out = Vec::new();
     for p in graphs(d) {
         let path: Vec<&str> = p.iter().map(String::as_str).collect();
         let mut cmds = dxcc_command::decode(d.section(&path).context("rmap")?)?;
         let weight = d.section(&sibling(&p, "weight")).context("weight section")?.to_vec();
-        let (w, rep) = m1a_pack::pack(&mut cmds, &weight, widths, compact).with_context(|| p.join("/"))?;
+        let (w, rep) = m1a_pack::pack_with_prefetch(&mut cmds, &weight, widths, compact, compact_prefetch).with_context(|| p.join("/"))?;
         replace_weight(d, &p, dxcc_command::encode(&mut cmds, true), w)?;
         out.push((p[..p.len() - 1].join("/"), rep));
     }
