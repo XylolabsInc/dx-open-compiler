@@ -347,14 +347,16 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 }
             }
         }
-        // scale and bias loads: segments of `seg` 64-byte units, `stride` apart
-        if c.get(144) != 0 {
-            let seg = u64::from(c.low(144) & 0x3FFF);
-            let count = u64::from(c.get(145) >> 24) / 0x11;
-            let stride = u64::from(c.get(145) & 0xFFF);
-            let extent = count.saturating_sub(1) * stride + seg;
-            k.dram("scale load", Region::Weight, c.get(146), extent);
-            k.dram("bias load", Region::Weight, c.get(148), extent);
+        // scale and bias loads (PE0 at 144..150, PE1 at 150..156): segments of `seg` 64-byte units, `stride` apart
+        for (pe, base) in [144usize, 150].into_iter().enumerate() {
+            if c.get(base) != 0 {
+                let seg = u64::from(c.low(base) & 0x3FFF);
+                let count = u64::from(c.get(base + 1) >> 24) / 0x11;
+                let stride = u64::from(c.get(base + 1) & 0xFFF);
+                let extent = count.saturating_sub(1) * stride + seg;
+                k.dram(if pe == 0 { "scale load" } else { "PE1 scale load" }, Region::Weight, c.get(base + 2), extent);
+                k.dram(if pe == 0 { "bias load" } else { "PE1 bias load" }, Region::Weight, c.get(base + 4), extent);
+            }
         }
     }
     k.issues

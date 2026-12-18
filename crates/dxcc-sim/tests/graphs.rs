@@ -464,3 +464,192 @@ fn rejects_unrecorded_compact_ops_ffn() {
     let dxnn = support::container(&g, &[1, d], &[1, d], "Gemm", &Profile::own());
     assert!(Graph::from_dxnn(&dxnn).is_err(), "dxcc-sim must reject unrecorded compact 0x8080/scaled-binary commands");
 }
+
+#[test]
+fn compact_prefetch_relocates_shared_pe1_prefix_block_bit_exact() {
+    use dxcc_target::m1a::UNIT;
+    use dxcc_target::m1a_cnn::{CnnGraph, Conv, Image, Op, compile, emulate};
+    use dxcc_target::m1a_conv::ConvAct;
+    use dxcc_target::m1a_pack::{Width, Widths, pack_with_prefetch, unpack};
+
+    // Build a 3-layer CNN (c=n=128, odd h=3, w=8 so layers channel-split across PE0/PE1):
+    // layer 0 and layer 1 are 2-PE INT8-output convs (8-bit weights; layer 1 has pe1_own_scales = true
+    // emitting word 144 for PE0 ch 0..64 and word 150 for PE1 ch 64..128 from one shared contiguous
+    // scale/bias block with distinct per-channel values), and layer 2 is CLS_LINEAR (FP32 output)
+    // on a 6-bit grid so packing shrinks layer 2's tiles.
+    let (c, h, w) = (128usize, 3usize, 8usize);
+    let img = Image { c, h, w, scale: 0.125, zp: 0.0, ..Image::default() };
+    let images = vec![img.clone(), img.clone(), img.clone(), Image { fp32: true, ..img }];
+    let q0_src = support::Linear::new(c, c, 11, 8, support::zero_exact());
+    let q1_src = support::Linear::new(c, c, 23, 8, support::zero_exact());
+    let q2_src = support::Linear::new(c, c, 37, 6, support::zero_exact());
+    // Distinct per-channel scales and biases across PE0 (0..64) and PE1 (64..128) so stale PE1 offsets corrupt output.
+    let s1: Vec<f32> = (0..c).map(|i| (1.0 + 0.03 * (i as f32)) / 2048.0).collect();
+    let b1: Vec<f32> = (0..c).map(|i| ((i as f32 * 1.7).sin()) * 6.0).collect();
+    let ops = vec![
+        Op::Conv(Box::new(Conv {
+            x: 0,
+            y: 1,
+            spec: ConvSpec { c, n: c, h, w, k: 1, s: 1, depthwise: false },
+            q: q0_src.q,
+            scale: vec![1.0 / 2048.0; c],
+            bias: vec![0.0; c],
+            act: ConvAct::None,
+            residual: None,
+            post_add: false,
+            int8_out: true,
+            gap: false,
+        })),
+        Op::Conv(Box::new(Conv {
+            x: 1,
+            y: 2,
+            spec: ConvSpec { c, n: c, h, w, k: 1, s: 1, depthwise: false },
+            q: q1_src.q,
+            scale: s1,
+            bias: b1,
+            act: ConvAct::None,
+            residual: None,
+            post_add: false,
+            int8_out: true,
+            gap: false,
+        })),
+        Op::Conv(Box::new(Conv {
+            x: 2,
+            y: 3,
+            spec: ConvSpec { c, n: c, h, w, k: 1, s: 1, depthwise: false },
+            q: q2_src.q,
+            scale: q2_src.s,
+            bias: q2_src.b,
+            act: ConvAct::None,
+            residual: None,
+            post_add: false,
+            int8_out: false,
+            gap: false,
+        })),
+    ];
+    let cnn =
+        CnnGraph { inv: 26.0, off: 0.0, images, ops, rgb: false, bytes_in: false, im2col: None, resident: false, outputs: Vec::new() };
+    let g = compile(&cnn).unwrap();
+    let orig_cmds = dxcc_command::decode(&g.rmap).unwrap();
+    // Locate layer 1 (last command with both PE0 word 144 and PE1 word 150 scale/bias loads).
+    let pe1_cmd_idx = orig_cmds
+        .iter()
+        .rposition(|cmd| cmd.get(144) != 0 && cmd.get(150) != 0 && cmd.get(152) > cmd.get(146))
+        .expect("layer 1 must emit both PE0 (144) and PE1 (150) scale/bias loads");
+
+    // Rearrange WEIGHT as: [original prefixes] [layer 2 W6 tiles (CLS_LINEAR)]
+    // [layer 1 shared PE0+PE1 scale+bias block] [layer 0 & layer 1 W8 tiles].
+    // When layer 2 shrinks (W6), layer 1's shared block must relocate and PE0 (146, 148)
+    // plus PE1 (152, 154) must all move with it.
+    let l1_cmd = &orig_cmds[pe1_cmd_idx];
+    let seg0 = (l1_cmd.low(144) & 0x3FFF) as usize * UNIT;
+    let seg1 = (l1_cmd.low(150) & 0x3FFF) as usize * UNIT;
+    let s0_off = l1_cmd.get(146) as usize * UNIT;
+    let s1_off = l1_cmd.get(152) as usize * UNIT;
+    let b0_off = l1_cmd.get(148) as usize * UNIT;
+    let b1_off = l1_cmd.get(154) as usize * UNIT;
+    assert_eq!(s1_off, s0_off + seg0, "PE0 and PE1 scales must be contiguous in shared block");
+    assert_eq!(b1_off, b0_off + seg0, "PE0 and PE1 biases must be contiguous in shared block");
+
+    let mut inter_cmds = orig_cmds.clone();
+    let orig_tiles = dxcc_target::m1a_pack::tiles(&orig_cmds);
+    let first_tile = orig_tiles.iter().map(|t| t.src).min().unwrap();
+    let mut inter_w = g.weight[..first_tile].to_vec();
+    let mut set_tile = |t: &dxcc_target::m1a_pack::Tile, buf: &mut Vec<u8>| {
+        let dst = buf.len();
+        buf.extend_from_slice(&g.weight[t.src..t.src + t.len]);
+        let word = if t.pe == 0 { 132 } else { 217 };
+        inter_cmds[t.cmd].set(word, (dst / UNIT) as u32);
+    };
+    // Place layer 2 (CLS_LINEAR, cmd > pe1_cmd_idx) tiles first so their W6 shrinkage moves later blocks.
+    let l2_tiles: Vec<_> = orig_tiles.iter().filter(|t| t.cmd > pe1_cmd_idx).collect();
+    assert!(!l2_tiles.is_empty(), "layer 2 must fetch weight tiles");
+    for t in &l2_tiles {
+        set_tile(t, &mut inter_w);
+    }
+    // Place layer 1's shared PE0+PE1 scale+bias block immediately after layer 2's tiles.
+    let shared_base = inter_w.len();
+    assert!(shared_base > first_tile);
+    inter_w.extend_from_slice(&g.weight[s0_off..s1_off + seg1]);
+    let shared_bias = inter_w.len();
+    inter_w.extend_from_slice(&g.weight[b0_off..b1_off + seg1]);
+    // Place layer 0 & layer 1 (W8) tiles after the shared block.
+    for t in orig_tiles.iter().filter(|t| t.cmd <= pe1_cmd_idx) {
+        set_tile(t, &mut inter_w);
+    }
+    inter_cmds[pe1_cmd_idx].set(146, (shared_base / UNIT) as u32);
+    inter_cmds[pe1_cmd_idx].set(152, ((shared_base + seg0) / UNIT) as u32);
+    inter_cmds[pe1_cmd_idx].set(148, (shared_bias / UNIT) as u32);
+    inter_cmds[pe1_cmd_idx].set(154, ((shared_bias + seg0) / UNIT) as u32);
+    for cmd in &mut inter_cmds {
+        cmd.seal();
+    }
+
+    let build_dxnn = |cmds: &[Command], weight: &[u8]| -> Dxnn {
+        let mut c_enc = cmds.to_vec();
+        let rmap = dxcc_command::encode(&mut c_enc, true);
+        let mut mem = g.memory.clone();
+        for m in &mut mem {
+            if m.name == "RMAP" {
+                m.size = rmap.len();
+            } else if m.name == "WEIGHT" {
+                m.size = weight.len();
+            }
+        }
+        let ng = NpuGraph {
+            rmap,
+            weight: weight.to_vec(),
+            memory: mem,
+            layers: g.layers,
+            commands: cmds.len(),
+            input: g.input.clone(),
+            output: g.output.clone(),
+            own_lowering: None,
+        };
+        let mut d = support::container(&ng, &[1, c, h, w], &[1, c, h, w], "Conv", &Profile::own());
+        Dxnn::from_bytes(&d.to_bytes()).unwrap()
+    };
+
+    let int8_dxnn = build_dxnn(&inter_cmds, &inter_w);
+    assert_eq!(compiler_issues(&int8_dxnn), Vec::<String>::new());
+    let input: Vec<f32> = (0..c * h * w).map(|j| ((j * 97 % 139) as f32 - 69.5) / 47.0).collect();
+    let want = emulate(&cnn, &input).unwrap();
+    let y_int8 = Graph::from_dxnn(&int8_dxnn).unwrap().run(&input).unwrap();
+    assert_eq!(y_int8.len(), want.len());
+    for (j, (a, b)) in y_int8.iter().zip(&want).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "interleaved int8 mismatch at {j}");
+    }
+
+    // Compare flag-off in-place pack vs compacted pack (both compact_prefetch=false and true).
+    let mut off_cmds = inter_cmds.clone();
+    let (off_w, off_rep) = pack_with_prefetch(&mut off_cmds, &inter_w, &Widths::all(Width::Auto), false, false).unwrap();
+    assert!(!off_rep.compacted);
+    let off_dxnn = build_dxnn(&off_cmds, &off_w);
+    assert_eq!(compiler_issues(&off_dxnn), Vec::<String>::new());
+    let y_off = Graph::from_dxnn(&off_dxnn).unwrap().run(&input).unwrap();
+
+    for compact_prefetch in [false, true] {
+        let mut on_cmds = inter_cmds.clone();
+        let (on_w, on_rep) = pack_with_prefetch(&mut on_cmds, &inter_w, &Widths::all(Width::Auto), true, compact_prefetch).unwrap();
+        assert!(on_rep.compacted && on_rep.moved_blocks >= 1, "compact_prefetch={compact_prefetch}: {on_rep:?}");
+        assert!(on_w.len() < off_w.len(), "WEIGHT did not shrink: {} vs {}", on_w.len(), off_w.len());
+        // Both PE0 (146, 148) and PE1 (152, 154) sources must have moved earlier with the shared block.
+        for word in [146usize, 148, 152, 154] {
+            assert!(
+                on_cmds[pe1_cmd_idx].get(word) < inter_cmds[pe1_cmd_idx].get(word),
+                "word {word} did not relocate (compact_prefetch={compact_prefetch})"
+            );
+        }
+        let on_dxnn = build_dxnn(&on_cmds, &on_w);
+        assert_eq!(compiler_issues(&on_dxnn), Vec::<String>::new());
+        let y_on = Graph::from_dxnn(&on_dxnn).unwrap().run(&input).unwrap();
+        assert_eq!(y_on.len(), y_off.len());
+        for (j, (a, b)) in y_on.iter().zip(&y_off).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "compact_prefetch={compact_prefetch} mismatch vs flag-off at {j}");
+        }
+        // Unpack restores the exact INT8 commands and WEIGHT bytes.
+        let (back_w, count) = unpack(&mut on_cmds, &on_w).unwrap();
+        assert!(count > 0);
+        assert_eq!((back_w, on_cmds), (inter_w.clone(), inter_cmds.clone()));
+    }
+}

@@ -21,9 +21,8 @@ use std::collections::BTreeMap;
 
 /// Descriptor class of a weight fetch (words 130 and 215).
 const FETCH: u32 = 0x4001;
-/// Scale and bias load (first word), and the words holding the scale and bias sources.
-const PREFIX_LOAD: usize = 144;
-const PREFIX_WORDS: [usize; 2] = [146, 148];
+/// Scale and bias loads (first word of PE0 and PE1 descriptors); sources live at +2 (scale) and +4 (bias).
+const PREFIX_LOADS: [usize; 2] = [144, 150];
 
 /// Words of one PE's weight fetch: descriptor, tile outputs (low half), input rows (high half),
 /// length, source, and the control word carrying the width.
@@ -134,6 +133,42 @@ pub struct Tile {
     pub ok: bool,
 }
 
+/// Non-tile weight fetch with equal length halves and no prefix load (such as an RMSNorm gamma or
+/// constant prefetch): stays INT8, and can relocate verbatim when `compact_prefetch` is set.
+fn is_movable_raw(c: &Command, t: &Tile) -> bool {
+    let s = &SLOTS[t.pe];
+    let (hi, lo) = (c.high(s.len) as usize, c.low(s.len) as usize);
+    !t.ok && hi == lo && hi > 0 && PREFIX_LOADS.iter().all(|&base| c.get(base) == 0)
+}
+
+/// Every scale and bias load from both PE0 (words 144..150) and PE1 (words 150..156) descriptors:
+/// `(cmd, word, start_byte, span_bytes)`. Returns `None` if an active descriptor has a layout whose
+/// byte extent cannot be safely verified for relocation.
+fn prefix_refs(cmds: &[Command]) -> Option<Vec<(usize, usize, usize, usize)>> {
+    let mut refs = Vec::new();
+    for (i, c) in cmds.iter().enumerate() {
+        for base in PREFIX_LOADS {
+            if c.get(base) == 0 {
+                continue;
+            }
+            let seg = (c.low(base) & 0x3FFF) as usize;
+            let desc = c.get(base + 1);
+            let tag = (desc >> 24) as usize;
+            let stride = (desc & 0xFFF) as usize;
+            let hi_stride = ((desc >> 12) & 0xFFF) as usize;
+            if seg == 0 || tag == 0 || !tag.is_multiple_of(0x11) || hi_stride != stride || stride < seg {
+                return None;
+            }
+            let count = tag / 0x11;
+            let extent = (count - 1).checked_mul(stride)?.checked_add(seg)?.checked_mul(UNIT)?;
+            for w in [base + 2, base + 4] {
+                refs.push((i, w, c.get(w) as usize * UNIT, extent));
+            }
+        }
+    }
+    Some(refs)
+}
+
 /// Every weight fetch of a command stream, in command order.
 pub fn tiles(cmds: &[Command]) -> Vec<Tile> {
     let mut out = Vec::new();
@@ -215,17 +250,19 @@ fn invalid<T>(msg: String) -> Result<T, TargetError> {
 
 /// Writes `data[i]`, the new bytes of `tiles[i]`, into a new weight section and points the tile
 /// sources at them. With `compact`, the tiles follow each other from the first tile on, in source
-/// order, and the blocks between them move along when a prefix word (146 scales, 148 biases)
-/// names their start; those words follow. Data between tiles that no prefix word names, or a tile
-/// this module does not understand, keeps every tile in place: shorter data leaves zeros behind,
-/// longer data must fit before the next tile in zeros. Returns the section, whether the tiles were
-/// moved together, and the number of blocks moved.
+/// order, and the blocks between them move along when a PE0 (146/148) or PE1 (152/154) prefix word
+/// names their start and every loaded prefix span stays within its block; those words follow. Data
+/// between tiles that no prefix word names, or a tile this module does not understand, keeps every
+/// tile in place: shorter data leaves zeros behind, longer data must fit before the next tile in
+/// zeros. Returns the section, whether the tiles were moved together, and the number of blocks
+/// moved.
 fn relayout(
     cmds: &mut [Command],
     weight: &[u8],
     tiles: &[Tile],
     data: &[Vec<u8>],
     compact: bool,
+    compact_prefetch: bool,
 ) -> Result<(Vec<u8>, bool, usize), TargetError> {
     let mut order: Vec<usize> = (0..tiles.len()).collect();
     order.sort_by_key(|&i| (tiles[i].src, tiles[i].cmd, tiles[i].pe));
@@ -241,12 +278,7 @@ fn relayout(
         }
     }
     let first = tiles[order[0]].src;
-    let refs: Vec<(usize, usize, usize)> = cmds
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.get(PREFIX_LOAD) != 0)
-        .flat_map(|(i, c)| PREFIX_WORDS.iter().filter(|&&w| c.get(w) != 0).map(move |&w| (i, w, c.get(w) as usize * UNIT)))
-        .collect();
+    let refs = prefix_refs(cmds);
     // blocks after the first tile that are not tiles
     let mut gaps = Vec::new();
     let mut cur = first;
@@ -256,8 +288,18 @@ fn relayout(
         }
         cur = cur.max(a1);
     }
-    let movable = gaps.iter().all(|&(g0, g1)| refs.iter().filter(|r| (g0..g1).contains(&r.2)).map(|r| r.2).min() == Some(g0));
-    let moved_together = compact && movable && tiles.iter().all(|t| t.ok);
+    let movable = refs.as_ref().is_some_and(|refs| {
+        let spans_ok = refs.iter().all(|&(_, _, start, span)| {
+            start
+                .checked_add(span)
+                .is_some_and(|end| end <= weight.len() && (end <= first || gaps.iter().any(|&(g0, g1)| g0 <= start && end <= g1)))
+        });
+        let gaps_named = gaps.iter().all(|&(g0, g1)| refs.iter().filter(|r| (g0..g1).contains(&r.2)).map(|r| r.2).min() == Some(g0));
+        spans_ok && gaps_named
+    });
+    let tiles_movable =
+        tiles.iter().zip(data).all(|(t, d)| t.ok || (compact_prefetch && is_movable_raw(&cmds[t.cmd], t) && d.len() == t.len));
+    let moved_together = compact && movable && tiles_movable;
     let mut out;
     let mut moved: Vec<(usize, usize, usize)> = Vec::new();
     if moved_together {
@@ -295,9 +337,11 @@ fn relayout(
             out[t.src + d.len()..t.src + t.len.max(d.len())].fill(0);
         }
     }
-    for &(i, w, v) in &refs {
-        if let Some(&(g0, _, to)) = moved.iter().find(|&&(g0, g1, _)| (g0..g1).contains(&v)) {
-            cmds[i].set(w, ((to + v - g0) / UNIT) as u32);
+    if let Some(refs) = &refs {
+        for &(i, w, v, _) in refs {
+            if let Some(&(g0, _, to)) = moved.iter().find(|&&(g0, g1, _)| (g0..g1).contains(&v)) {
+                cmds[i].set(w, ((to + v - g0) / UNIT) as u32);
+            }
         }
     }
     Ok((out, moved_together, moved.len()))
@@ -308,6 +352,18 @@ fn relayout(
 /// lengths set and every checksum recomputed. With `compact` the tiles move together and the
 /// returned weight section is shorter (see [`relayout`] for when they stay in place).
 pub fn pack(cmds: &mut [Command], weight: &[u8], widths: &Widths, compact: bool) -> Result<(Vec<u8>, Report), TargetError> {
+    pack_with_prefetch(cmds, weight, widths, compact, false)
+}
+
+/// Like [`pack`], with `compact_prefetch` allowing verbatim relocation of non-tile raw prefetches
+/// (such as RMSNorm gamma loads in fused `mega` / `sconv` graphs) during weight-section compaction.
+pub fn pack_with_prefetch(
+    cmds: &mut [Command],
+    weight: &[u8],
+    widths: &Widths,
+    compact: bool,
+    compact_prefetch: bool,
+) -> Result<(Vec<u8>, Report), TargetError> {
     widths.check()?;
     let ts = tiles(cmds);
     let mut rep = Report { weight_bytes: (weight.len(), weight.len()), ..Report::default() };
@@ -360,7 +416,7 @@ pub fn pack(cmds: &mut [Command], weight: &[u8], widths: &Widths, compact: bool)
         let b = bits_of[&t.cmd];
         data.push(if b == 8 { bytes.to_vec() } else { pack_rows(&bytes.iter().map(|&v| v as i8).collect::<Vec<_>>(), b) });
     }
-    let (out, compacted, moved) = relayout(cmds, weight, &ts, &data, compact)?;
+    let (out, compacted, moved) = relayout(cmds, weight, &ts, &data, compact, compact_prefetch)?;
     if compact && !compacted {
         rep.notes.push("data between the tiles that no prefix word names: packed in place".into());
     }
@@ -411,7 +467,7 @@ pub fn unpack(cmds: &mut [Command], weight: &[u8]) -> Result<(Vec<u8>, usize), T
             .ok_or_else(|| TargetError::Invalid(format!("command {}: weight fetch outside the section", t.cmd)))?;
         data.push(if p { unpack_rows(bytes, t.bits.unwrap()).into_iter().map(|v| v as u8).collect() } else { bytes.to_vec() });
     }
-    let (out, _, _) = relayout(cmds, weight, &ts, &data, true)?;
+    let (out, _, _) = relayout(cmds, weight, &ts, &data, true, true)?;
     let mut done: Vec<usize> = Vec::new();
     for ((t, d), &p) in ts.iter().zip(&data).zip(&packed) {
         if p {
@@ -550,7 +606,8 @@ mod tests {
         let mut c = cmds.clone();
         let (out, rep) = pack(&mut c, &weight, &w, true).unwrap();
         assert_eq!(rep.commands, vec![(first, 4)]);
-        assert!(m1a_check::check(&c, &regions(out.len())).is_empty());
+        let issues = m1a_check::check(&c, &regions(out.len()));
+        assert!(issues.is_empty(), "{issues:?}");
         assert_eq!(width(c[first].get(125)), Some(4));
         assert_eq!(width(c[last].get(125)), Some(8));
         // a layer at 6 bits with one command at 8
@@ -632,5 +689,79 @@ mod tests {
         }
         let (back, _) = unpack(&mut c, &w).unwrap();
         assert_eq!((back, c), (ng.weight, cmds));
+    }
+
+    #[test]
+    fn pe1_prefix_relocation_and_span_fallback() {
+        // Public Tile shape remains unchanged (no movable_raw field).
+        let _tile = Tile { cmd: 0, pe: 0, n: 64, k: 64, src: 0, len: 4096, bits: Some(8), ok: true };
+
+        // Build a 2-layer stream where layer 0 packs to 6 bits and layer 1 has both PE0 (144..150)
+        // and PE1 (150..156) prefix loads pointing into a shared block placed after layer 0's tile.
+        let (cmds0, w0, _) = graph(128, 128, 6, 1);
+        let t0 = tiles(&cmds0);
+        let t0_end = t0.iter().map(|t| t.src + t.len).max().unwrap();
+        let mut cmds = cmds0.clone();
+        let mut weight = w0[..t0_end].to_vec();
+        let block_start = weight.len();
+        // Shared block: PE0 scales (256B), PE1 scales (256B), PE0 biases (256B), PE1 biases (256B).
+        for byte in [0x11u8, 0x22, 0x33, 0x44] {
+            weight.extend_from_slice(&[byte; 4 * UNIT]);
+        }
+        let mut pe_cmd = Command::default();
+        let last_layer = cmds0.last().unwrap().high(2);
+        pe_cmd.set_halves(2, last_layer + 1, cmds0.len() as u32);
+        pe_cmd.set(120, 0x3F3F_3F3F);
+        pe_cmd.set(205, 0x3F3F_3F3F);
+        let seg = 4u32;
+        let head = ((0x2000 | (seg / 2)) << 16) | 0x4000 | ((seg & 1) << 15) | seg;
+        let desc = 0x1100_0000 | (seg << 12) | seg;
+        let u0 = (block_start / UNIT) as u32;
+        pe_cmd.set(144, head);
+        pe_cmd.set(145, desc);
+        pe_cmd.set(146, u0);
+        pe_cmd.set(147, 0x800_0000);
+        pe_cmd.set(148, u0 + 8);
+        pe_cmd.set(149, 0xC00_0000);
+        pe_cmd.set(150, head);
+        pe_cmd.set(151, desc);
+        pe_cmd.set(152, u0 + 4);
+        pe_cmd.set(153, 0x1000_0000);
+        pe_cmd.set(154, u0 + 12);
+        pe_cmd.set(155, 0x1400_0000);
+        pe_cmd.seal();
+        cmds.push(pe_cmd);
+
+        let mut c = cmds.clone();
+        let (out, rep) = pack_with_prefetch(&mut c, &weight, &Widths::all(Width::Auto), true, true).unwrap();
+        assert!(rep.compacted && rep.moved_blocks == 1 && out.len() < weight.len(), "{rep:?}");
+        let moved_pe = c.last().unwrap();
+        let shift = (weight.len() - out.len()) / UNIT;
+        assert!(shift > 0);
+        assert_eq!(moved_pe.get(146), u0 - shift as u32);
+        assert_eq!(moved_pe.get(152), u0 + 4 - shift as u32);
+        assert_eq!(moved_pe.get(148), u0 + 8 - shift as u32);
+        assert_eq!(moved_pe.get(154), u0 + 12 - shift as u32);
+        let issues = m1a_check::check(&c, &regions(out.len()));
+        assert!(issues.is_empty(), "{issues:?}");
+        let (back, _) = unpack(&mut c, &out).unwrap();
+        assert_eq!((&back, &c), (&weight, &cmds));
+
+        // Unrecognized PE1 descriptor tag must refuse compaction and fall back to in-place packing.
+        let mut bad_tag = cmds.clone();
+        bad_tag.last_mut().unwrap().set(151, 0x1300_0000 | (seg << 12) | seg);
+        bad_tag.last_mut().unwrap().seal();
+        let (out_bad, rep_bad) = pack_with_prefetch(&mut bad_tag, &weight, &Widths::all(Width::Auto), true, true).unwrap();
+        assert!(!rep_bad.compacted && out_bad.len() == weight.len());
+
+        // PE1 span extending past the weight section / straddling boundaries must fall back to in-place.
+        let mut bad_span = cmds.clone();
+        bad_span.last_mut().unwrap().set(154, (weight.len() / UNIT - 1) as u32);
+        bad_span.last_mut().unwrap().seal();
+        let (out_span, rep_span) = pack_with_prefetch(&mut bad_span, &weight, &Widths::all(Width::Auto), true, true).unwrap();
+        assert!(!rep_span.compacted && out_span.len() == weight.len());
+        // m1a_check also catches out-of-bounds PE1 prefix loads.
+        let pe1_issues = m1a_check::check(&bad_span, &regions(out_span.len()));
+        assert!(pe1_issues.iter().any(|s| s.contains("PE1 bias load")), "{pe1_issues:?}");
     }
 }
