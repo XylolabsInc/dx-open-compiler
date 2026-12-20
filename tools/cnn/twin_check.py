@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 """Compare DXNN command forms, allowing the two documented YOLO cut-graph substitutes.
 
 Usage: python3 tools/cnn/twin_check.py OURS.dxnn REFERENCE.dxnn [--expected-count N]

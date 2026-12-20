@@ -715,20 +715,20 @@ mod tests {
         pe_cmd.set(205, 0x3F3F_3F3F);
         let seg = 4u32;
         let head = ((0x2000 | (seg / 2)) << 16) | 0x4000 | ((seg & 1) << 15) | seg;
-        let desc = 0x1100_0000 | (seg << 12) | seg;
+        let desc = (0x11 << 24) | (seg << 12) | seg;
         let u0 = (block_start / UNIT) as u32;
         pe_cmd.set(144, head);
         pe_cmd.set(145, desc);
         pe_cmd.set(146, u0);
-        pe_cmd.set(147, 0x800_0000);
+        pe_cmd.set(147, 2 << 26); // PE0 scale
         pe_cmd.set(148, u0 + 8);
-        pe_cmd.set(149, 0xC00_0000);
+        pe_cmd.set(149, 3 << 26); // PE0 bias
         pe_cmd.set(150, head);
         pe_cmd.set(151, desc);
         pe_cmd.set(152, u0 + 4);
-        pe_cmd.set(153, 0x1000_0000);
+        pe_cmd.set(153, 4 << 26); // PE1 scale
         pe_cmd.set(154, u0 + 12);
-        pe_cmd.set(155, 0x1400_0000);
+        pe_cmd.set(155, 5 << 26); // PE1 bias
         pe_cmd.seal();
         cmds.push(pe_cmd);
 

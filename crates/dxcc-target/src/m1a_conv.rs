@@ -15,7 +15,10 @@
 //! Not yet: odd output rows with more outputs (a channel split) or a 1x1 kernel, other output
 //! widths below 64, 3-channel inputs, depthwise kernels, images large enough to need several passes.
 
-use crate::m1a::{BANK_BYTES, BANK_UNITS, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, SRAM_BANKS, banks, ceil_div};
+use crate::m1a::{
+    BANK_BYTES, BANK_UNITS, BIAS_OFFSET, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, SCALE_BASES, SRAM_BANKS, banks,
+    ceil_div, scale_descriptor,
+};
 use crate::{ConvData, ConvSpec, MemRegion, NpuGraph, TargetError, TensorLayout, Unpacked};
 use dxcc_command::{Command, encode};
 
@@ -996,11 +999,11 @@ fn scale_load(x: &mut Command, io: &ConvIo, at: usize, ch: u32, first: u32, mem:
             | (ch / 16)
             | if (ch / 16) % 2 == 1 && ch > 32 { 0x8000 } else { 0 },
     );
-    x.set(at + 1, 0x1100_0000 | ((ch / 16) << 12) | (ch / 16));
+    x.set(at + 1, scale_descriptor(1, ch / 16));
     x.set(at + 2, io.scale_src + first / 16);
     x.set(at + 3, mem);
     x.set(at + 4, io.bias_src + first / 16);
-    x.set(at + 5, mem + 0x400_0000);
+    x.set(at + 5, mem + BIAS_OFFSET);
 }
 
 /// PE1 requantizes through its own scale memories (INT8 result, two PEs, no addition) [R].
@@ -1013,9 +1016,9 @@ fn scale_loads(x: &mut Command, p: &ConvPlan, io: &ConvIo) {
     // under a channel split without its own memories PE1 reads PE0's, which holds every channel
     let shared = p.chan_split && !pe1_own_scales(p, io);
     let n0 = if shared { p.n16() } else { p.mem_n[0] };
-    scale_load(x, io, 144, n0 as u32, p.mem0[0] as u32, 0x800_0000);
+    scale_load(x, io, 144, n0 as u32, p.mem0[0] as u32, SCALE_BASES[0]);
     if pe1_own_scales(p, io) {
-        scale_load(x, io, 150, p.mem_n[1] as u32, p.mem0[1] as u32, 0x1000_0000);
+        scale_load(x, io, 150, p.mem_n[1] as u32, p.mem0[1] as u32, SCALE_BASES[1]);
     }
 }
 

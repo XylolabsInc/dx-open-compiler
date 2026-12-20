@@ -5,7 +5,8 @@ use std::cell::Cell;
 
 use dxcc_command::{CHECKSUM_WORD, Command, WORDS};
 use dxcc_target::m1a::{
-    BANK_BYTES, BANK_UNITS, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, SRAM_BANKS, UNIT,
+    BANK_BYTES, BANK_UNITS, BIAS_OFFSET, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, SCALE_BASES,
+    SRAM_BANKS, UNIT,
 };
 use dxcc_target::m1a_conv::CLS_CONV_INT8;
 use dxcc_target::{m1a_graph::Pwl, m1a_pack};
@@ -412,9 +413,9 @@ impl Words<'_> {
         self.ensure(word + 1, ((descriptors >> 12) & 0xfff) == stride && stride >= units, "unsupported scale/bias load stride")?;
         self.ensure(word, units > 0 && count * units * 16 <= PREFIX_CHANNELS, "scale/bias load exceeds scale memory")?;
         let mem = usize::from(word == 150);
-        let base = [0x800_0000, 0x1000_0000][mem];
+        let base = SCALE_BASES[mem] as usize;
         self.expect(word + 3, base)?;
-        self.expect(word + 5, base + 0x400_0000)?;
+        self.expect(word + 5, base + BIAS_OFFSET as usize)?;
         let (scale, bias) = (self.u(word + 2) * UNIT, self.u(word + 4) * UNIT);
         let size = ((count - 1) * stride + units) * UNIT;
         self.extent(word + 2, scale, size, self.limits.weights, "scale source")?;

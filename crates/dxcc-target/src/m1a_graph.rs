@@ -2557,7 +2557,7 @@ pub fn two_plane_short_conv_until(m: &TwoPlaneShortConv, stop: ConvStage) -> Res
 
 /// A decode layer between two host attention calls. Without o_proj the
 /// input consists of h1 alone. Without qkv_next return normalized or raw h2.
-/// No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published.
+/// Tested as part of the LFM3 `lfm-chain` run only. See `docs/llm-graphs.md`.
 pub struct MegaLayer<'a> {
     pub o_proj: Option<Projection<'a>>,
     pub one_plane_in: bool,
@@ -2738,7 +2738,7 @@ fn linear_wide(g: &mut GraphBuilder, x: Tensor, q: &[i8], s: &[f32], b: Option<&
 /// Fuse the final transformer layer with final RMSNorm and the full LM head (split across
 /// `<= 65472`-row chunks sharing one quantized activation vector in DRAM) so decode finishes
 /// directly with `[vocab_pad]` logits and zero host round-trip before the LM head.
-/// No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published.
+/// Tested as part of the LFM3 `lfm-chain` run only. See `docs/llm-graphs.md`.
 pub fn mega_head(m: &MegaLayer, head_gamma: &[f32], head: Projection) -> Result<NpuGraph, TargetError> {
     check_layer(&m.ffn, None)?;
     if m.qkv_next.is_some() {
@@ -2878,7 +2878,7 @@ fn mega_split_b(m: &MegaLayer, qkv: usize) -> Result<NpuGraph, TargetError> {
 
 /// One ShortConv token. The host supplies the contribution of previous
 /// taps and receives B * x_in for its next ring-buffer update.
-/// No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published.
+/// Tested as part of the LFM3 `lfm-chain` run only. See `docs/llm-graphs.md`.
 pub struct ShortConv2<'a> {
     pub in_proj: Projection<'a>,
     pub out_proj: Projection<'a>,
@@ -2949,7 +2949,7 @@ pub fn shortconv2_until(m: &ShortConv2, stop: ShortConvStage) -> Result<NpuGraph
 
 /// A ShortConv and its FFN. Input is `[h, oldest, middle, newest]` (or `[h, s_past]` when `taps == 1`).
 /// Output is `[next, h2, bx]`, `[final_norm(h2), bx]` or `[h2, bx]`.
-/// No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published.
+/// Tested as part of the LFM3 `lfm-chain` run only. See `docs/llm-graphs.md`.
 pub struct ConvMegaLayer<'a> {
     pub in_norm_gamma: &'a [f32],
     pub in_proj: Projection<'a>,
@@ -3183,7 +3183,7 @@ pub struct ChainNextProj<'a> {
 
 /// Multi-layer hybrid LFM super-graph fusing an optional leading attention post-block,
 /// zero or more consecutive ShortConv+FFN blocks, and an optional next projection or final RMSNorm.
-/// No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published.
+/// Tested as part of the LFM3 `lfm-chain` run only. See `docs/llm-graphs.md`.
 ///
 /// Flat FP32 input layout: `[att_in (Q if leading_attn), h_in (D), s_past_0 (D), ..., s_past_{K-1} (D)]`.
 /// Flat FP32 output layout: `[next_proj (N if next_proj), h_out (D, normalized if final_norm), bx_0 (D), ..., bx_{K-1} (D)]`.
@@ -3351,7 +3351,7 @@ pub fn lfm_chain(m: &LfmChain<'_>) -> Result<NpuGraph, TargetError> {
 }
 /// Fuse the final LFM chain with final RMSNorm and the full LM head.
 /// Output layout: `[vocab_pad]` logits followed by `convs.len() * d` ShortConv ring updates.
-/// No per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published.
+/// Tested as part of the LFM3 `lfm-chain` run only. See `docs/llm-graphs.md`.
 pub fn lfm_chain_head(m: &LfmChain, head_gamma: &[f32], head: Projection) -> Result<NpuGraph, TargetError> {
     if m.leading_attn.is_none() && m.convs.is_empty() {
         return Err(TargetError::Invalid("lfm_chain_head requires at least one block".into()));

@@ -10,9 +10,11 @@ DXCC="${DXCC:-}"
 if [[ -z $DXCC ]]; then
     if command -v dxcc >/dev/null 2>&1; then
         DXCC=$(command -v dxcc)
+    elif [[ -x "${PREFIX:-$HOME/.local}/bin/dxcc" ]]; then
+        DXCC="${PREFIX:-$HOME/.local}/bin/dxcc"
     elif [[ -x "$HERE/target/release/dxcc" ]]; then
         DXCC="$HERE/target/release/dxcc"
-    elif [[ -x "${CARGO_TARGET_DIR:-}/release/dxcc" ]]; then
+    elif [[ -n ${CARGO_TARGET_DIR:-} && -x "$CARGO_TARGET_DIR/release/dxcc" ]]; then
         DXCC="${CARGO_TARGET_DIR}/release/dxcc"
     else
         echo "dxcc not found. Run ./scripts/install.sh first." >&2
@@ -20,7 +22,7 @@ if [[ -z $DXCC ]]; then
     fi
 fi
 
-WORK=$(mktemp -d /tmp/dxcc-quickstart.XXXXXX)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/dxcc-quickstart.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
 echo "[1/4] Generating synthetic ONNX linear test model..."

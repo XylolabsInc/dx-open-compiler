@@ -34,6 +34,10 @@ pub const BANK_BYTES: usize = BANK_UNITS as usize * UNIT;
 pub const SRAM_BANKS: usize = 18;
 /// Per-channel scale/bias entries one load holds for each PE.
 pub const SCALE_CHANNELS_PER_PE: usize = 2048;
+/// Commands select PE0 scale and bias memory with tags 2 and 3 in bits 31:26,
+/// and PE1 scale and bias memory with tags 4 and 5.
+pub const BIAS_OFFSET: u32 = 1 << 26;
+pub const SCALE_BASES: [u32; 2] = [2 * BIAS_OFFSET, 4 * BIAS_OFFSET];
 pub(crate) const SRAM_BASE: u32 = 0x400_0000;
 pub(crate) const DMA: u32 = 0x4001; // OPAQUE descriptor class of stores, weight fetches and the FP32 input load
 pub(crate) const DMA_INT8_IN: u32 = 0xC001; // OPAQUE descriptor class of the INT8 input load
@@ -575,15 +579,20 @@ fn scale_load(c: &mut Command, p: &Plan, count: u32, seg: u32, stride: u32, src:
     scale_load_at(c, (scales, biases), count, seg, stride, src, dst);
 }
 
+/// Scale and bias share the segment count and two 12-bit stride fields.
+pub(crate) fn scale_descriptor(count: u32, stride: u32) -> u32 {
+    ((count * 0x11) << 24) | (stride << 12) | stride
+}
+
 /// Scale and bias load from the given weight-section positions (64-byte units).
 pub(crate) fn scale_load_at(c: &mut Command, (scales, biases): (u32, u32), count: u32, seg: u32, stride: u32, src: u32, dst: u32) {
     // FP32 scale and bias, 16 channels per 64-byte unit; bit 15 marks an odd unit count.
     c.set_halves(144, 0x2000 | (seg / 2), 0x4000 | ((seg & 1) << 15) | seg);
-    c.set(145, ((count * 0x11) << 24) | (stride << 12) | stride);
+    c.set(145, scale_descriptor(count, stride));
     c.set(146, scales + src);
-    c.set(147, 0x800_0000 | dst); // scale memory
+    c.set(147, SCALE_BASES[0] | dst); // scale memory
     c.set(148, biases + src);
-    c.set(149, 0xC00_0000 | dst); // bias memory
+    c.set(149, (SCALE_BASES[0] + BIAS_OFFSET) | dst); // bias memory
 }
 
 /// Weight transfers of tile t: PE0's channels on slot 0 and PE1's full groups on slot 1. Without a
@@ -1083,7 +1092,7 @@ mod tests {
         assert_eq!(c.get(131), 0x40_0040);
         assert_eq!(c.get(132), 8);
         assert_eq!(c.get(144), 0x2002_4004);
-        assert_eq!(c.get(145), 0x1100_4004);
+        assert_eq!(c.get(145), (0x11 << 24) | (4 << 12) | 4);
         assert_eq!(cmds.len(), 4);
         assert!(cmds.iter().all(|c| c.checksum_ok()));
     }

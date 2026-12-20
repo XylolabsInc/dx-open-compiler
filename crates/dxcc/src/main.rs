@@ -257,7 +257,7 @@ enum Cmd {
         #[arg(long, default_value = "own")]
         profile: String,
     },
-    /// Fuse attention output projection, residuals, RMSNorm, FFN and optional next QKV (mega.json; no per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published)
+    /// Fuse attention output projection, residuals, RMSNorm, FFN and optional next QKV (mega.json; tested in the full LFM3 chain only)
     Mega {
         #[command(flatten)]
         args: LayerArgs,
@@ -270,9 +270,9 @@ enum Cmd {
         #[arg(long, default_value = "out", value_parser = ["o", "h1", "n1", "ffn", "h2", "n2", "out", "split-a", "split-b"])]
         until: String,
     },
-    /// Fuse four-tap ShortConv, FFN and optional next projection, returning B * x last (conv_mega.json; no per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published)
+    /// Fuse four-tap ShortConv, FFN and optional next projection, returning B * x last (conv_mega.json; tested in the full LFM3 chain only)
     ConvMega(LayerArgs),
-    /// Fuse consecutive non-attention LFM blocks (chain.json; no per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published)
+    /// Fuse consecutive non-attention LFM blocks (chain.json; tested in the full LFM3 chain only)
     LfmChain {
         /// Directory containing chain.json and per-block subdirectories
         dir: PathBuf,
@@ -294,7 +294,7 @@ enum Cmd {
         #[arg(long)]
         one_plane_ple: bool,
     },
-    /// Fuse ShortConv with host history, returning output and current B * x_in (no per-graph parity record; end-to-end LFM3 lfm-chain KL 0.0315 / 22.27 tok/s published)
+    /// Fuse ShortConv with host history, returning output and current B * x_in (tested in the full LFM3 chain only)
     Shortconv2 {
         /// shortconv2.json, q_in/s_in, q_out/s_out, optional b_in/b_out and k_last (.npy)
         dir: PathBuf,
