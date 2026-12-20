@@ -10,6 +10,14 @@
 
 <h1 align="center">dx-open-compiler</h1>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
+  <img src="https://img.shields.io/badge/language-Rust-007ec6" alt="Language Rust">
+  <a href="https://github.com/XylolabsInc/dx-open-compiler/actions/workflows/simulator.yml"><img src="https://img.shields.io/github/actions/workflow/status/XylolabsInc/dx-open-compiler/simulator.yml?branch=main&amp;label=CI" alt="CI status"></a>
+  <a href="https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
+  <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+</p>
+
 `dxcc` compiles ONNX graphs and LLM blocks to DXNN for DEEPX DX-M1. [Build the CLI](#build-and-usage) and compile an ONNX graph with its calibration input.
 
 ```sh
