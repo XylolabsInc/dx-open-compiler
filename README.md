@@ -18,7 +18,13 @@
   <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-`dxcc` compiles ONNX graphs and LLM blocks to DXNN v9 for DEEPX DX-M1. Install the CLI and run the hardware-free end-to-end compile and simulator smoke in two commands:
+`dxcc` compiles ONNX graphs and LLM blocks to DXNN v9 for DEEPX DX-M1. Install the prebuilt Linux `x86_64` binary in one command (no Rust toolchain needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/dx-open-compiler/main/scripts/install.sh | bash -s -- --prebuilt
+```
+
+Or build from source and run the hardware-free end-to-end compile and simulator smoke:
 
 ```sh
 git clone https://github.com/XylolabsInc/dx-open-compiler.git && cd dx-open-compiler
@@ -31,10 +37,11 @@ Qwen3-0.6B compiled with `dxcc` decoded [46.43 tokens/s](https://github.com/Xylo
 
 ## Install and first run
 
-Requires Rust 1.98+ (Edition 2024). No DX-M1 hardware is required to build, compile, validate, or host-simulate.
+Prebuilt Linux `x86_64` binaries need no Rust toolchain (`--prebuilt`); building from source requires Rust 1.98+ (Edition 2024). No DX-M1 hardware is required to build, compile, validate, or host-simulate.
 
 ```sh
-./scripts/install.sh                 # builds release dxcc and installs to ~/.local/bin/dxcc
+./scripts/install.sh --prebuilt      # downloads verified Linux x86_64 release tarball to ~/.local/bin
+./scripts/install.sh                 # or builds release dxcc from source and installs to ~/.local/bin/dxcc
 ./scripts/quickstart.sh              # synthetic ONNX -> compile -> validate -> float reference check
 dxcc compile model.onnx --calib calib.npy -o model.dxnn --weights gptq
 ```
