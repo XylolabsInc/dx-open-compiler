@@ -10,11 +10,15 @@
 
 <h1 align="center">dx-open-compiler</h1>
 
-<p align="center"><b>Rust compiler (<code>dxcc</code>) from ONNX and LLM blocks to DXNN v9 for DEEPX DX-M1</b></p>
+`dxcc` compiles ONNX graphs and LLM blocks to DXNN for DEEPX DX-M1. [Build the CLI](#build-and-usage) and compile an ONNX graph with its calibration input.
 
-<p align="center"><a href="docs/README.md">Docs</a> · <a href="https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md">Benchmarks</a> · <a href="https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md">FORMAT.md</a> · <a href="FORMAT_EXT.md">FORMAT_EXT.md</a></p>
+```sh
+./target/release/dxcc compile model.onnx --calib calib.npy -o model.dxnn --weights gptq
+```
 
-Compiles LLM/VLM blocks (linear, fused two-plane FFN and ShortConv, 128-token prefill, 6/4/2-bit packed weights) and INT8 CNN graphs to DXNN v9 without vendor `dx-com`. Outputs run on [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) and [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (packaged together in [dx-open-suite](https://github.com/XylolabsInc/dx-open-suite)).
+Qwen3-0.6B compiled with `dxcc` decoded [46.43 tokens/s](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#open-compiler-dxcc-int8-llm-and-vlm-scoreboard-17-models-dxm1-open-322) on DX-M1 with INT8 weights, greedy decoding and 128 input and output tokens.
+
+[Hugging Face collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5) · [Xylolabs](https://xylolabs.com)
 
 ## LLM decode vs stock DX-COM 2.5.1
 
