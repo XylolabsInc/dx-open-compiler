@@ -18,15 +18,26 @@
   <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-`dxcc` compiles ONNX graphs and LLM blocks to DXNN for DEEPX DX-M1. [Build the CLI](#build-and-usage) and compile an ONNX graph with its calibration input.
+`dxcc` compiles ONNX graphs and LLM blocks to DXNN v9 for DEEPX DX-M1. Install the CLI and run the hardware-free end-to-end compile and simulator smoke in two commands:
 
 ```sh
-./target/release/dxcc compile model.onnx --calib calib.npy -o model.dxnn --weights gptq
+git clone https://github.com/XylolabsInc/dx-open-compiler.git && cd dx-open-compiler
+./scripts/install.sh && ./scripts/quickstart.sh
 ```
 
 Qwen3-0.6B compiled with `dxcc` decoded [46.43 tokens/s](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#open-compiler-dxcc-int8-llm-and-vlm-scoreboard-17-models-dxm1-open-322) on DX-M1 with INT8 weights, greedy decoding and 128 input and output tokens.
 
 [Hugging Face collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5) · [Xylolabs](https://xylolabs.com)
+
+## Install and first run
+
+Requires Rust 1.98+ (Edition 2024). No DX-M1 hardware is required to build, compile, validate, or host-simulate.
+
+```sh
+./scripts/install.sh                 # builds release dxcc and installs to ~/.local/bin/dxcc
+./scripts/quickstart.sh              # synthetic ONNX -> compile -> validate -> float reference check
+dxcc compile model.onnx --calib calib.npy -o model.dxnn --weights gptq
+```
 
 ## LLM decode vs stock DX-COM 2.5.1
 
@@ -65,12 +76,7 @@ Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe
 | ResNet-50 & MobileNetV2 (`--rgb`, SRAM-resident, fused 1x1-3x3) | 5,000 ImageNet top-1: 81.14% / 73.28% (Q-Pro 81.12% / 73.04%); 3-core FPS: 1159.9-1163.4 / 4001.4-4002.1 (Q-Lite 1048.3-1077.0 / 3479.4-3488.5) |
 | Concat, Split, nearest Resize, host cuts (`--outputs`, `--host-in`/`--host-out`) | Probes and cut graph bit-exact on DX-M1; YOLO11n 41.94 mAP on 500 COCO images (Q-Lite 41.97; [docs/results.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/results.md)) |
 
-## Build and usage
-
-```sh
-cargo build --release
-./target/release/dxcc compile model.onnx --calib calib.npy -o model.dxnn --weights gptq
-```
+## CLI commands
 
 | Command | Action |
 | --- | --- |
@@ -85,6 +91,27 @@ cargo build --release
 | `dxcc bundle` / `convert-dir` / `inspect-bundle` | Build, convert (`pack/` + `graphs/`), and inspect `.dxpack` (`DXPK` v1) shared-weight bundles |
 
 Multi-input CNNs pass extra calibration arrays via repeated `--calib-extra` (details in [docs/cnn-lowering.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/cnn-lowering.md)).
+
+## Quickstart for Agents
+
+Copy-pasteable non-interactive compile and simulation loop (no DX-M1 hardware needed; see [AGENTS.md](AGENTS.md)):
+
+```sh
+# 1. Install and run full workspace tests
+./scripts/install.sh --check
+cargo clippy --workspace --all-targets
+
+# 2. Fast end-to-end synthetic ONNX -> DXNN -> validate -> float check
+./scripts/quickstart.sh
+
+# 3. Validate and inspect any generated .dxnn or .dxpack
+dxcc validate model.dxnn
+dxcc inspect model.dxnn
+dxcc inspect-bundle model.dxpack
+```
+
+- Always run `dxcc validate` and `dxcc check` (or `dxcc sim`) off-device before deploying a compiled `.dxnn` graph to `/dev/dxrt0`.
+- Keep changes to DXNN packing or command emission synced with `dx-open-runtime` (`dx_open_pack verify` and `dx_open_pack dry-run`).
 
 ## License
 
