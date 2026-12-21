@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from program import Program
+from speech import speech
 
 
 class Checkpoint:
@@ -122,7 +123,7 @@ def embedding(p, w, config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("family", choices=["qwen3", "embeddinggemma2"])
+    parser.add_argument("family", choices=["qwen3", "embeddinggemma2", "granite-ctc", "nemotron"])
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--length", type=int, required=True)
     parser.add_argument("-o", "--output", type=Path, required=True)
@@ -130,15 +131,18 @@ def main():
     c = json.loads((args.model / "config.json").read_text())
     if not 1 <= args.length <= 4096:
         parser.error("length must be in 1..4096")
-    text = c.get("text_config", c)
+    text = c.get("text_config", c.get("encoder_config", c))
     if (text["hidden_size"], text["num_hidden_layers"]) != {
+        "granite-ctc": (1024, 16),
+        "nemotron": (1024, 24),
         "qwen3": (2560, 36),
         "embeddinggemma2": (512, 24),
     }[args.family]:
         parser.error("unexpected checkpoint dimensions")
     args.output.mkdir(parents=True)
-    with Program(args.output, args.family, args.length, text["vocab_size"]) as p:
-        embedding(p, Checkpoint(args.model), c)
+    with Program(args.output, args.family, args.length, c.get("vocab_size", text.get("vocab_size"))) as p:
+        method = speech if args.family in ("granite-ctc", "nemotron") else embedding
+        method(p, Checkpoint(args.model), c)
 
 
 if __name__ == "__main__":

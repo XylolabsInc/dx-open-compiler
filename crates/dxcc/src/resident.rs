@@ -107,6 +107,7 @@ pub fn encoder(args: Encoder) -> Result<()> {
         "winner" => r::winner(n)?,
         "rope" => e::rope(n, rows)?,
         "ln" => e::layer_norm(n, scale)?,
+        "depthwise" => e::depthwise(n, rows)?,
         "mean" => e::mean(n, rows)?,
         "l2" => e::l2(n)?,
         "softmax" => e::softmax(n)?,

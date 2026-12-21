@@ -84,6 +84,24 @@ def test_graphs():
             result = run("winner",n,[x])
             assert (0x40000000 - int(result.view(torch.int32)[0])) >> 8 == int(x.argmax())
             print(f"winner-{n} exact")
+        # Exercise stride and edge choices independently of the shape planner.
+        for d,k,stride,left in [(2048,7,2,3),(2048,7,1,3),(1024,9,1,8)]:
+            frames = rand(11,d)
+            coeff = rand(d,1,k)*.25
+            bias = rand(d)
+            pad = F.pad(frames.T[None],(left,k-1-left))
+            ref = F.conv1d(pad,coeff,bias,stride=stride,groups=d)[0].T
+            rows = [run("depthwise",d,[pad[0,:,j*stride:j*stride+k].T,coeff[:,0,:].T,bias],k)
+                    for j in range(len(ref))]
+            check(f"depthwise-{d}-{k}-s{stride}",torch.cat(rows),ref)
+        d=640
+        gates, cell = rand(4,d),rand(d)
+        i,f,g,o = [run(op,d,[v]) for op,v in zip(("sigmoid","sigmoid","tanh","sigmoid"),gates,strict=True)]
+        c=run("add",d,[run("mul",d,[f,cell]),run("mul",d,[i,g])])
+        h=run("mul",d,[o,run("tanh",d,[c])])
+        c_ref=gates[1].sigmoid()*cell+gates[0].sigmoid()*gates[2].tanh()
+        check("lstm-cell",c,c_ref)
+        check("lstm-hidden",h,gates[3].sigmoid()*c_ref.tanh())
         for bits in (6,8):
             k,n = 512,768
             # Start from the activation grid to isolate MAC error from A8 rounding.

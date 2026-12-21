@@ -205,3 +205,23 @@ pub fn activation(n: usize, kind: &str) -> Result<NpuGraph> {
     }
     finish(g)
 }
+
+/// One output position. Gather K input rows in tap order, then K channel
+/// weight vectors and the bias. Stride and boundary padding are DMA choices.
+pub fn depthwise(n: usize, taps: usize) -> Result<NpuGraph> {
+    width(n)?;
+    if !matches!(taps, 7 | 9) {
+        return unsupported("expected seven or nine taps");
+    }
+    let mut g = GraphBuilder::new(n);
+    let x = g.input_f32((2 * taps + 1) * n)?;
+    let y = g.output();
+    let t = g.alloc_f32(n)?;
+    g.scale(x.slice(2 * taps * n, n), 1., y)?;
+    for i in 0..taps {
+        g.scale(x.slice((taps + i) * n, n), 1., t)?;
+        g.binary(Mul, x.slice(i * n, n), t, t)?;
+        g.binary(Add, t, y, y)?;
+    }
+    finish(g)
+}
