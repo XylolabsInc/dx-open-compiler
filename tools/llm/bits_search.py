@@ -138,6 +138,8 @@ def compile_one(a, name, w, x, bits, tmp, imp):
     js, prefix = tmp / f"{name}.{bits}.json", tmp / f"{name}.{bits}"
     cmd = [a.dxcc, "compile", str(tmp / f"{name}.onnx"), "--calib", str(tmp / f"{name}.npy"), "-o", str(tmp / f"{name}.{bits}.dxnn"),
            "--plus", a.method, "--scales", str(js), "--tensors", str(prefix), "--bits", str(bits)]
+    if name == "head":
+        cmd += ["--split", str(Q.SHARD)]
     if imp is not None:
         np.save(tmp / f"{name}.imp.npy", imp.astype(np.float32))
         cmd += ["--importance", str(tmp / f"{name}.imp.npy")]
@@ -194,6 +196,9 @@ def sens(a):
 def solve(sens, allowed=WIDTHS, bpw=None, nbytes=None, fixed=None):
     """(bits per group, bits per weight, weight bytes) minimising sum of costs under the budget."""
     names = list(sens)
+    missing = sorted({str(b) for b in allowed} - set.intersection(*(set(sens[n]) for n in names)))
+    if missing:
+        raise SystemExit(f"--allowed widths {missing} are not in the sensitivity file")
     nk = {n: sens[n]["N"] * sens[n]["K"] for n in names}
     total = sum(nk.values())
     cost = {}

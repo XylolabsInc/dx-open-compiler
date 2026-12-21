@@ -306,7 +306,12 @@ def compile_group(a, name, w, x, split=None):
         d.mkdir(parents=True, exist_ok=True)
     js, prefix = scales / f"{name}.json", tensors / name
     first = graphs / (f"{name}00.dxnn" if split else f"{name}.dxnn")
-    if not (js.exists() and first.exists() and Path(f"{prefix}.B.f32").exists()):
+    # a rerun reuses a group only if it was built with the same width and importance matrix
+    key = None if (a.widths is None and a.im is None) else json.dumps(
+        {"bits": a.widths[name] if a.widths else 8, "imatrix": a.im.sha256 if a.im is not None else None})
+    stamp = scales / f"{name}.quant"
+    stale = key is not None and (not stamp.exists() or stamp.read_text() != key)
+    if stale or not (js.exists() and first.exists() and Path(f"{prefix}.B.f32").exists()):
         conv_model(tmp / f"{name}.onnx", w)
         np.save(tmp / f"{name}.npy", x.numpy())
         cmd = [a.dxcc, "compile", str(tmp / f"{name}.onnx"), "--calib", str(tmp / f"{name}.npy"),
@@ -316,6 +321,8 @@ def compile_group(a, name, w, x, split=None):
         cmd += quant_args(a, name, w.shape[1], tmp)
         t = time.time()
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+        if key is not None:
+            stamp.write_text(key)
         seconds = time.time() - t
         sc = json.loads(js.read_text())
         line = f"{name}: alpha={sc['alpha']:.1f} clip={sc['clip']:.2f} {seconds:.1f}s"
