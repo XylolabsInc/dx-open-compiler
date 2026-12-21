@@ -268,6 +268,16 @@ enum Cmd {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Emit the attention, row-move and staging graphs for host-light decode with NPU attention.
+    NpuAttn {
+        #[arg(long)]
+        pack: PathBuf,
+        /// KV capacity in tokens (multiple of 64).
+        #[arg(long, default_value_t = 256)]
+        context: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Emit one silicon canary graph per SRAM vector form of the resident attention graph.
     ResidentCanaries {
         #[arg(short, long)]
@@ -1008,6 +1018,7 @@ fn main() -> Result<()> {
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
         Cmd::Resident { pack, context, draws, seed, output } => resident::emit(&pack, context, draws, seed, &output)?,
         Cmd::ResidentCanaries { output } => resident::canaries(&output)?,
+        Cmd::NpuAttn { pack, context, output } => resident::npu_attn(&pack, context, &output)?,
         Cmd::Rmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
             let g = graphs::rmsnorm(d, eps, gamma.as_deref(), fast_rsqrt)?;
             graphs::write_decoder("rmsnorm", g, &output, &profile)?;

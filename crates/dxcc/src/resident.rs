@@ -5,18 +5,58 @@ use anyhow::{Context, Result, ensure};
 use dxcc_target::m1a_graph::resident as r;
 use std::{collections::BTreeSet, fs, path::Path};
 
-pub fn emit(pack: &Path, ctx: usize, draws: usize, seed: u64, out: &Path) -> Result<()> {
-    let dims = fs::read_to_string(pack.join("dims.txt"))?;
-    let d: Vec<_> = dims.split_whitespace().collect();
-    ensure!(d.len() >= 12, "incomplete dims.txt");
-    let [_, w, f, h, kv, hd, vocab, shard, rows, norm] =
-        d[..10].iter().map(|n| n.parse::<usize>()).collect::<Result<Vec<_>, _>>()?.try_into().unwrap();
-    let eps = d[10].parse::<f32>()?;
+struct Dims {
+    text: String,
+    d: [usize; 10],
+    eps: f32,
+}
+
+fn dims(pack: &Path, ctx: usize) -> Result<Dims> {
+    let text = fs::read_to_string(pack.join("dims.txt"))?;
+    let words: Vec<_> = text.split_whitespace().collect();
+    ensure!(words.len() >= 12, "incomplete dims.txt");
+    let d: [usize; 10] = words[..10].iter().map(|n| n.parse::<usize>()).collect::<Result<Vec<_>, _>>()?.try_into().unwrap();
+    let [_, _, _, h, kv, hd, _, _, rows, norm] = d;
+    let eps = words[10].parse::<f32>()?;
     ensure!(hd == 128 && norm == 1 && (1..=64).contains(&h) && kv > 0 && h.is_multiple_of(kv), "expected Qwen3 GQA with head_dim=128");
     ensure!(
         ctx <= rows && (64..=2048).contains(&ctx) && ctx.is_multiple_of(64),
         "context must be a multiple of 64 within the stored RoPE rows and 2048"
     );
+    Ok(Dims { text, d, eps })
+}
+
+fn causal(ctx: usize) -> Vec<u8> {
+    (0..ctx * ctx).flat_map(|i| if i % ctx <= i / ctx { 0f32 } else { -1e6f32 }.to_le_bytes()).collect()
+}
+
+/// Graphs for host-light decode: per-head and per-KV-head attention over
+/// device-resident KV slabs, 128-float and mask-row moves, and the staging
+/// graph whose input carries one layer's rotated Q, K and V.
+pub fn npu_attn(pack: &Path, ctx: usize, out: &Path) -> Result<()> {
+    let Dims { text, d, .. } = dims(pack, ctx)?;
+    let [_, _, _, h, kv, ..] = d;
+    let group = h / kv;
+    ensure!(group <= 8, "at most 8 query heads per KV head");
+    fs::create_dir_all(out)?;
+    let emit =
+        |name: &str, g| super::graphs::write_decoder(name, g, &out.join(format!("{name}.dxnn")), "own").with_context(|| name.to_string());
+    for s in BTreeSet::from([128, 256, ctx]) {
+        emit(&format!("move-{s}"), r::copy(s)?)?;
+    }
+    emit(&format!("stage-{}", (h + 2 * kv) * 128), r::stage((h + 2 * kv) * 128)?)?;
+    emit("attention", r::attention(ctx)?)?;
+    if group > 1 {
+        emit(&format!("attention-g{group}"), r::attention_group(ctx, group)?)?;
+    }
+    fs::write(out.join("causal.f32"), causal(ctx))?;
+    fs::write(out.join("npu-attn.txt"), format!("QWEN3-A1 {ctx} {text}"))?;
+    Ok(())
+}
+
+pub fn emit(pack: &Path, ctx: usize, draws: usize, seed: u64, out: &Path) -> Result<()> {
+    let Dims { text: dims, d, eps } = dims(pack, ctx)?;
+    let [_, w, f, h, kv, hd, vocab, shard, _, _] = d;
     ensure!(
         [w, f, shard, vocab].iter().all(|n| *n > 0 && n.is_multiple_of(64)) && w <= 8192 && f <= 16384 && shard <= 32768 && vocab <= 262144,
         "invalid resident dimensions"
@@ -47,8 +87,7 @@ pub fn emit(pack: &Path, ctx: usize, draws: usize, seed: u64, out: &Path) -> Res
     emit("rotate", r::rotate(h, kv, eps)?)?;
     emit("attention", r::attention(ctx)?)?;
     // Select a complete mask row by the position, even across prompt restarts.
-    let mask: Vec<u8> = (0..ctx * ctx).flat_map(|i| if i % ctx <= i / ctx { 0f32 } else { -1e6f32 }.to_le_bytes()).collect();
-    fs::write(out.join("causal.f32"), mask)?;
+    fs::write(out.join("causal.f32"), causal(ctx))?;
     emit("swiglu", r::swiglu(f)?)?;
     if draws != 0 {
         use std::io::{BufWriter, Write};

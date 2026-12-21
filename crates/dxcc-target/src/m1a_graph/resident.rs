@@ -469,51 +469,73 @@ pub fn swiglu(n: usize) -> Result<NpuGraph> {
 /// query heads bind the same K and V ranges. The additional row is a
 /// causal additive mask, zero through the just-written position.
 pub fn attention(context: usize) -> Result<NpuGraph> {
+    attention_group(context, 1)
+}
+
+/// `heads` query heads of one KV head: [Q (heads x 128), mask, K, V] ->
+/// [O (heads x 128)]. Each head repeats the single-head commands at its
+/// own Q and output offsets, reusing the same scratch.
+pub fn attention_group(context: usize, heads: usize) -> Result<NpuGraph> {
     if !(64..=2048).contains(&context) || !context.is_multiple_of(64) {
         return unsupported("invalid resident context");
     }
+    if !(1..=8).contains(&heads) {
+        return unsupported("invalid attention group");
+    }
+    const D: usize = 128;
+    let q = heads * D;
+    let mut g = GraphBuilder::new(q);
+    let x = g.input_f32(q + context + 2 * D * context)?;
+    let mask = x.slice(q, context);
+    let k = x.slice(q + context, context * D);
+    let v = x.slice(q + context + context * D, context * D);
+    let out = g.output();
+    for h in 0..heads {
+        attend(&mut g, x.slice(h * D, D), mask, k, v, out.slice(h * D, D))?;
+    }
+    finish(g)
+}
+
+fn attend(g: &mut GraphBuilder, query: Tensor, mask: Tensor, k: Tensor, v: Tensor, out: Tensor) -> Result<()> {
     const D: usize = 128;
     const TILE: usize = D * 16;
-    let mut g = GraphBuilder::new(D);
-    let x = g.input_f32(D + context + 2 * D * context)?;
+    let context = mask.ch;
     let q = g.alloc_f32(D)?;
-    g.scale(x.slice(0, D), 1., q)?;
-    let k = x.slice(D + context, context * D);
-    let v = x.slice(D + context + context * D, context * D);
+    g.scale(query, 1., q)?;
     let scores = g.alloc_f32(context)?;
     for start in (0..context).step_by(16) {
-        let l = prefetch(&mut g, k.slice(start * D, TILE), Some(q));
-        times(&mut g, l, 1, 4, TILE, D, false);
-        reduce(&mut g, l, 6, 1, D, 16);
+        let l = prefetch(g, k.slice(start * D, TILE), Some(q));
+        times(g, l, 1, 4, TILE, D, false);
+        reduce(g, l, 6, 1, D, 16);
         g.store_after(&part(scores, start, 16), l, false);
     }
     g.scale(scores, 1. / (D as f32).sqrt(), scores)?;
-    g.binary(Add, x.slice(D, context), scores, scores)?;
+    g.binary(Add, mask, scores, scores)?;
     let tmp = g.alloc_f32(context)?;
     g.scale(scores, 1., tmp)?;
-    let peak = maximum(&mut g, tmp)?;
+    let peak = maximum(g, tmp)?;
     let ones = g.alloc_f32(context)?;
     let mut one = Pwl::linear(0.);
     one.icpt.fill(1.);
     g.act(scores, &one, ones)?;
-    repeat_mul(&mut g, ones, peak, tmp);
-    sub(&mut g, scores, tmp, scores)?;
-    exp_neg(&mut g, scores)?;
-    let l = prefetch(&mut g, scores, None);
-    reduce(&mut g, l, 1, 6, context, 1);
+    repeat_mul(g, ones, peak, tmp);
+    sub(g, scores, tmp, scores)?;
+    exp_neg(g, scores)?;
+    let l = prefetch(g, scores, None);
+    reduce(g, l, 1, 6, context, 1);
     let sum = part(tmp, 0, 16);
-    save(&mut g, l, 6, sum);
-    let inv = inverse(&mut g, sum)?;
-    let l = prefetch(&mut g, scores, Some(inv));
-    times(&mut g, l, 1, 4, context, context, true);
-    save(&mut g, l, 6, scores);
+    save(g, l, 6, sum);
+    let inv = inverse(g, sum)?;
+    let l = prefetch(g, scores, Some(inv));
+    times(g, l, 1, 4, context, context, true);
+    save(g, l, 6, scores);
     // Broadcast each probability across one V row, then sum columns
     // with a balanced tree. Keep K/V in FP32 storage through attention.
     let pv = g.alloc_f32(context * D)?;
     for start in (0..context).step_by(16) {
-        let l = prefetch(&mut g, v.slice(start * D, TILE), Some(part(scores, start, 16)));
-        times(&mut g, l, 1, 4, TILE, D, true);
-        save(&mut g, l, 6, pv.slice(start * D, TILE));
+        let l = prefetch(g, v.slice(start * D, TILE), Some(part(scores, start, 16)));
+        times(g, l, 1, 4, TILE, D, true);
+        save(g, l, 6, pv.slice(start * D, TILE));
     }
     let mut rows = context;
     while rows > 1 {
@@ -526,7 +548,23 @@ pub fn attention(context: usize) -> Result<NpuGraph> {
         }
         rows = split;
     }
-    g.scale(pv.slice(0, D), 1., g.output())?;
+    g.scale(pv.slice(0, D), 1., out)?;
+    // inverse() keeps its 64-float allocation; release it with the rest.
+    for t in [q, scores, tmp, ones, Tensor { ch: 64, ..inv }, pv] {
+        g.free(t)?;
+    }
+    Ok(())
+}
+
+/// A row copy with `n` staged input floats in front of its output. The
+/// commands equal those of `copy(128)`: a call uploads the staged rows
+/// with its input and leaves one placeholder row behind them.
+pub fn stage(n: usize) -> Result<NpuGraph> {
+    width(n)?;
+    let mut g = GraphBuilder::new(128);
+    g.set_total_input(n)?;
+    let y = g.output();
+    fetch(&mut g, y);
     finish(g)
 }
 
@@ -759,15 +797,44 @@ mod tests {
     // Every attention command other than a DRAM-loading elementwise command
     // or a bank-1 store (forms with silicon precedent) must occur in a canary
     // with the same words, apart from DRAM addresses, the index and checksum.
+    fn address_free(c: &Command) -> [u32; dxcc_command::WORDS] {
+        let mut w = c.words;
+        for i in [2, 128, 132, 136, 141, 221, dxcc_command::CHECKSUM_WORD] {
+            w[i] = 0;
+        }
+        w
+    }
+
+    // A grouped graph repeats the single-head commands at other addresses.
+    #[test]
+    fn grouped_attention_adds_no_command_form() {
+        let single: std::collections::HashSet<_> =
+            dxcc_command::decode(&attention(256).unwrap().rmap).unwrap().iter().map(address_free).collect();
+        for heads in [2, 4] {
+            let g = attention_group(256, heads).unwrap();
+            let cmds = dxcc_command::decode(&g.rmap).unwrap();
+            assert_eq!(cmds.len(), heads * single_len(), "{heads}");
+            for (i, c) in cmds.iter().enumerate() {
+                assert!(single.contains(&address_free(c)), "group {heads} command {i}: {c:?}");
+            }
+        }
+    }
+
+    fn single_len() -> usize {
+        attention(256).unwrap().commands
+    }
+
+    #[test]
+    fn stage_commands_equal_a_128_float_move() {
+        let (a, b) = (copy(128).unwrap(), stage(4096).unwrap());
+        assert_eq!(a.rmap, b.rmap);
+        assert_eq!(a.weight, b.weight);
+        assert_eq!((b.input.size, b.output.size), (4 * 4096, 4 * 128));
+    }
+
     #[test]
     fn canaries_cover_every_attention_vector_form() {
-        let key = |c: &Command| {
-            let mut w = c.words;
-            for i in [2, 128, 132, 136, 141, 221, dxcc_command::CHECKSUM_WORD] {
-                w[i] = 0;
-            }
-            w
-        };
+        let key = address_free;
         let mut seen = std::collections::HashSet::new();
         for form in CANARIES {
             for c in dxcc_command::decode(&canary(form).unwrap().rmap).unwrap() {
