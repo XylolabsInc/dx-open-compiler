@@ -116,9 +116,61 @@ pub fn encode(commands: &mut [Command], seal: bool) -> Vec<u8> {
     out
 }
 
+/// Words that address the WEIGHT region, in 64-byte units from the WEIGHT base: the source of
+/// each PE's weight fetch (descriptor at 130 / 215, source two words on) and the scale and bias
+/// sources of each scale/bias load (descriptor at 144 / 150, sources two and four words on).
+/// A word counts only when its descriptor word is non-zero.
+pub const WEIGHT_SOURCES: [(usize, &[usize]); 4] = [(130, &[132]), (215, &[217]), (144, &[146, 148]), (150, &[152, 154])];
+
+/// Move every WEIGHT-relative source in a command stream by `delta` 64-byte units and reseal the
+/// changed commands. Equivalent to moving the WEIGHT base by `64 * delta` bytes; it lets several
+/// copies of one block read different weight sections under a single base. Returns the number of
+/// words changed.
+pub fn relocate_weight_sources(commands: &mut [Command], delta: i64) -> Result<usize, Error> {
+    let mut changed = 0;
+    for c in commands.iter_mut() {
+        let mut touched = false;
+        for (descriptor, sources) in WEIGHT_SOURCES {
+            if c.get(descriptor) == 0 {
+                continue;
+            }
+            for &w in sources {
+                let v = u32::try_from(i64::from(c.get(w)) + delta)
+                    .map_err(|_| Error::Range { word: w, what: format!("WEIGHT source {} moved by {delta}", c.get(w)) })?;
+                c.set(w, v);
+                changed += 1;
+                touched = true;
+            }
+        }
+        if touched {
+            c.seal();
+        }
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relocation_moves_only_live_weight_sources() {
+        let mut c = Command::default();
+        c.set(130, 0x4001);
+        c.set(132, 10);
+        c.set(217, 7); // PE1 descriptor absent: left alone
+        c.set(144, 0x2001_4002);
+        c.set(146, 3);
+        c.set(148, 5);
+        c.seal();
+        let mut v = vec![c.clone()];
+        assert_eq!(relocate_weight_sources(&mut v, 100).unwrap(), 3);
+        assert_eq!([v[0].get(132), v[0].get(217), v[0].get(146), v[0].get(148)], [110, 7, 103, 105]);
+        assert!(v[0].checksum_ok());
+        relocate_weight_sources(&mut v, -100).unwrap();
+        assert_eq!(v[0], c);
+        assert!(relocate_weight_sources(&mut v, -11).is_err());
+    }
 
     #[test]
     fn checksum_round_trip() {
