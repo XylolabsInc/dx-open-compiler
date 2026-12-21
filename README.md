@@ -20,7 +20,7 @@
 
 `dxcc` compiles ONNX models and LLM blocks to DXNN v9 files for the
 DEEPX DX-M1. It also simulates compiled linear layers on the host, checks
-command streams before they reach a card, packs weights to 6, 4 or 2 bits,
+command streams before they reach a card, packs weights to 7, 6, 5, 4 or 2 bits,
 and builds `.dxpack` bundles for [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
 ## Quickstart (for agents)
@@ -143,7 +143,7 @@ main ones:
 | `compile` | ONNX to DXNN. `--plus` selects per-group quantization, with `--bits 7/6/5/4/2` and `--importance` from a llama.cpp imatrix |
 | `cnn` | INT8 CNNs in one graph (`--rgb`, `--resident`, `--calib-method`, `--emulate`) |
 | `ffn2`, `sconv`, `mega`, `lfm-chain`, `gemma4-mega` | Fused LLM blocks built from prepared weight directories |
-| `pack` | Repack weights to 6, 4 or 2 bits (`--unpack` restores INT8) |
+| `pack` | Repack weights to 7, 6, 5, 4 or 2 bits (`--unpack` restores INT8) |
 | `inspect`, `sim`, `check`, `validate` | Read, host-simulate, compare and check DXNN files |
 | `bundle`, `convert-dir`, `inspect-bundle` | Build and inspect `.dxpack` bundles (`convert-dir` takes a `pack/` + `graphs/` directory) |
 | `ext-attach`, `ext-inspect` | Add or read the optional `xylo_ext` metadata section |

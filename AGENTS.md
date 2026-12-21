@@ -8,10 +8,10 @@ Guide for automated agents working in `dx-open-compiler`.
 ## Repository map
 
 - `crates/dxcc-container`, `crates/dxcc-command`, `crates/dxcc-pack`: DXNN v9 container, command stream encoder/decoder, `xylo_ext`, and `.dxpack` (`DXPK` v1) bundler.
-- `crates/dxcc-onnx`, `crates/dxcc-ir`, `crates/dxcc-quant`, `crates/dxcc-calib`, `crates/dxcc-target`: ONNX import, IR/fusion, quantization (`minmax`/`mse`/`gptq`), 6/4/2-bit packing, DX-M1 lowering.
+- `crates/dxcc-onnx`, `crates/dxcc-ir`, `crates/dxcc-quant`, `crates/dxcc-calib`, `crates/dxcc-target`: ONNX import, IR/fusion, quantization (`minmax`/`mse`/`gptq`), 7/6/5/4/2-bit packing, DX-M1 lowering.
 - `crates/dxcc-sim`, `crates/dxcc-emit`, `crates/dxcc`: host simulator, compile pipeline, and `dxcc` CLI.
 - `scripts/`: `install.sh` (build + install `dxcc`) and `quickstart.sh` (zero-input `testgen -> compile -> validate -> check` smoke).
-- Key specs: [FORMAT.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md), [FORMAT_EXT.md](FORMAT_EXT.md), [docs/cnn-lowering.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/cnn-lowering.md), [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md).
+- Key specs: [FORMAT.md](FORMAT.md), [FORMAT_EXT.md](FORMAT_EXT.md), [docs/cnn-lowering.md](docs/cnn-lowering.md), [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Standard commands
 
