@@ -49,3 +49,24 @@ before opening the device. One invocation processes one example. The
 compiler uses scratch lifetimes scoped to a block and keeps each head's
 K/V slab across all queries. Inspect the call count before scheduling a
 device trial. The implementation favors numerical checks over launch count.
+
+## Speech
+
+Export `granite-ctc` for Granite Speech 5.0 470M TurboCTC or `nemotron` for
+Nemotron 3.5 ASR Streaming 0.6B. Use `dx_open_encoder --pack DIR --plan`
+then `dx_open_encoder --pack DIR --input feats.f32 --output ids.u32 --simulate "$DXCC_BIN/dxcc-sim"`.
+The file contains little-endian FP32 features without padding or a batch axis.
+For Granite, length counts rows of four successive 80-bin frames (320 floats).
+For Nemotron it counts raw 128-bin mel frames before causal 2D subsampling.
+
+Granite emits one little-endian uint32 ID per subsampled frame, including
+blank and repeated IDs. Mid-layer posteriors never leave the arena. Nemotron
+uses the checkpoint's default language prompt and lookahead. It processes
+one utterance with chunk-limited attention and causal convolutions. There
+is no incremental API carrying state between utterances. Each joint decision
+returns one ID. Blank advances the frame without changing predictor state.
+The host also advances after ten symbols. Retain the blanks for parity.
+Use the tokenizer outside this runner for transcripts.
+
+Run `python tools/encoder/test_speech.py` with DXRT_BIN and DXCC_BIN set.
+The test uses reduced, seeded checkpoints and PyTorch FP32 references.
