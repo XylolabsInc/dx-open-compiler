@@ -3,6 +3,8 @@
 //! Row kernels for a resident decoder. All public graph boundaries
 //! are 64-channel aligned. Internally the SFU moves 16 floats per DMA unit.
 
+pub mod encoder;
+
 use super::*;
 use Binary::{Add, Mul};
 type Result<T> = std::result::Result<T, TargetError>;
@@ -445,64 +447,94 @@ pub fn swiglu(n: usize) -> Result<NpuGraph> {
 /// query heads bind the same K and V ranges. The additional row is a
 /// causal additive mask, zero through the just-written position.
 pub fn attention(context: usize) -> Result<NpuGraph> {
-    if !(64..=2048).contains(&context) || !context.is_multiple_of(64) {
-        return unsupported("invalid resident context");
-    }
-    const D: usize = 128;
-    const TILE: usize = D * 16;
-    let mut g = GraphBuilder::new(D);
-    let x = g.input_f32(D + context + 2 * D * context)?;
-    let q = g.alloc_f32(D)?;
-    g.scale(x.slice(0, D), 1., q)?;
-    let k = x.slice(D + context, context * D);
-    let v = x.slice(D + context + context * D, context * D);
-    let scores = g.alloc_f32(context)?;
-    for start in (0..context).step_by(16) {
-        let l = prefetch(&mut g, k.slice(start * D, TILE), Some(q));
-        times(&mut g, l, 1, 4, TILE, D, false);
-        reduce(&mut g, l, 6, 1, D, 16);
-        g.store_after(&part(scores, start, 16), l, false);
-    }
-    g.scale(scores, 1. / (D as f32).sqrt(), scores)?;
-    g.binary(Add, x.slice(D, context), scores, scores)?;
+    attention_hd(128, context, 1. / 128f32.sqrt(), false)
+}
+
+fn softmax_in_place(g: &mut GraphBuilder, scores: Tensor) -> Result<()> {
+    let context = scores.ch;
     let tmp = g.alloc_f32(context)?;
     g.scale(scores, 1., tmp)?;
-    let peak = maximum(&mut g, tmp)?;
+    let peak = maximum(g, tmp)?;
     let ones = g.alloc_f32(context)?;
     let mut one = Pwl::linear(0.);
     one.icpt.fill(1.);
     g.act(scores, &one, ones)?;
-    repeat_mul(&mut g, ones, peak, tmp);
-    sub(&mut g, scores, tmp, scores)?;
-    exp_neg(&mut g, scores)?;
-    let l = prefetch(&mut g, scores, None);
-    reduce(&mut g, l, 1, 6, context, 1);
+    repeat_mul(g, ones, peak, tmp);
+    sub(g, scores, tmp, scores)?;
+    exp_neg(g, scores)?;
+    let l = prefetch(g, scores, None);
+    reduce(g, l, 1, 6, context, 1);
     let sum = part(tmp, 0, 16);
-    save(&mut g, l, 6, sum);
-    let inv = inverse(&mut g, sum)?;
-    let l = prefetch(&mut g, scores, Some(inv));
-    times(&mut g, l, 1, 4, context, context, true);
-    save(&mut g, l, 6, scores);
+    save(g, l, 6, sum);
+    let inv = inverse(g, sum)?;
+    // The broadcast length field must fit in eight bits.
+    for i in (0..context).step_by(2048) {
+        let tile = scores.slice(i, (context - i).min(2048));
+        let l = prefetch(g, tile, Some(inv));
+        times(g, l, 1, 4, tile.ch, tile.ch, true);
+        save(g, l, 6, tile);
+    }
+    Ok(())
+}
+
+/// One query over fixed-capacity K/V. The optional second dot product
+/// adds query-dependent relative scores before scaling and masking.
+/// Layout: Q, additive mask, K, V, optionally relative Q and relative K.
+pub fn attention_hd(d: usize, context: usize, scale: f32, relative: bool) -> Result<NpuGraph> {
+    if !matches!(d, 64 | 128 | 256 | 512)
+        || !(64..=4096).contains(&context)
+        || !context.is_multiple_of(64)
+        || !scale.is_normal()
+        || scale <= 0.
+    {
+        return unsupported("invalid head, context or attention scale");
+    }
+    let tile = d * 16;
+    let mut g = GraphBuilder::new(d);
+    let base = d + context + 2 * d * context;
+    let x = g.input_f32(base + if relative { d + context * d } else { 0 })?;
+    let q = g.alloc_f32(d)?;
+    let v = x.slice(d + context + context * d, context * d);
+    let scores = g.alloc_f32(context)?;
+    let rel = if relative { Some(g.alloc_f32(context)?) } else { None };
+    let mut dot = |query: Tensor, keys: Tensor, out: Tensor| -> Result<()> {
+        g.scale(query, 1., q)?;
+        for start in (0..context).step_by(16) {
+            let l = prefetch(&mut g, keys.slice(start * d, tile), Some(q));
+            times(&mut g, l, 1, 4, tile, d, false);
+            reduce(&mut g, l, 6, 1, d, 16);
+            g.store_after(&part(out, start, 16), l, false);
+        }
+        Ok(())
+    };
+    dot(x.slice(0, d), x.slice(d + context, context * d), scores)?;
+    if let Some(r) = rel {
+        dot(x.slice(base, d), x.slice(base + d, context * d), r)?;
+        g.binary(Add, scores, r, scores)?;
+    }
+    g.scale(scores, scale, scores)?;
+    g.binary(Add, x.slice(d, context), scores, scores)?;
+    softmax_in_place(&mut g, scores)?;
     // Broadcast each probability across one V row, then sum columns
     // with a balanced tree. Keep K/V in FP32 storage through attention.
-    let pv = g.alloc_f32(context * D)?;
+    let pv = g.alloc_f32(context * d)?;
     for start in (0..context).step_by(16) {
-        let l = prefetch(&mut g, v.slice(start * D, TILE), Some(part(scores, start, 16)));
-        times(&mut g, l, 1, 4, TILE, D, true);
-        save(&mut g, l, 6, pv.slice(start * D, TILE));
+        let l = prefetch(&mut g, v.slice(start * d, tile), Some(part(scores, start, 16)));
+        times(&mut g, l, 1, 4, tile, d, true);
+        save(&mut g, l, 6, pv.slice(start * d, tile));
     }
     let mut rows = context;
     while rows > 1 {
         let split = rows.next_power_of_two() / 2;
-        let n = (rows - split) * D;
+        let n = (rows - split) * d;
         for i in (0..n).step_by(32768) {
             let len = (n - i).min(32768);
             let a = pv.slice(i, len);
-            g.binary(Add, a, pv.slice(split * D + i, len), a)?;
+            g.binary(Add, a, pv.slice(split * d + i, len), a)?;
         }
         rows = split;
     }
-    g.scale(pv.slice(0, D), 1., g.output())?;
+    g.scale(pv.slice(0, d), 1., g.output())?;
     finish(g)
 }
 

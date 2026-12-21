@@ -18,6 +18,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Replay synchronous resident calls over stdin/stdout without reloading each graph.
+    Stream {
+        #[arg(required = true)]
+        graphs: Vec<PathBuf>,
+    },
     /// Run concatenated logical FP32 frames
     Run {
         graph: PathBuf,
@@ -44,10 +49,12 @@ enum Command {
 fn main() -> Result<()> {
     let args = Cli::parse();
     let path = match &args.command {
+        Command::Stream { graphs } => return stream(graphs),
         Command::Run { graph, .. } | Command::Check { graph, .. } | Command::Coverage { graph } | Command::Time { graph } => graph,
     };
     let mut graph = Graph::read(path).with_context(|| format!("decode {}", path.display()))?;
     match &args.command {
+        Command::Stream { .. } => unreachable!(),
         Command::Run { input, output, frames, weights, .. } => {
             if let Some(file) = weights {
                 graph.bind_weights(&fs::read(file)?)?;
@@ -81,6 +88,33 @@ fn main() -> Result<()> {
                 println!("  W{width} weight fetches {count}");
             }
         }
+    }
+    Ok(())
+}
+
+// LE graph index, bound WEIGHT byte count (0 for ordinary graphs), then
+// WEIGHT and one FP32 frame. Reply with one logical FP32 output frame.
+fn stream(paths: &[PathBuf]) -> Result<()> {
+    use std::io::{BufRead, Read, Write};
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let mut graphs: Vec<_> = paths.iter().map(|path| Graph::read(path).map(|g| (g, None))).collect::<Result<_, _>>()?;
+    while !input.fill_buf()?.is_empty() {
+        let mut header = [0; 8];
+        input.read_exact(&mut header)?;
+        let id = u32::from_le_bytes(header[..4].try_into()?) as usize;
+        let weight = u32::from_le_bytes(header[4..].try_into()?) as usize;
+        let (g, expected) = graphs.get_mut(id).context("invalid graph index")?;
+        anyhow::ensure!(weight <= 32768 * 4 && *expected.get_or_insert(weight) == weight, "invalid or inconsistent WEIGHT binding");
+        if weight > 0 {
+            let mut bytes = vec![0; weight];
+            input.read_exact(&mut bytes)?;
+            g.bind_weights(&bytes)?;
+        }
+        let mut frame = vec![0; g.input_shape().iter().product::<usize>() * 4];
+        input.read_exact(&mut frame)?;
+        output.write_all(&g.run_bytes(&frame, 1)?)?;
+        output.flush()?;
     }
     Ok(())
 }

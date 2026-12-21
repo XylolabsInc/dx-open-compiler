@@ -68,3 +68,55 @@ pub fn emit(pack: &Path, ctx: usize, draws: usize, seed: u64, out: &Path) -> Res
     fs::write(out.join("resident.txt"), format!("QWEN3-R1 {ctx} {dims}"))?;
     Ok(())
 }
+
+/// Compile one reusable row graph. Projection inputs are prequantized
+/// [out, in] INT8 codes and one FP32 multiplier per output channel.
+#[derive(clap::Args)]
+pub struct Encoder {
+    pub op: String,
+    #[arg(long)]
+    pub width: usize,
+    #[arg(long, default_value_t = 1)]
+    pub rows: usize,
+    #[arg(long, default_value_t = 1.0, allow_hyphen_values = true)]
+    pub scale: f32,
+    #[arg(long, default_value_t = 8)]
+    pub bits: u8,
+    #[arg(long)]
+    pub codes: Option<std::path::PathBuf>,
+    #[arg(long)]
+    pub scales: Option<std::path::PathBuf>,
+    #[arg(short, long)]
+    pub output: std::path::PathBuf,
+}
+
+pub fn encoder(args: Encoder) -> Result<()> {
+    use r::encoder as e;
+    let Encoder { op, width: n, rows, scale, bits, codes, scales, output } = args;
+    ensure!(scale.is_finite(), "non-finite scale");
+    let g = match op.as_str() {
+        "move" => r::copy(n)?,
+        "embed" => r::embedding(n)?,
+        "balance" => r::balance(n)?,
+        "post" => r::post(n)?,
+        "mul" => r::product(n)?,
+        "rms" => r::pair(n, Some(scale))?,
+        "add" => r::pair(n, None)?,
+        "swiglu" => r::swiglu(n)?,
+        "attn" | "relative" => r::attention_hd(n, rows, scale, op == "relative")?,
+        "winner" => r::winner(n)?,
+        "rope" => e::rope(n, rows)?,
+        "ln" => e::layer_norm(n, scale)?,
+        "mean" => e::mean(n, rows)?,
+        "l2" => e::l2(n)?,
+        "softmax" => e::softmax(n)?,
+        "linear" => {
+            let (shape, q) = dxcc::npy::read_i8(&codes.context("missing --codes")?)?;
+            let s = dxcc::npy::read(&scales.context("missing --scales")?)?;
+            ensure!(shape == [rows, n] && s.shape == [rows], "projection shape mismatch");
+            e::linear(n, &q, &s.data, bits)?
+        }
+        _ => e::activation(n, &op)?,
+    };
+    super::graphs::write_decoder(&op, g, &output, "own")
+}
