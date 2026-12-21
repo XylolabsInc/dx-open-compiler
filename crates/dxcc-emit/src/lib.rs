@@ -516,9 +516,22 @@ pub fn compile_graph_plus_opts(
     if samples.cols != k || samples.rows == 0 {
         return Err(EmitError::Graph(format!("calibration has {} x {} values, the input has {k} channels", samples.rows, samples.cols)));
     }
-    let r = quantize_group_with(samples, &Matrix::new(n, k, std::mem::take(weight)), method, INV_UNIT, OFF_UNIT, opts)?;
+    // DXCC_ZERO_EXACT: the zero-exact input grid [-128/127, 1] (INV 127 and OFF 0 as the device stores them,
+    // 126.998047 and -0.001938), so a zero input reads as code 0 and sparse rows keep their zeros.
+    let zero_exact = std::env::var_os("DXCC_ZERO_EXACT").is_some();
+    let (inv0, off0) = if zero_exact {
+        let z = InputQuant::from_range(-128.0 / 127.0, 1.0)?;
+        (z.inv, z.off)
+    } else {
+        (INV_UNIT, OFF_UNIT)
+    };
+    let r = quantize_group_with(samples, &Matrix::new(n, k, std::mem::take(weight)), method, inv0, off0, opts)?;
     // the clip moves into the graph's input range; the host gain stays max|x * in_scale|
-    let iq = InputQuant::from_range(-r.clip, r.clip)?;
+    let iq = if zero_exact {
+        InputQuant::from_range(-r.clip * 128.0 / 127.0, r.clip)?
+    } else {
+        InputQuant::from_range(-r.clip, r.clip)?
+    };
     let (scale, bprefix) = r.prefix(k, iq.inv, iq.off);
     let flat = input.shape.len() == 2;
     let method_name = format!("{method:?}").to_lowercase();
