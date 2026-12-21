@@ -88,7 +88,10 @@ class Qwen3:
         self.hf = m
         self.L, self.D, self.F = c.num_hidden_layers, c.hidden_size, c.intermediate_size
         self.H, self.KV, self.hd = c.num_attention_heads, c.num_key_value_heads, c.head_dim
-        self.V, self.eps, self.theta = c.vocab_size, c.rms_norm_eps, c.rope_theta
+        self.V, self.eps = c.vocab_size, c.rms_norm_eps
+        # transformers 5 keeps the base in rope_parameters; earlier releases had config.rope_theta
+        rp = getattr(c, "rope_parameters", None) or {}
+        self.theta = rp["rope_theta"] if "rope_theta" in rp else c.rope_theta
         g = lambda t: t.detach().float().contiguous()
         self.embed = g(m.model.embed_tokens.weight)
         self.embed16 = self.embed.half().float()
