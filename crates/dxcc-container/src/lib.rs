@@ -267,14 +267,17 @@ impl Dxnn {
         }
     }
 
-    fn layout(&mut self) -> Vec<u8> {
-        let mut payload = Vec::new();
-        for path in self.order.clone() {
-            let bytes = &self.sections.iter().find(|(p, _)| *p == path).unwrap().1;
-            let d = descriptor_mut(self.header.get_mut("data").unwrap(), &path).unwrap();
-            d["offset"] = json!(payload.len());
+    fn encode(&mut self, header_limit: u64) -> Result<Vec<u8>> {
+        // Keep the sections borrowed until the final header fixes the payload offset.
+        let mut payload = Vec::with_capacity(self.order.len());
+        let mut payload_size = 0usize;
+        for path in &self.order {
+            let bytes = &self.sections.iter().find(|(p, _)| p == path).unwrap().1;
+            let d = descriptor_mut(self.header.get_mut("data").unwrap(), path).unwrap();
+            d["offset"] = json!(payload_size);
             d["size"] = json!(bytes.len());
-            payload.extend_from_slice(bytes);
+            payload_size += bytes.len();
+            payload.push(bytes);
         }
         // Empty sections keep the offset they were read or created with (0 for new ones; some
         // reference files give an empty weight section the offset where it would start).
@@ -284,12 +287,7 @@ impl Dxnn {
                 d["size"] = json!(0);
             }
         }
-        payload
-    }
-
-    pub fn to_bytes(&mut self) -> Vec<u8> {
-        let payload = self.layout();
-        self.header["payload_size"] = json!(payload.len());
+        self.header["payload_size"] = json!(payload_size);
         // payload_offset is part of the header it measures: iterate to a fixed point.
         self.header["payload_offset"] = json!(PRELUDE_SIZE);
         let mut text = header_text(&self.header);
@@ -301,7 +299,10 @@ impl Dxnn {
             self.header["payload_offset"] = json!(want);
             text = header_text(&self.header);
         }
-        let mut out = Vec::with_capacity(PRELUDE_SIZE + text.len() + payload.len());
+        if text.len() as u64 > header_limit {
+            return fmt_err("header length out of range");
+        }
+        let mut out = Vec::with_capacity(PRELUDE_SIZE + text.len() + payload_size);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&(text.len() as u64).to_le_bytes());
@@ -309,12 +310,18 @@ impl Dxnn {
         out.extend_from_slice(&self.flags.to_le_bytes());
         out.extend_from_slice(&[0u8; 8]);
         out.extend_from_slice(text.as_bytes());
-        out.extend_from_slice(&payload);
-        out
+        for section in payload {
+            out.extend_from_slice(section);
+        }
+        Ok(out)
+    }
+
+    pub fn to_bytes(&mut self) -> Vec<u8> {
+        self.encode(u64::MAX).expect("unbounded in-memory header")
     }
 
     pub fn write(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        Ok(std::fs::write(path, self.to_bytes())?)
+        Ok(std::fs::write(path, self.encode(MAX_HEADER_BYTES)?)?)
     }
 }
 
@@ -339,6 +346,23 @@ mod tests {
         assert_eq!(back.section(&["vis", "g"]).unwrap(), &[1, 2, 3]);
         assert_eq!(back.section(&["cfg"]).unwrap(), b"{}");
         assert_eq!(back.header["data"]["merged_model"]["offset"], 0);
+    }
+
+    #[test]
+    fn file_header_limit_is_inclusive() {
+        let mut d = sample();
+        d.header["pad"] = json!("");
+        // Fix the decimal width of payload_offset before sizing the padding.
+        d.header["payload_offset"] = json!(PRELUDE_SIZE + (16 << 20));
+        let pad = (16 << 20) - header_text(&d.header).len();
+        d.header["pad"] = json!("x".repeat(pad));
+        let mut raw = d.encode(MAX_HEADER_BYTES).unwrap();
+        assert_eq!(raw.len(), PRELUDE_SIZE + (16 << 20) + 5);
+        assert!(Dxnn::from_bytes(&raw).is_ok());
+        raw[8..16].copy_from_slice(&((16u64 << 20) + 1).to_le_bytes());
+        assert!(Dxnn::from_bytes(&raw).unwrap_err().to_string().contains("header length"));
+        d.header["pad"] = json!("x".repeat(pad + 1));
+        assert!(d.encode(MAX_HEADER_BYTES).is_err());
     }
 
     #[test]
