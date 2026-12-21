@@ -56,7 +56,9 @@ Export `granite-ctc` for Granite Speech 5.0 470M TurboCTC or `nemotron` for
 Nemotron 3.5 ASR Streaming 0.6B. Use `dx_open_encoder --pack DIR --plan`
 then `dx_open_encoder --pack DIR --input feats.f32 --output ids.u32 --simulate "$DXCC_BIN/dxcc-sim"`.
 The file contains little-endian FP32 features without padding or a batch axis.
-For Granite, length counts rows of four successive 80-bin frames (320 floats).
+For Granite, length counts rows from the checkpoint's feature extractor.
+Each row holds two consecutive frames. The order is 80 log-mel features
+and 80 deltas for the first frame, then the same for the next (320 floats).
 For Nemotron it counts raw 128-bin mel frames before causal 2D subsampling.
 
 Granite emits one little-endian uint32 ID per subsampled frame, including
