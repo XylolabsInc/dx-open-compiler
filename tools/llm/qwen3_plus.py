@@ -21,6 +21,9 @@
   ids     writes the same evaluation sequences as ids files for `dx_open_llm --trace`.
   score   KL and top-1 against FP32 for logits traced on a module (<stem>.logits.f32 files).
 
+`build --device cuda` runs the emulated model on a GPU (FP64 integer products, FP32 without TF32);
+dxcc and the FP32 references stay on the CPU.
+
 The emulation is the runtime's host arithmetic (per-token gain, FP32 attention, f16 embeddings)
 around the device's input conversion and INT8 product as measured on silicon.
 """
@@ -52,6 +55,8 @@ SHARD = 8192
 ROTARY_ROWS = 2048
 GROUPS = ("qkv", "o", "mlp_in", "mlp_out")
 ALIASES = {"gate_up": "mlp_in", "down": "mlp_out"}
+# where the build emulates the device arithmetic (--device); the FP32 references stay on the CPU
+DEV = torch.device("cpu")
 
 
 # ------------------------------------------------------------------------------- device arithmetic
@@ -68,23 +73,29 @@ class Npu:
     """One compiled group: host scaling, device input conversion, INT8 product, prefix step."""
 
     def __init__(self, prefix, scales):
-        self.inv = torch.tensor(scales["inv"], dtype=torch.float32)
-        self.off = torch.tensor(scales["off"], dtype=torch.float32)
-        self.in_scale = torch.tensor(scales["in_scale"], dtype=torch.float32)
+        self.inv = torch.tensor(scales["inv"], dtype=torch.float32, device=DEV)
+        self.off = torch.tensor(scales["off"], dtype=torch.float32, device=DEV)
+        self.in_scale = torch.tensor(scales["in_scale"], dtype=torch.float32, device=DEV)
         k = self.in_scale.numel()
-        self.q = torch.from_numpy(np.fromfile(f"{prefix}.q.i8", np.int8).astype(np.float64).reshape(-1, k))
-        self.S = t15(torch.from_numpy(np.fromfile(f"{prefix}.S.f32", "<f4")))
-        self.B = t15(torch.from_numpy(np.fromfile(f"{prefix}.B.f32", "<f4")))
+        q = torch.from_numpy(np.fromfile(f"{prefix}.q.i8", np.int8).reshape(-1, k))
+        # integer products are exact in FP64; a GPU keeps the INT8 codes and widens them per call
+        self.q = q.double() if DEV.type == "cpu" else q.to(DEV)
+        self.S = t15(torch.from_numpy(np.fromfile(f"{prefix}.S.f32", "<f4")).to(DEV))
+        self.B = t15(torch.from_numpy(np.fromfile(f"{prefix}.B.f32", "<f4")).to(DEV))
+
+    def weights(self):
+        return self.q if self.q.dtype == torch.float64 else self.q.double()
 
     def __call__(self, x, chunk=2048):
         outs = []
+        q = self.weights()
         for i in range(0, x.shape[0], chunk):
             xs = x[i:i + chunk].float() * self.in_scale
             gain = xs.abs().amax(1, keepdim=True).clamp_min(1e-8)
             xn = xs * (1.0 / gain)
             t = r15(r15(t15(xn) * self.inv) + self.off)
             qx = torch.clamp(torch.round(t), -128, 127).double()
-            acc = (qx @ self.q.t()).float()
+            acc = (qx @ q.t()).float()
             y = r15(r15(self.S * r15(acc)) + self.B)
             outs.append(y * gain)
         return torch.cat(outs)
@@ -126,6 +137,15 @@ class Qwen3:
         freqs = torch.outer(pos, inv_freq)
         self.cos, self.sin = freqs.cos(), freqs.sin()
 
+    def to(self, dev):
+        """Move the emulated model's tensors (not the FP32 reference self.hf) to `dev`."""
+        for k in ("embed", "embed16", "final_norm", "head_w", "cos", "sin"):
+            setattr(self, k, getattr(self, k).to(dev))
+        for lay in self.layers:
+            for k in lay:
+                lay[k] = lay[k].to(dev)
+        return self
+
     def rms(self, x, w):
         return (x * (1.0 / torch.sqrt((x * x).mean(-1, keepdim=True) + self.eps))) * w
 
@@ -152,7 +172,7 @@ class Qwen3:
         k = k.repeat_interleave(rep, 1)
         v = v.repeat_interleave(rep, 1)
         s = torch.einsum("thd,uhd->htu", q, k) / math.sqrt(self.hd)
-        s = s.masked_fill(torch.triu(torch.ones(n, n, dtype=torch.bool), 1), float("-inf"))
+        s = s.masked_fill(torch.triu(torch.ones(n, n, dtype=torch.bool, device=s.device), 1), float("-inf"))
         return torch.einsum("htu,uhd->thd", s.softmax(-1), v).reshape(n, qw)
 
     def layer_parts(self, i, hidden, seqs, n, until=None):
@@ -178,7 +198,7 @@ class Qwen3:
 
     def logits(self, ids):
         n = ids.numel()
-        hidden = self.embed16[ids]
+        hidden = self.embed16[ids.to(self.embed16.device)]
         for i in range(self.L):
             hidden = self.layer_parts(i, hidden, 1, n)
         return self.project("head", self.head_w, self.rms(hidden, self.final_norm))
@@ -238,6 +258,7 @@ def conv_model(path, w):
     import onnx
     from onnx import TensorProto, helper, numpy_helper
     n, k = w.shape
+    w = w.cpu()
     g = helper.make_graph([helper.make_node("Conv", ["x", "const_0"], ["y"], name="y", kernel_shape=[1, 1])], "g",
                           [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, k, 1, 1])],
                           [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, n, 1, 1])],
@@ -315,8 +336,8 @@ class Rotation:
         shp = x.shape
         x = x.reshape(-1, self.k).float()
         if self.flip is not None:
-            x = x * self.flip
-        return (x.reshape(-1, self.k // self.block, self.block) @ self.h).reshape(shp)
+            x = x * self.flip.to(x.device)
+        return (x.reshape(-1, self.k // self.block, self.block) @ self.h.to(x.device)).reshape(shp)
 
     def to_json(self):
         signs = None if self.signs is None else np.packbits(self.signs, bitorder="little").tobytes().hex()
@@ -327,13 +348,13 @@ def fold_rotation(m, signed=False, seed=3000):
     """Rotate the residual stream of a Qwen3 model offline (out of place, m.hf untouched). Returns
     the record for quant.json. Random signs are optional: on Qwen3-1.7B they changed W6 KL by
     less than the run-to-run spread of the recipes, so the default is the plain Hadamard."""
-    d, hd = m.D, m.hd
+    d, hd, dev = m.D, m.hd, m.embed.device
     block = d & (-d)
-    r = torch.block_diag(*([hadamard(block).double()] * (d // block)))
+    r = torch.block_diag(*([hadamard(block).double()] * (d // block))).to(dev)
     signs = np.random.default_rng(seed + d).integers(0, 2, d).astype(bool) if signed else None
     if signed:
-        r = torch.from_numpy(np.where(signs, -1.0, 1.0))[:, None] * r
-    rh = hadamard(hd).double()
+        r = torch.from_numpy(np.where(signs, -1.0, 1.0)).to(dev)[:, None] * r
+    rh = hadamard(hd).double().to(dev)
     m.embed = (m.embed.double() @ r).float()
     m.embed16 = m.embed.half().float()
     for lay in m.layers:
@@ -424,7 +445,7 @@ def compile_group(a, name, w, x, split=None):
     stale = key is not None and (not stamp.exists() or stamp.read_text() != key)
     if stale or not (js.exists() and first.exists() and Path(f"{prefix}.B.f32").exists()):
         conv_model(tmp / f"{name}.onnx", w)
-        np.save(tmp / f"{name}.npy", x.numpy())
+        np.save(tmp / f"{name}.npy", x.cpu().numpy())
         cmd = [a.dxcc, "compile", str(tmp / f"{name}.onnx"), "--calib", str(tmp / f"{name}.npy"),
                "-o", str(graphs / f"{name}.dxnn"), "--plus", a.method, "--scales", str(js), "--tensors", str(prefix)]
         if split:
@@ -481,7 +502,7 @@ def collect_importance(a, name, x):
     """Sum of squared calibration inputs for --imatrix-out, under llama.cpp's tensor names."""
     if a.imatrix_out is None:
         return
-    sq = (x.double() ** 2).sum(0).numpy()
+    sq = (x.double() ** 2).sum(0).cpu().numpy()
     for entry in a.imx.group_entries(name)[:1 if name == "head" else None]:
         a.collected.add(entry, sq, x.shape[0])
 
@@ -507,7 +528,7 @@ def write_pack(a, m):
     norms = []
     for lay in m.layers:
         norms += [lay["in_norm"], lay["post_norm"], lay["q_norm"], lay["k_norm"]]
-    torch.cat(norms + [m.final_norm]).numpy().astype("<f4").tofile(out / "norms.f32")
+    torch.cat(norms + [m.final_norm]).cpu().numpy().astype("<f4").tofile(out / "norms.f32")
     widths = {"qkv": (m.D, (m.H + 2 * m.KV) * m.hd), "o": (m.H * m.hd, m.D), "mlp_in": (m.D, 2 * m.F), "mlp_out": (m.F, m.D)}
     parts = []
     for i in range(m.L):
@@ -515,8 +536,8 @@ def write_pack(a, m):
             parts += [np.asarray(sc(f"l{i:02}_{g}"), "<f4"), np.ones(n_out, "<f4")]
     np.concatenate(parts).tofile(out / "balanced.f32")
     np.asarray(sc("head"), "<f4").tofile(out / "head_scale.f32")
-    m.embed.half().numpy().tofile(out / "embed_head.f16")
-    torch.cat([m.cos, m.sin], 1).numpy().astype("<f4").tofile(out / "rotary.f32")
+    m.embed.half().cpu().numpy().tofile(out / "embed_head.f16")
+    torch.cat([m.cos, m.sin], 1).cpu().numpy().astype("<f4").tofile(out / "rotary.f32")
     if a.widths is not None or a.im is not None or a.rotate:
         write_quant_json(a, m, out)
 
@@ -569,7 +590,11 @@ def build_layer(a, m, i, hidden, seqs, n):
 
 @torch.no_grad()
 def build(a):
+    global DEV
     torch.set_num_threads(a.threads)
+    DEV = torch.device(a.device)
+    if DEV.type == "cuda":
+        torch.backends.cuda.matmul.fp32_precision = "ieee"
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model, local_files_only=True)
     m = Qwen3(a.model)
@@ -578,13 +603,14 @@ def build(a):
     if a.rotate and a.im is not None:
         raise SystemExit("--rotate with --imatrix: the importance of rotated inputs is not a diagonal; use one of them")
     a.rotations = {}
+    m.to(DEV)
     a.fold = fold_rotation(m, signed=a.rotate == "fold-signed") if a.rotate in ("fold", "fold-signed") else None
     if a.imatrix_out:
         a.imx = a.imx or imatrix_module()
         a.collected = a.imx.Imatrix()
     cal = torch.stack(wiki(tok, a.wiki_train, a.ncal, a.seqlen, offset=1000))
     seqs, n = cal.shape
-    hidden = m.embed16[cal.reshape(-1)]
+    hidden = m.embed16[cal.reshape(-1).to(DEV)]
     t0 = time.time()
     layers = range(m.L) if a.layers is None else range(a.layers)
     for i in layers:
@@ -608,7 +634,7 @@ def build(a):
         mq, mf = Metrics(), Metrics()
         for s in group.values():
             ref = m.hf(s[None]).logits[0, :-1]
-            mq.add(m.logits(s)[:-1], ref, s)
+            mq.add(m.logits(s)[:-1].cpu(), ref, s)
         res[name] = mq.result()
         print(name, json.dumps(res[name]), flush=True)
     (Path(a.out) / "emulated.json").write_text(json.dumps(res, indent=1))
@@ -667,6 +693,8 @@ def main():
                    "Hadamard (fold-signed adds random signs; no runtime change); search = per-group input rotation "
                    "(experimental, needs host rotation)")
     p.add_argument("--threads", type=int, default=16)
+    p.add_argument("--device", default="cpu", help="build: torch device for the emulated model (e.g. cuda); the "
+                   "FP32 references stay on the CPU and dxcc always runs on the CPU")
     p.add_argument("--ids", help="score: directory with the ids files")
     p.add_argument("--logits", help="score: directory with <stem>.logits.f32")
     p.add_argument("--json", help="score: write the result here")
