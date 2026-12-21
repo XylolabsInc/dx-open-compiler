@@ -5,7 +5,7 @@
 test_npu_attn.py --bin DIR [--heads 16 --kv 8] [--context 256]
 DIR holds dxcc and dxcc-sim. The per-head attention graph must equal the `dxcc resident` one, the
 staging graph must copy its placeholder row, and every head of the grouped graph must reproduce
-the per-head graph's output bit for bit. The per-head output stays within 2e-3 + 2e-3 * |ref| of FP32
+the per-head graph's output bit for bit, as must every head of the per-layer graph. The per-head output stays within 2e-3 + 2e-3 * |ref| of FP32
 attention (scores up to 16x the unit scale; the maximum error is printed).
 """
 
@@ -81,4 +81,15 @@ for live, scale in ((17, 1.5), (CTX, 4.0)):
         assert all(abs(a - b) <= 2e-3 + 2e-3 * abs(b) for a, b in zip(single, want)), (live, h, err)
         worst = max(worst, err)
 print(f"attention-g{G}: every head equals the per-head graph; FP32 attention max_abs={worst:.3g}")
+
+# Per-layer graph: [Q, new K and V rows, one unused row, mask, (K_j, V_j) per KV head].
+KV = args.kv
+staged = [f32(rng.gauss(0, 1)) for _ in range((args.heads + 2 * KV) * HD + HD)]
+mask = list(struct.unpack(f"<{CTX}f", mask_rows[4 * CTX * 40:4 * CTX * 41]))
+slabs = [[f32(rng.gauss(0, 1.5 if i < CTX * HD else 1)) for i in range(2 * CTX * HD)] for _ in range(KV)]
+layer, _ = run(na / "attention-layer.dxnn", staged + mask + [a for slab in slabs for a in slab])
+for h in range(args.heads):
+    _, single = run(na / "attention.dxnn", staged[h * HD:(h + 1) * HD] + mask + slabs[h // G])
+    assert struct.pack(f"<{HD}f", *layer[h * HD:(h + 1) * HD]) == single, ("layer", h)
+print(f"attention-layer: every head of {args.heads} equals the per-head graph")
 print("NPU_ATTN_OK")

@@ -496,6 +496,32 @@ pub fn attention_group(context: usize, heads: usize) -> Result<NpuGraph> {
     finish(g)
 }
 
+/// All heads of one layer: [Q (heads x 128), new K and V rows (2 x kv x
+/// 128), 128 unused, mask, then K and V for each KV head] -> [O]. A
+/// staging call uploads the first block in place; its 128-float output
+/// lands in the unused row. Each head repeats the single-head commands.
+pub fn attention_layer(context: usize, heads: usize, kv: usize) -> Result<NpuGraph> {
+    if !(64..=2048).contains(&context) || !context.is_multiple_of(64) {
+        return unsupported("invalid resident context");
+    }
+    if heads == 0 || heads > 64 || kv == 0 || !heads.is_multiple_of(kv) {
+        return unsupported("invalid GQA shape");
+    }
+    const D: usize = 128;
+    let staged = (heads + 2 * kv) * D;
+    let slab = 2 * context * D;
+    let mut g = GraphBuilder::new(heads * D);
+    let x = g.input_f32(staged + D + context + kv * slab)?;
+    let mask = x.slice(staged + D, context);
+    let out = g.output();
+    for h in 0..heads {
+        let at = staged + D + context + h / (heads / kv) * slab;
+        let (k, v) = (x.slice(at, context * D), x.slice(at + context * D, context * D));
+        attend(&mut g, x.slice(h * D, D), mask, k, v, out.slice(h * D, D))?;
+    }
+    finish(g)
+}
+
 fn attend(g: &mut GraphBuilder, query: Tensor, mask: Tensor, k: Tensor, v: Tensor, out: Tensor) -> Result<()> {
     const D: usize = 128;
     const TILE: usize = D * 16;
@@ -810,6 +836,11 @@ mod tests {
     fn grouped_attention_adds_no_command_form() {
         let single: std::collections::HashSet<_> =
             dxcc_command::decode(&attention(256).unwrap().rmap).unwrap().iter().map(address_free).collect();
+        let layer = attention_layer(256, 16, 8).unwrap();
+        assert_eq!(layer.commands, 16 * single_len());
+        for (i, c) in dxcc_command::decode(&layer.rmap).unwrap().iter().enumerate() {
+            assert!(single.contains(&address_free(c)), "layer command {i}: {c:?}");
+        }
         for heads in [2, 4] {
             let g = attention_group(256, heads).unwrap();
             let cmds = dxcc_command::decode(&g.rmap).unwrap();

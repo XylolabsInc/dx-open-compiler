@@ -30,9 +30,9 @@ fn causal(ctx: usize) -> Vec<u8> {
     (0..ctx * ctx).flat_map(|i| if i % ctx <= i / ctx { 0f32 } else { -1e6f32 }.to_le_bytes()).collect()
 }
 
-/// Graphs for host-light decode: per-head and per-KV-head attention over
-/// device-resident KV slabs, 128-float and mask-row moves, and the staging
-/// graph whose input carries one layer's rotated Q, K and V.
+/// Graphs for host-light decode: per-head, per-KV-head and per-layer
+/// attention over device-resident KV slabs, 128-float and mask-row moves,
+/// and the staging graph whose input carries one layer's rotated Q, K and V.
 pub fn npu_attn(pack: &Path, ctx: usize, out: &Path) -> Result<()> {
     let Dims { text, d, .. } = dims(pack, ctx)?;
     let [_, _, _, h, kv, ..] = d;
@@ -49,6 +49,7 @@ pub fn npu_attn(pack: &Path, ctx: usize, out: &Path) -> Result<()> {
     if group > 1 {
         emit(&format!("attention-g{group}"), r::attention_group(ctx, group)?)?;
     }
+    emit("attention-layer", r::attention_layer(ctx, h, kv)?)?;
     fs::write(out.join("causal.f32"), causal(ctx))?;
     fs::write(out.join("npu-attn.txt"), format!("QWEN3-A1 {ctx} {text}"))?;
     Ok(())
