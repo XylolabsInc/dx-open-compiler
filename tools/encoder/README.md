@@ -70,3 +70,39 @@ Use the tokenizer outside this runner for transcripts.
 
 Run `python tools/encoder/test_speech.py` with DXRT_BIN and DXCC_BIN set.
 The test uses reduced, seeded checkpoints and PyTorch FP32 references.
+
+## Vision
+
+Length now counts patches. Supply one little-endian FP32 row of 768 values
+per 16 by 16 RGB patch. The grid is in height, width order. Run the matching
+processor for decoding, resizing and tiling first, then omit padded patches.
+
+* `granite-vision` uses normalized pixels in channel, row, column order
+  within each patch. Use `--length 576` for a single base view. To add tiles,
+  concatenate the base view and all tiles in raster order, with
+  `--length 1152 --grid 1 1 --image-size 384 384` for a square example.
+  Specify the original image size for unpadding. The SigLIP encoder has
+  learned positions, 72-wide attention heads and a 4304-wide MLP. The
+  lowering pads each head to 128 and the MLP to 4352, leaving the attention
+  scale unchanged. It projects four intermediate features and four spatial
+  offsets with windowed Q-Formers. The two GELUs use different graphs.
+* `gemma4-vision` takes pixels in [0,1] in row, column, channel order within
+  each patch. Use `--grid 42 60 --length 2520` for a valid 42 by 60 grid.
+  Both dimensions must be multiples of three. The bank applies pixel
+  scaling, two-axis position embeddings and RoPE, clipped linear layers,
+  spatial mean pooling, RMSNorm and the final language-space projection.
+
+```sh
+python tools/encoder/export.py granite-vision --model "$MODEL" --length 576 -o "$BANK"
+"$DXRT_BIN/dx_open_encoder" --pack "$BANK" --plan
+"$DXRT_BIN/dx_open_encoder" --pack "$BANK" --input patches.f32 --output rows.f32 --simulate "$DXCC_BIN/dxcc-sim"
+python tools/encoder/test_vision.py
+```
+
+The last calls form an optional feature export. The CLI returns a raw
+FP32 array shaped [number of spans, frames, output] in manifest order.
+Granite uses decoder layers 9, 6, 3, 0, 12, 15, 18 and 21. Gemma uses
+layer 0. Use the runtime's `Plan::vision_spans` and `Plan::run(input, false)`
+to retain the features in a live session. This interface stops at the
+tower output. It does not run a language decoder. Full grids require
+millions of individual launches. Check the plan before attempting a run.

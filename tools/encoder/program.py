@@ -256,3 +256,24 @@ class Program(Bank):
 
     def phase(self):
         self.meta["phase"].append(self.calls.tell() // 20)
+
+
+def norm(p, xs, gamma):
+    weight = p.const(gamma)
+    return [p.op("rms", x, weight, scale=1e-6) for x in xs]
+
+
+def residual(p, xs, ys):
+    return [p.op("add", x, y) for x, y in zip(xs, ys, strict=True)]
+
+
+def replace(p, xs, ys):
+    for dst, src in zip(xs, ys, strict=True):
+        p.move(src, dst)
+
+
+def rotary(positions, hd, theta):
+    """One or two position coordinates per row. Frequency restarts per axis."""
+    positions = np.asarray(positions)
+    width = hd // positions.shape[1]
+    return positions[..., None] * theta ** (-np.arange(0, width, 2) / width)

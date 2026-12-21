@@ -166,14 +166,76 @@ fn sigmoid(g: &mut GraphBuilder, z: Tensor, y: Tensor, tanh: bool) -> Result<()>
     Ok(())
 }
 
+// GELU(x) = ReLU(x) - |x| Phi(-|x|). Tabulate the second term as
+// local cubics. The last segment has zero correction, so large inputs
+// never enter a polynomial with growing powers of x.
+fn gaussian_gelu(g: &mut GraphBuilder, x: Tensor, y: Tensor) -> Result<()> {
+    const H: f64 = 0.375;
+    let density = |z: f64| (-0.5 * z * z).exp() / std::f64::consts::TAU.sqrt();
+    let mut table = Pwl::linear(0.);
+    table.breaks = std::array::from_fn(|i| ((i + 1) as f64 * H) as f32);
+    let mut local = table.clone();
+    let mut coeff = [table.clone(), table.clone(), table.clone(), table.clone()];
+    let mut tail = 0.5;
+    for i in 0..15 {
+        let a = i as f64 * H;
+        let b = a + H;
+        let (u, du) = (-a * tail, a * density(a) - tail);
+        // Composite Simpson rule at graph construction time only.
+        for j in 0..8 {
+            let z = a + j as f64 * H / 8.;
+            tail -= (density(z) + 4. * density(z + H / 16.) + density(z + H / 8.)) * H / 48.;
+        }
+        let (v, dv) = (-b * tail, b * density(b) - tail);
+        let slope = (v - u) / H;
+        local.slope[i] = 1.;
+        local.icpt[i] = -a as f32;
+        coeff[0].icpt[i] = u as f32;
+        coeff[1].icpt[i] = du as f32;
+        coeff[2].icpt[i] = ((3. * slope - 2. * du - dv) / H) as f32;
+        coeff[3].icpt[i] = ((du + dv - 2. * slope) / (H * H)) as f32;
+    }
+    let mag = g.alloc_f32(x.ch)?;
+    let t = g.alloc_f32(x.ch)?;
+    let c = g.alloc_f32(x.ch)?;
+    g.act(x, &magnitude(), mag)?;
+    g.act(mag, &local, t)?;
+    g.act(mag, &coeff[3], y)?;
+    for polynomial in coeff[..3].iter().rev() {
+        g.act(mag, polynomial, c)?;
+        g.binary(Mul, y, t, y)?;
+        g.binary(Add, y, c, y)?;
+    }
+    let mut relu = Pwl::linear(1.);
+    relu.slope[..8].fill(0.);
+    g.act(x, &relu, c)?;
+    g.binary(Add, y, c, y)
+}
+
 pub fn activation(n: usize, kind: &str) -> Result<NpuGraph> {
     width(n)?;
     let gated = matches!(kind, "glu" | "geglu");
     let mut g = GraphBuilder::new(n);
-    let input = g.input_f32(if gated { 2 * n } else { n })?;
+    let input = g.input_f32(if gated {
+        2 * n
+    } else if kind == "clip" {
+        3 * n
+    } else {
+        n
+    })?;
     let x = input.slice(0, n);
     let y = g.output();
     match kind {
+        "clip" => {
+            let upper = g.alloc_f32(n)?;
+            g.scale(x, 1., y)?;
+            max_pair(&mut g, y, input.slice(n, n), y)?;
+            g.scale(y, -1., y)?;
+            g.scale(input.slice(2 * n, n), -1., upper)?;
+            max_pair(&mut g, y, upper, y)?;
+            g.scale(y, -1., y)?;
+        }
+        "gelu_erf" => gaussian_gelu(&mut g, x, y)?,
         "relu" => {
             let mut relu = Pwl::linear(1.);
             relu.slope[..8].fill(0.);

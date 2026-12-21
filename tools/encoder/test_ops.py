@@ -52,6 +52,9 @@ def test_graphs():
         for n in (640, 2048, 3072, 4352):
             x, up = rand(n)*4, rand(n)
             gelu = F.gelu(x, approximate="tanh")
+            check(f"gelu_erf-{n}", run("gelu_erf", n, [x]), F.gelu(x))
+            lo, hi = torch.full_like(x, -1.875), torch.full_like(x, 2.125)
+            check(f"clip-{n}", run("clip", n, [x, lo, hi]), x.clamp(lo, hi))
             for kind, ref in (("silu", F.silu(x)), ("sigmoid", x.sigmoid()), ("tanh", x.tanh()),
                               ("relu", x.relu()), ("glu", x*up.sigmoid()), ("gelu", gelu),
                               ("geglu", gelu*up), ("swiglu", F.silu(x)*up)):

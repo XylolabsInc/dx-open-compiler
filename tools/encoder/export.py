@@ -8,8 +8,9 @@ from pathlib import Path
 
 import numpy as np
 
-from program import Program
+from program import Program, norm, residual, replace, rotary
 from speech import speech
+from vision import vision
 
 
 class Checkpoint:
@@ -30,27 +31,6 @@ class Checkpoint:
 
 def project(p, w, key, xs, bits=8):
     return p.project(key, xs, w[key + ".weight"], bits=bits)
-
-
-def norm(p, xs, gamma):
-    weight = p.const(gamma)
-    return [p.op("rms", x, weight, scale=1e-6) for x in xs]
-
-
-def residual(p, xs, ys):
-    return [p.op("add", x, y) for x, y in zip(xs, ys, strict=True)]
-
-
-def replace(p, xs, ys):
-    for dst, src in zip(xs, ys, strict=True):
-        p.move(src, dst)
-
-
-def rotary(positions, hd, theta):
-    """One or two position coordinates per row. Frequency restarts per axis."""
-    positions = np.asarray(positions)
-    width = hd // positions.shape[1]
-    return positions[..., None] * theta ** (-np.arange(0, width, 2) / width)
 
 
 def embedding(p, w, config):
@@ -123,12 +103,44 @@ def embedding(p, w, config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("family", choices=["qwen3", "embeddinggemma2", "granite-ctc", "nemotron"])
+    parser.add_argument(
+        "family",
+        choices=["qwen3", "embeddinggemma2", "granite-ctc", "nemotron", "granite-vision", "gemma4-vision"],
+    )
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--length", type=int, required=True)
     parser.add_argument("-o", "--output", type=Path, required=True)
+    parser.add_argument(
+        "--grid",
+        type=int,
+        nargs=2,
+        metavar=("H", "W"),
+        help="Granite tile grid after the base view, or Gemma patch grid",
+    )
+    parser.add_argument(
+        "--image-size",
+        type=int,
+        nargs=2,
+        metavar=("H", "W"),
+        help="Original Granite image size for unpadding",
+    )
     args = parser.parse_args()
     c = json.loads((args.model / "config.json").read_text())
+    if args.family.endswith("-vision"):
+        v = c["vision_config"]
+        if (v["hidden_size"], v["num_hidden_layers"], v["patch_size"]) != {
+            "granite-vision": (1152, 27, 16),
+            "gemma4-vision": (768, 16, 16),
+        }[args.family]:
+            parser.error("unexpected vision checkpoint dimensions")
+        if not 1 <= args.length <= (6336 if args.family == "granite-vision" else 4096):
+            parser.error("invalid patch count")
+        args.output.mkdir(parents=True)
+        with Program(args.output, args.family, args.length) as p:
+            vision(p, Checkpoint(args.model), c, args.grid, args.image_size)
+        return
+    if args.grid or args.image_size:
+        parser.error("grid and image size are for vision only")
     if not 1 <= args.length <= 4096:
         parser.error("length must be in 1..4096")
     text = c.get("text_config", c.get("encoder_config", c))
