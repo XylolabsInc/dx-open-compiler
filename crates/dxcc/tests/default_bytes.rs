@@ -3,7 +3,9 @@
 //! Default builds stay byte-identical: SHA-256 of files written by `dxcc` with no mixed-width or
 //! importance options, pinned from the build before those options existed (main 3190b61, x86_64
 //! Linux). The inputs are the fixtures in tests/fixtures/quant (64 inputs, 48 outputs, 1024
-//! calibration tokens) and tests/fixtures/pack.
+//! calibration tokens) and tests/fixtures/pack. Compiled files name the workspace version in
+//! their metadata, so a version bump changes those pins and nothing else (0.1.0 to 0.1.1 changed
+//! two bytes per file).
 
 use dxcc::npy;
 use sha2::{Digest, Sha256};
@@ -66,13 +68,13 @@ fn default_compile_and_pack_bytes_are_pinned() {
     r.dxcc(&["pack", "sconv.dxnn", "sconv.auto.dxnn", "--compact-prefetch"]);
     r.dxcc(&["pack", "minmax.dxnn", "minmax.w8.dxnn", "--bits", "8"]);
     r.check(&[
-        ("minmax.dxnn", "6291066db456fc55c2f8ddbec038441730f5af0662dd7badb779ca6d5e359f7f"),
-        ("mse.dxnn", "6291066db456fc55c2f8ddbec038441730f5af0662dd7badb779ca6d5e359f7f"),
-        ("gptq.dxnn", "c9f35d3e294fa7ca18c5faf9decf7a6ff3ebe6caa22d1cc1979f3828e50e066d"),
-        ("p99.dxnn", "9dd399ccb7ed20ccbeb7b011d60fc9ea7791b12a6393991bebf6134740f2b610"),
+        ("minmax.dxnn", "ed02562ab99f1f97436eaaec2779c79fcb3001516d693d0c41b120cacefd2892"),
+        ("mse.dxnn", "ed02562ab99f1f97436eaaec2779c79fcb3001516d693d0c41b120cacefd2892"),
+        ("gptq.dxnn", "9e73a72b98a70babcbbc10c6e86d51fcfa64c413626951f758fa5f68d048267c"),
+        ("p99.dxnn", "d820b2b36a5f85e0ac50b8399c25e0be3844d3df07dc4d7ab63e5ba4414985a2"),
         ("ffn.auto.dxnn", "d3023977a6b998b46a3ab7d0c658b9969f1195a125df276cd3a6758063204630"),
         ("sconv.auto.dxnn", "43f60c191b6a6ed57b0044039997ddf4e80e0f18d00a1006c21564c9c3a9fc9e"),
-        ("minmax.w8.dxnn", "6291066db456fc55c2f8ddbec038441730f5af0662dd7badb779ca6d5e359f7f"),
+        ("minmax.w8.dxnn", "ed02562ab99f1f97436eaaec2779c79fcb3001516d693d0c41b120cacefd2892"),
     ]);
 }
 
@@ -88,21 +90,21 @@ fn default_plus_bytes_are_pinned() {
     }
     r.dxcc(&["compile", "lin.onnx", "--calib", "x.npy", "-o", "split.dxnn", "--plus", "plus", "--scales", "split.json", "--split", "32"]);
     r.check(&[
-        ("rtn.dxnn", "94bb6c41b9b74f4b32e08838a4c8b7f262f35e08e89bca31c3221b1d03f93c08"),
+        ("rtn.dxnn", "25dac113aed5eb0a3b2f7ed94efbb31c203fefce58476b09b765aa4a23352ab0"),
         ("rtn.json", "d085aeaea7653a09bab20d1884c31a19e5275818a998c915d46dcc4dd92f04fc"),
         ("rtn.t.q.i8", "143a20da78cbd6d7e18236f4c5438280700bf008300c9ce2d1586d8394b50c31"),
-        ("search.dxnn", "4eee7ad375367956b71d1a0067b7fce21f60ba96339de4a2b8b3ba71b1166217"),
+        ("search.dxnn", "2074c6edca0e7c81f658b33e40657d0716c9cb12e73b0c7d466b9f996694bbf4"),
         ("search.json", "00bfa9ee245ef7f2f2159062bb22fbbb102cfd4b30a6f2680eb8c89161cce144"),
-        ("gptq.dxnn", "f6f7951092c260f0644718f8e786a096e461e0cfcd5b455050e19923c9f3325a"),
+        ("gptq.dxnn", "15f54d88b003b58d89a815c2b990b67b3faeff29f6cece193c021b33405f842d"),
         ("gptq.json", "bdf919a5707364e4862505b8fad5961b6e3528993c4b038d0b26d50d559eb39a"),
         ("gptq.t.B.f32", "e08f0e54f9b864e2f6b95e12f3a8ace7b7cece953c1d03e43bcb8d336e4d862e"),
-        ("plus.dxnn", "1141057b526b7c94db2ca28cacb77a1673c6b25a4826da6eedb21045e3671838"),
+        ("plus.dxnn", "cf967b2ab19eb675b84f74f66cbf5ac5e719d4bd5997632a2c60118ce8302f32"),
         ("plus.json", "9da0c836aa3c95d1b42a57bb5efe80771d70c54ff62865ce9dd65526375f19b4"),
         ("plus.t.q.i8", "3a1b324ecf15a114413b4b5412275f10e54cc29729a4114c587bd046f1115595"),
         ("plus.t.S.f32", "46889df552be1e7d2d3dbbbd458a4b37b4983b4617762eccce1fda35c2d78a31"),
         ("plus.t.B.f32", "5fedebb10f4cc6e6d883225ef2fedf4efaceaab8c1f5314890d309e0e23764c3"),
-        ("split00.dxnn", "e81f69d1a55d923e04357cfcd44b29ca28c28b886d3f952362cfa0009cd913e3"),
-        ("split01.dxnn", "ea89e0b02b310e493b57b1c5165b9b72329d66bb5e22ad09edef95be8e7cc557"),
+        ("split00.dxnn", "157452fc53310daabf3324259852902422c38e4dd91227099bf2686ecc3d3904"),
+        ("split01.dxnn", "c4ec585176a11807aa9441f2bfb13c37eaebce36b0088e781748d0010a5f961d"),
         ("split.json", "cb2de6a73b5d2a9b44e8dd21aba8174981552684a281bddfd0d8b628eae576be"),
     ]);
 }
