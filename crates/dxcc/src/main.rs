@@ -252,6 +252,8 @@ enum Cmd {
         #[arg(long)]
         compact_ops: bool,
     },
+    /// Compile one reusable resident encoder kernel.
+    Encoder(resident::Encoder),
     /// Emit auxiliary DX-M1 decoder graphs for a Qwen3 pack, keeping projections intact.
     Resident {
         #[arg(long)]
@@ -1001,6 +1003,7 @@ fn main() -> Result<()> {
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
+        Cmd::Encoder(args) => resident::encoder(args)?,
         Cmd::Resident { pack, context, draws, seed, output } => resident::emit(&pack, context, draws, seed, &output)?,
         Cmd::Rmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
             let g = graphs::rmsnorm(d, eps, gamma.as_deref(), fast_rsqrt)?;
