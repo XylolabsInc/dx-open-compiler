@@ -704,6 +704,8 @@ fn resident_graph(g: NpuGraph) -> Graph {
 fn resident_row_rebinding_and_first_winner() {
     use dxcc_target::m1a_graph::resident;
     let mut dma = resident_graph(resident::copy(64).unwrap());
+    let ramp: Vec<_> = (0..64).map(|i| i as f32 / 64. - 32.).collect();
+    assert_eq!(dma.run(&[0.; 64]).unwrap(), ramp);
     assert!(dma.bind_weights(&[0; 255]).is_err());
     let values: Vec<_> = (0..64).map(|i| i as f32 / 37.).collect();
     dma.bind_weights(&values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();

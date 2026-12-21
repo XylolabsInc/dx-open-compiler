@@ -32,10 +32,18 @@ fn finish(mut g: GraphBuilder) -> Result<NpuGraph> {
 
 // WEIGHT is rebound to the selected device row. No host input is read.
 // Use one raw 8-bit fetch followed immediately by the matching store.
+// The stored placeholder is a finite ramp, so a standalone first run on
+// silicon shows whether the row was moved rather than returning zeros.
 fn fetch(g: &mut GraphBuilder, dst: Tensor) {
     let u = dst.units();
     let layer = g.next_layer();
-    g.weight.resize(u as usize * 64, 0);
+    assert!(g.weight.is_empty(), "the fetched row must start the WEIGHT region");
+    let len = u as usize * 64;
+    g.weight = if dst.int8 {
+        (0..len).map(|i| ((i % 249) as i32 - 124) as i8 as u8).collect()
+    } else {
+        (0..len / 4).flat_map(|i| ((i % 4096) as f32 / 64. - 32.).to_le_bytes()).collect()
+    };
     let mut c = Command::default();
     c.set(120, NONE4);
     c.set(125, 0x40);
