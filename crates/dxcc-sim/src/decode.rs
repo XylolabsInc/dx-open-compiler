@@ -328,6 +328,8 @@ impl Words<'_> {
         }
         let (region, count) = match self.high(word) {
             0x4001 if kind == Kind::F32 => (Region::Input, 1),
+            // host-encoded INT8 codes, one segment per 64-channel block
+            cls @ 0x4001..=0x4fff if kind == Kind::I8 => (Region::Input, cls & 0xfff),
             cls @ 0xc001..=0xcfff if kind == Kind::I8 || cls == 0xc001 => (Region::Output, cls & 0xfff),
             cls => return Err(self.error(word, format!("unsupported main load descriptor {cls:#x}"))),
         };

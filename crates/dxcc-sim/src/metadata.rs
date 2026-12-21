@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 use dxcc_container::Dxnn;
+use dxcc_target::m1a_graph::FORMATTED_SCALE_BIAS;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -56,9 +57,15 @@ pub(crate) struct Io {
     pub(crate) size: usize,
     pub(crate) offset: usize,
     pub(crate) transposed: bool,
+    /// `FORMATTED` INT8 input: host codes in blocks of 64 channels, `[C / 64][pixel][64]`.
+    pub(crate) blocked: bool,
 }
 
 impl Io {
+    pub(crate) fn element_bytes(&self) -> usize {
+        if self.blocked { 1 } else { 4 }
+    }
+
     pub(crate) fn elements(&self) -> usize {
         self.channels * self.pixels
     }
@@ -89,8 +96,14 @@ fn io(mut tensors: Vec<Tensor>, region: &str, region_bytes: usize) -> Result<Io>
     }
     let t = tensors.pop().unwrap();
     let bad = |reason| format_error(format!("{region} tensor {:?}: {reason}", t.name));
-    if t.dtype != "FLOAT32" || t.dtype_encoded != "FLOAT32" || t.layout != "ALIGNED" || t.scale.is_some() || t.bias.is_some() {
-        return Err(bad("expected ALIGNED FLOAT32 with null scale and bias"));
+    let blocked = region == "INPUT"
+        && t.layout == "FORMATTED"
+        && t.dtype == "FLOAT32"
+        && t.dtype_encoded == "INT8"
+        && (t.scale, t.bias) == (Some(FORMATTED_SCALE_BIAS.0), Some(FORMATTED_SCALE_BIAS.1));
+    let aligned = t.dtype == "FLOAT32" && t.dtype_encoded == "FLOAT32" && t.layout == "ALIGNED" && t.scale.is_none() && t.bias.is_none();
+    if !aligned && !blocked {
+        return Err(bad("expected ALIGNED FLOAT32 with null scale and bias, or a FORMATTED INT8 input"));
     }
     if t.memory.name != region || t.memory.kind != "DRAM" || !t.memory.offset.is_multiple_of(64) {
         return Err(bad("unsupported I/O memory descriptor"));
@@ -109,11 +122,14 @@ fn io(mut tensors: Vec<Tensor>, region: &str, region_bytes: usize) -> Result<Io>
         return Err(bad("empty tensor or unsupported alignment"));
     }
     let row = channels.checked_next_multiple_of(t.align_unit).ok_or_else(|| bad("alignment overflows"))?;
-    let encoded = row.checked_mul(pixels).and_then(|v| v.checked_mul(4));
+    if blocked && (!transposed || t.align_unit != 64 || !channels.is_multiple_of(64)) {
+        return Err(bad("a FORMATTED input needs a transpose and whole 64-channel blocks"));
+    }
+    let encoded = row.checked_mul(pixels).and_then(|v| v.checked_mul(if blocked { 1 } else { 4 }));
     if encoded != Some(t.memory.size) || t.memory.offset.checked_add(t.memory.size).is_none_or(|end| end > region_bytes) {
         return Err(bad("size disagrees with the aligned shape or lies outside the memory region"));
     }
-    Ok(Io { name: t.name, shape: t.shape, channels, pixels, row, size: t.memory.size, offset: t.memory.offset, transposed })
+    Ok(Io { name: t.name, shape: t.shape, channels, pixels, row, size: t.memory.size, offset: t.memory.offset, transposed, blocked })
 }
 
 impl<'a> Metadata<'a> {

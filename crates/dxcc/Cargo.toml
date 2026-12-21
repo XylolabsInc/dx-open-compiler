@@ -29,3 +29,4 @@ rayon.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true
+dxcc-sim.workspace = true

@@ -132,6 +132,9 @@ impl Graph {
 
     /// Run one frame in the logical layout described by the graph's input and output shapes.
     pub fn run(&self, input: &[f32]) -> Result<Vec<f32>> {
+        if self.input.blocked {
+            return Err(Error::Input("this graph takes INT8 codes; use run_bytes".into()));
+        }
         if input.len() != self.input.elements() {
             return Err(Error::Input(format!(
                 "got {} FP32 inputs, expected {} for shape {:?}",
@@ -143,17 +146,22 @@ impl Graph {
         if let Some(i) = input.iter().position(|v| !v.is_finite()) {
             return Err(Error::Input(format!("input value {i} is not finite")));
         }
-        self.execute(input)
+        self.execute(&input.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
     }
 
-    /// Run a positive number of concatenated, unpadded little-endian FP32 frames.
+    /// Run a positive number of concatenated, unpadded little-endian FP32 frames. A graph with a host-encoded
+    /// `FORMATTED` input takes its INT8 codes instead, one byte per value in the same logical shape order.
     pub fn run_bytes(&self, input: &[u8], frames: usize) -> Result<Vec<u8>> {
-        let one = 4 * self.input.elements();
+        let one = self.input.element_bytes() * self.input.elements();
         if frames == 0 || one.checked_mul(frames) != Some(input.len()) {
             return Err(Error::Input(format!("got {} input bytes, expected {frames} positive frame(s) of {one} bytes each", input.len())));
         }
         let mut output = Vec::new();
         for frame in input.chunks_exact(one) {
+            if self.input.blocked {
+                output.extend(self.execute(frame)?.into_iter().flat_map(f32::to_le_bytes));
+                continue;
+            }
             let values: Vec<f32> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
             output.extend(self.run(&values)?.into_iter().flat_map(f32::to_le_bytes));
         }

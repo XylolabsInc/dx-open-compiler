@@ -28,6 +28,7 @@ dxcc-command = { path = "crates/dxcc-command" }
 dxcc-ir = { path = "crates/dxcc-ir" }
 dxcc-quant = { path = "crates/dxcc-quant" }
 dxcc-target = { path = "crates/dxcc-target" }
+dxcc-sim = { path = "crates/dxcc-sim" }
 dxcc-onnx = { path = "crates/dxcc-onnx" }
 dxcc-calib = { path = "crates/dxcc-calib" }
 dxcc-emit = { path = "crates/dxcc-emit" }

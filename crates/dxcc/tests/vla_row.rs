@@ -4,6 +4,7 @@
 use std::{fs, path::PathBuf, process::Command, time::SystemTime};
 
 use dxcc_pack::{hex_digest, sha256_bytes};
+use dxcc_target::m1a_cnn::{add24, mul24};
 
 #[test]
 fn existing_row_graphs_reemit_byte_for_byte() {
@@ -31,4 +32,41 @@ fn existing_row_graphs_reemit_byte_for_byte() {
         assert_eq!(hex_digest(&sha256_bytes(&actual)), digest, "{name}");
     }
     fs::remove_dir(scratch).unwrap();
+}
+
+/// The re-emitted graph fed with the host's INT8 codes gives the FP32-input graph's output bit for bit,
+/// for contiguous (one pixel chunk) and segmented input loads.
+#[test]
+fn host_encoded_graphs_match_the_fp32_input_graphs() {
+    let dir = std::env::temp_dir().join(format!("dxcc-vla-row-sim-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let dxcc = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_dxcc")).current_dir(&dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    for (k, n, s) in [(192usize, 1024usize, 128usize), (1536, 1024, 128), (2048, 2048, 128)] {
+        let w: Vec<f32> = (0..k * n).map(|i| ((i * 29) % 127) as f32 / 64. - 1.).collect();
+        let x: Vec<f32> = (0..k * s).map(|i| ((i * 7) % 131) as f32 / 65. - 1.).collect(); // channel-major
+        fs::write(dir.join("m.onnx"), dxcc_onnx::linear_model(k, n, &w, None, false, 18)).unwrap();
+        dxcc::npy::write_f32(dir.join("x.npy"), &[1, k, 1, s], &x).unwrap();
+        for f in ["g.dxnn", "h.dxnn"] {
+            let _ = fs::remove_file(dir.join(f));
+        }
+        dxcc(&["compile", "m.onnx", "--calib", "x.npy", "-o", "g.dxnn", "--prefill-seq", &s.to_string()]);
+        dxcc(&["vla-row", "g.dxnn", "-o", "h.dxnn"]);
+        dxcc(&["validate", "h.dxnn"]);
+        let d = dxcc_container::Dxnn::read(dir.join("h.dxnn")).unwrap();
+        let meta = d.section_json(&["compiled_data", "M1A_4K", "npu_0", "rmap_info"]).unwrap()["vla_input"].clone();
+        let word = |key: &str| f32::from_bits(meta[key].as_u64().unwrap() as u32);
+        let (inv, off) = (word("inv_bits"), word("off_bits"));
+        let t15 = dxcc_quant::numerics::t15;
+        let codes: Vec<u8> =
+            x.iter().map(|&v| add24(mul24(t15(v), t15(inv)), t15(off)).round_ties_even().clamp(-128., 127.) as i8 as u8).collect();
+        let raw: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let want = dxcc_sim::Graph::read(dir.join("g.dxnn")).unwrap().run_bytes(&raw, 1).unwrap();
+        let host = dxcc_sim::Graph::read(dir.join("h.dxnn")).unwrap();
+        assert!(host.run_bytes(&codes, 1).unwrap() == want, "{k}x{n} S={s}");
+        assert!(host.run_bytes(&raw, 1).is_err(), "FP32 bytes must be refused");
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

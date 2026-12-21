@@ -64,7 +64,8 @@ fn io_at(io: &Io, pixel: usize, channel: usize) -> usize {
 }
 
 impl Graph {
-    pub(crate) fn execute(&self, values: &[f32]) -> Result<Vec<f32>> {
+    /// `values` holds the logical input: little-endian FP32, or INT8 codes for a `FORMATTED` input.
+    pub(crate) fn execute(&self, values: &[u8]) -> Result<Vec<f32>> {
         let mut m = Machine {
             input: Memory::new(self.input_bytes)?,
             output: Memory::new(self.output_bytes)?,
@@ -77,12 +78,16 @@ impl Graph {
         let mut bytes = vec![0; self.input.size];
         for p in 0..self.input.pixels {
             for c in 0..self.input.channels {
-                let at = io_at(&self.input, p, c);
-                let v = values[self.input.logical_index(p, c)];
-                bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                let i = self.input.logical_index(p, c);
+                if self.input.blocked {
+                    bytes[(c / LANES * self.input.pixels + p) * LANES + c % LANES] = values[i];
+                } else {
+                    let at = io_at(&self.input, p, c);
+                    bytes[at..at + 4].copy_from_slice(&values[4 * i..4 * i + 4]);
+                }
             }
         }
-        m.input.write(self.input.offset, &bytes, Kind::F32);
+        m.input.write(self.input.offset, &bytes, if self.input.blocked { Kind::I8 } else { Kind::F32 });
         for step in &self.steps {
             m.run(step)?;
         }
