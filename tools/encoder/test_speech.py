@@ -47,7 +47,17 @@ class Audio(Fixture):
                 self.weight(key + ".bias", size, gain=0.07)
         w = torch.from_numpy(self.w[key + ".weight"])
         b = torch.from_numpy(self.w[key + ".bias"]) if bias else None
-        return F.linear(x, w, b)
+        y = F.linear(x, w, b)
+        if key.endswith((".linear2", ".o_proj", "conv2", "lin2")) or key in {
+            "encoder.subsampling.linear",
+            "encoder.out",
+            "encoder.out_mid",
+            "encoder_projector",
+        }:
+            self.p.targets[key].append(y)
+        if key in ("decoder.decoder_projector", "joint.head") and key not in self.p.targets:
+            self.p.targets[key].append(y)
+        return y
 
     def ln(self, x, key):
         gamma = self.weight(key + ".weight", x.size(-1))

@@ -106,3 +106,16 @@ layer 0. Use the runtime's `Plan::vision_spans` and `Plan::run(input, false)`
 to retain the features in a live session. This interface stops at the
 tower output. It does not run a language decoder. Full grids require
 millions of individual launches. Check the plan before attempting a run.
+
+## Interpreting the tests
+
+`test_ops.py` compares individual kernels at model widths. The three
+fixture scripts also replay each static launch once in `numeric.py`
+using its simulated inputs for a local PyTorch FP32 reference. This walks
+the first predictor and joint call in a transducer. The CLI then tests
+the complete dynamic sequence. DMA, FP16 reconstruction and winners must
+be exact. The packed linear check uses the input converter's A8 codes
+and FP32 dot products. The separate `unquantized` metric compares
+against the original matrix on the same input. Stage errors include
+upstream quantization, scaling, biases and all intervening operators.
+Tests use generated parameters and do not measure trained model quality.

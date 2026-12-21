@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 from bank import BIN
 from export import embedding
-from program import Program
+from numeric import NumericProgram
 
 RT = Path(os.environ["DXRT_BIN"])
 
@@ -23,7 +23,7 @@ class Fixture:
     def __init__(self, root, family, length, vocab):
         self.root = root
         self.family = family
-        self.p = Program(root, family, length, vocab)
+        self.p = NumericProgram(root, family, length, vocab)
         self.w = {}
 
     def weight(self, key, *shape, gain=0.3):
@@ -32,6 +32,8 @@ class Fixture:
         return value
 
     def run(self, x, *, hybrid=False, fail=False):
+        if not fail and not hybrid:
+            self.p.check_once(x)
         src, dst = self.root / "in", self.root / "out"
         if isinstance(x, list):
             src.write_text(" ".join(map(str, x)))
@@ -107,9 +109,6 @@ def text_test(root, gemma):
         for name in names:
             f.w[prefix + key + name + ".weight"] = np.ones(width)
     f.w[prefix + "norm.weight"] = np.ones(width)
-    with f.p as p:
-        embedding(p, f.w, {"text_config": c} if gemma else c)
-    subprocess.run([RT / "dx_open_llm", "--embed", "--pack", root, "--plan"], check=True)
 
     def ref(ids):
         def mat(name):
@@ -126,7 +125,14 @@ def text_test(root, gemma):
             key = f"layers.{i}."
 
             def proj(x, name):
-                return F.linear(x, mat(key + name))
+                y = F.linear(x, mat(key + name))
+                graph = prefix + key + name
+                if (
+                    name in ("self_attn.o_proj", "mlp.down_proj", "ple_block.per_layer_projection")
+                    and graph not in f.p.targets
+                ):
+                    f.p.targets[graph].append(y)
+                return y
 
             q, k, v = [proj(norm(h), "self_attn." + s + "_proj").view(t, -1, d) for s in "qkv"]
             theta = 1e4 if gemma and i == 0 else 1e6
@@ -154,11 +160,21 @@ def text_test(root, gemma):
             if gemma:
                 z = F.gelu(proj(h, "ple_block.per_layer_input_gate"), approximate="tanh")
                 h = 0.87 * (h + norm(proj(z * cond[:, i], "ple_block.per_layer_projection")))
-        y = F.linear(norm(h), mat("embedding_projection")).mean(0) if gemma else norm(h[-1])
+        if gemma:
+            projected = F.linear(norm(h), mat("embedding_projection"))
+            if prefix + "embedding_projection" not in f.p.targets:
+                f.p.targets[prefix + "embedding_projection"].append(projected)
+            y = projected.mean(0)
+        else:
+            y = norm(h[-1])
         return F.normalize(y, dim=0)
 
     samples = [[0, 2, 191], [7, 8, 6], [33, 33, 1]]
     refs = torch.stack([ref(ids) for ids in samples])
+    with f.p as p:
+        embedding(p, f.w, {"text_config": c} if gemma else c)
+    subprocess.run([RT / "dx_open_llm", "--embed", "--pack", root, "--plan"], check=True)
+
     actual = torch.stack([f.run(ids) for ids in samples])
     cosine = F.cosine_similarity(actual, refs)
     print(

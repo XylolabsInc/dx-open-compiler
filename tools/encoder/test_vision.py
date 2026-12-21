@@ -50,6 +50,7 @@ def gemma_test(root):
     prefix = "model.vision_tower."
     key = prefix + "patch_embedder."
     x = F.linear(2 * patches - 1, f.weight(key + "input_proj.weight", n, 768))
+    f.p.targets[key + "input_proj"].append(x)
     positions = f.weight(key + "position_embedding_table", 2, w, n, gain=1.1)
     iy, ix = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
     x = x + positions[0, ix.flatten()] + positions[1, iy.flatten()]
@@ -139,6 +140,7 @@ def granite_test(root):
         .flatten(2)
         .transpose(1, 2)
     )
+    f.p.targets[emb + "patch_embedding"].extend(x.unbind(0))
     x = x + f.weight(emb + "position_embedding.weight", side**2, n)
     layer = prefix + "encoder.layers.0."
     z = ln(x, layer + "layer_norm1")
@@ -171,6 +173,7 @@ def granite_test(root):
         z = F.gelu(linear(y, block + "intermediate_query.dense", 192))
         y = ln(y + linear(z, block + "output_query.dense"), block + "output_query.LayerNorm", 1e-12)
         base, tile = linear(y, name + "out_linear", hidden).unbind(0)
+        f.p.targets[name + "out_linear"].extend([base, tile])
         tiled = torch.cat([tile.reshape(2, 2, hidden), newline.expand(2, 1, hidden)], 1)
         outputs.append(torch.cat([base, tiled.flatten(0, 1)]))
     with f.p as p:
