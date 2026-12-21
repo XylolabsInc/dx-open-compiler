@@ -16,6 +16,11 @@ Hessian uses the calibration rows pushed through the already quantized first lay
     wq.py sconv --src DIR --win WIN --wout WOUT --kernel K --xcal X --scal S --bits B1[,B2] --out DIR
                 [--rtn] [--smooth-in] [--smooth-down]
 
+--imp-in / --imp-down take an importance vector per input channel of the first / second layer (FP32
+.npy, the mean square input, e.g. from a llama.cpp imatrix via imatrix.py: ffn_gate/ffn_up and
+ffn_down entries). It replaces the Hessian diagonal in the clipping search and rescales the GPTQ
+Hessian to that diagonal, as `dxcc compile --plus --importance` does.
+
 --smooth-in searches a per-input-channel smoothing vector s (SmoothQuant form, exponent 0.1 to
 0.8 or none) for the first layer and writes it as s_in.npy: the host then divides the block input
 by s_in before splitting it into planes. --smooth-down does the same for the second layer and
@@ -86,11 +91,23 @@ def gptq(W, H, s, b, damp=0.01, block=128):
     return Q[:, torch.argsort(perm)]
 
 
-def quant(W, X, b, rtn=False):
-    """W [N, K] float, X [T, K] calibration rows -> (q int8 [N, K], s float64 [N]) with W ~ q * s."""
+def with_importance(H, imp):
+    """H with its diagonal replaced by imp (scaled to H's mean diagonal), correlations kept."""
+    d = torch.from_numpy(np.asarray(imp, np.float64)).clamp_min(0)
+    hd = torch.diag(H)
+    d = d * (hd.mean() / d.mean().clamp_min(1e-30))
+    r = torch.where(hd > 0, (d / hd.clamp_min(1e-30)).sqrt(), torch.ones_like(hd))
+    return H * r[:, None] * r[None, :]
+
+
+def quant(W, X, b, rtn=False, imp=None):
+    """W [N, K] float, X [T, K] calibration rows -> (q int8 [N, K], s float64 [N]) with W ~ q * s.
+    imp: optional importance per input channel (see --imp-in)."""
     W = torch.from_numpy(np.asarray(W, np.float64))
     X = torch.from_numpy(np.asarray(X, np.float64))
     H = X.t() @ X / X.shape[0]
+    if imp is not None:
+        H = with_importance(H, imp)
     s = mse_scale(W, torch.diag(H), b)
     if rtn:
         lo_q, hi_q = grid(b)
@@ -142,8 +159,12 @@ def ffn(a):
     f = w13.shape[0] // 2
     out.mkdir(parents=True, exist_ok=True)
     info = {}
+    imp_in = np.load(a.imp_in).astype(np.float64).reshape(-1) if a.imp_in else None
+    imp_down = np.load(a.imp_down).astype(np.float64).reshape(-1) if a.imp_down else None
     if a.smooth_in:  # the host divides the block input by s_in
         s_in, info["alpha_in"] = smooth_search(w13, xcal, b1, ALPHAS)
+        if imp_in is not None:
+            imp_in = imp_in / s_in.astype(np.float64) ** 2
         w13, xcal = w13 * s_in[None, :], xcal / s_in[None, :]
         np.save(out / "s_in.npy", s_in.astype(np.float32))
         R_x = float(np.abs(xcal).max()) * cfg["hr"]
@@ -153,6 +174,8 @@ def ffn(a):
         gu0 = xcal.astype(np.float64) @ w13.T.astype(np.float64)
         p0 = ffn2.silu(gu0[:, :f]) * gu0[:, f:]
         s_d, info["alpha_down"] = smooth_search(w2, p0, b2, ALPHAS)
+        if imp_down is not None:
+            imp_down = imp_down / s_d.astype(np.float64) ** 2
         w13 = w13.copy()
         w13[f:] /= s_d[:, None]
         w2 = w2 * s_d[None, :]
@@ -164,10 +187,12 @@ def ffn(a):
     if a.smooth_in or a.smooth_down:  # the transformed weights, the reference for ffn2.py emulate / score
         np.save(out / "w13.npy", w13.astype(np.float32))
         np.save(out / "w2.npy", w2.astype(np.float32))
-    q13, sw13 = quant(w13, xcal, b1, a.rtn)
+    q13, sw13 = quant(w13, xcal, b1, a.rtn, imp_in)
     gu = xcal.astype(np.float64) @ (q13.astype(np.float64) * sw13[:, None]).T
     pcal = ffn2.silu(gu[:, :f]) * gu[:, f:]
-    q2, sw2 = quant(w2, pcal, b2, a.rtn)
+    q2, sw2 = quant(w2, pcal, b2, a.rtn, imp_down)
+    if imp_in is not None or imp_down is not None:
+        info["importance"] = [a.imp_in is not None, a.imp_down is not None]
     s13 = sw13 / cfg["inv_x"]
     s13[f:] *= cfg["inv_p"]
     s2 = sw2 / cfg["inv_p"]
@@ -254,6 +279,8 @@ def main():
     p.add_argument("--smooth-in", action="store_true", help="smooth the first layer's input (the host divides by s_in)")
     p.add_argument("--smooth-down", action="store_true", help="smooth the second layer's input (folded into rows)")
     p.add_argument("--bias", action="store_true", help="feed-forward blocks: bias correction in b13 / b2")
+    p.add_argument("--imp-in", help="feed-forward blocks: importance of the first layer's inputs (.npy)")
+    p.add_argument("--imp-down", help="feed-forward blocks: importance of the second layer's inputs (.npy)")
     a = p.parse_args()
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "8")))
     {"ffn": ffn, "sconv": sc}[a.cmd](a)
