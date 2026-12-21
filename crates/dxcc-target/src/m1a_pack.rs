@@ -17,6 +17,7 @@
 use crate::TargetError;
 use crate::m1a::{LANES, UNIT};
 use dxcc_command::Command;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Descriptor class of a weight fetch (words 130 and 215).
@@ -68,7 +69,11 @@ pub fn grid(bits: u8) -> (i8, i8) {
 
 /// The narrowest width whose grid holds every value.
 pub fn bits_needed(v: &[i8]) -> u8 {
-    let (lo, hi) = v.iter().fold((0i8, 0i8), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+    required_bits(v.iter().copied())
+}
+
+fn required_bits(values: impl Iterator<Item = i8>) -> u8 {
+    let (lo, hi) = values.fold((0i8, 0i8), |(lo, hi), x| (lo.min(x), hi.max(x)));
     [2, 4, 6].into_iter().find(|&b| lo >= grid(b).0 && hi <= grid(b).1).unwrap_or(8)
 }
 
@@ -80,17 +85,33 @@ fn check_width(bits: u8) -> Result<(), TargetError> {
 /// least significant bit first. Values outside the width's grid keep only their low bits.
 pub fn pack_rows(rows: &[i8], bits: u8) -> Vec<u8> {
     assert!(matches!(bits, 2 | 4 | 6) && rows.len().is_multiple_of(LANES), "pack_rows: {} values at {bits} bits", rows.len());
-    let mask = (1u32 << bits) - 1;
-    let mut out = Vec::with_capacity(rows.len() * bits as usize / 8);
-    let (mut acc, mut have) = (0u32, 0u32);
-    for &v in rows {
-        acc |= (v as u8 as u32 & mask) << have;
-        have += u32::from(bits);
-        while have >= 8 {
-            out.push(acc as u8);
-            acc >>= 8;
-            have -= 8;
+    pack_codes(rows, bits, |v| v as u8)
+}
+
+// Four lanes always end on a byte boundary, including the W6 triplet.
+fn pack_codes<T: Copy>(rows: &[T], bits: u8, byte: impl Fn(T) -> u8) -> Vec<u8> {
+    let groups = rows.as_chunks::<4>().0;
+    let mut out = vec![0; groups.len() * usize::from(bits / 2)];
+    match bits {
+        6 => {
+            for (dst, group) in out.as_chunks_mut::<3>().0.iter_mut().zip(groups) {
+                let [a, b, c, d] = group.map(&byte);
+                *dst = [(a & 63) | (b << 6), ((b & 63) >> 2) | (c << 4), ((c & 63) >> 4) | (d << 2)];
+            }
         }
+        4 => {
+            for (dst, group) in out.as_chunks_mut::<2>().0.iter_mut().zip(groups) {
+                let [a, b, c, d] = group.map(&byte);
+                *dst = [(a & 15) | (b << 4), (c & 15) | (d << 4)];
+            }
+        }
+        2 => {
+            for (dst, group) in out.iter_mut().zip(groups) {
+                let [a, b, c, d] = group.map(&byte);
+                *dst = (a & 3) | ((b & 3) << 2) | ((c & 3) << 4) | (d << 6);
+            }
+        }
+        _ => unreachable!(),
     }
     out
 }
@@ -260,7 +281,7 @@ fn relayout(
     cmds: &mut [Command],
     weight: &[u8],
     tiles: &[Tile],
-    data: &[Vec<u8>],
+    data: &[Cow<'_, [u8]>],
     compact: bool,
     compact_prefetch: bool,
 ) -> Result<(Vec<u8>, bool, usize), TargetError> {
@@ -307,7 +328,9 @@ fn relayout(
         let mut segs: Vec<(usize, Option<usize>)> = order.iter().map(|&i| (tiles[i].src, Some(i))).collect();
         segs.extend(gaps.iter().map(|&(g0, _)| (g0, None)));
         segs.sort();
-        out = weight[..first].to_vec();
+        let unchanged = weight.len() - tiles.iter().map(|t| t.len).sum::<usize>();
+        out = Vec::with_capacity(unchanged + data.iter().map(|d| d.len()).sum::<usize>());
+        out.extend_from_slice(&weight[..first]);
         for (start, tile) in segs {
             match tile {
                 None => {
@@ -397,8 +420,8 @@ pub fn pack_with_prefetch(
         }
         let mut need = 2;
         for &i in idx {
-            let v: Vec<i8> = raw(&ts[i])?.iter().map(|&b| b as i8).collect();
-            need = need.max(bits_needed(&v));
+            let codes = raw(&ts[i])?.iter().map(|&b| b as i8);
+            need = need.max(required_bits(codes));
         }
         // a packed tile must stay whole 64-byte units
         let fits = |b: u8| b == 8 || idx.iter().all(|&i| (ts[i].len / UNIT * b as usize).is_multiple_of(8));
@@ -414,7 +437,7 @@ pub fn pack_with_prefetch(
     for t in &ts {
         let bytes = raw(t)?;
         let b = bits_of[&t.cmd];
-        data.push(if b == 8 { bytes.to_vec() } else { pack_rows(&bytes.iter().map(|&v| v as i8).collect::<Vec<_>>(), b) });
+        data.push(if b == 8 { Cow::Borrowed(bytes) } else { Cow::Owned(pack_codes(bytes, b, |v| v)) });
     }
     let (out, compacted, moved) = relayout(cmds, weight, &ts, &data, compact, compact_prefetch)?;
     if compact && !compacted {
@@ -444,7 +467,7 @@ pub fn pack_with_prefetch(
     rep.compacted = compacted;
     rep.moved_blocks = moved;
     rep.weight_bytes.1 = out.len();
-    rep.fetch_bytes = (ts.iter().map(|t| t.len).sum(), data.iter().map(Vec::len).sum());
+    rep.fetch_bytes = (ts.iter().map(|t| t.len).sum(), data.iter().map(|d| d.len()).sum());
     Ok((out, rep))
 }
 
@@ -465,7 +488,11 @@ pub fn unpack(cmds: &mut [Command], weight: &[u8]) -> Result<(Vec<u8>, usize), T
         let bytes = weight
             .get(t.src..t.src + t.len)
             .ok_or_else(|| TargetError::Invalid(format!("command {}: weight fetch outside the section", t.cmd)))?;
-        data.push(if p { unpack_rows(bytes, t.bits.unwrap()).into_iter().map(|v| v as u8).collect() } else { bytes.to_vec() });
+        data.push(if p {
+            Cow::Owned(unpack_rows(bytes, t.bits.unwrap()).into_iter().map(|v| v as u8).collect())
+        } else {
+            Cow::Borrowed(bytes)
+        });
     }
     let (out, _, _) = relayout(cmds, weight, &ts, &data, true, true)?;
     let mut done: Vec<usize> = Vec::new();
@@ -509,6 +536,21 @@ mod tests {
                 (i64::from(lo) + (s % span) as i64) as i8
             })
             .collect()
+    }
+
+    #[test]
+    fn pack_all_byte_values_in_each_lane() {
+        let codes: Vec<i8> = (0..256).flat_map(|i| [i as i8, !(i as i8), (i + 17) as i8, (i + 65) as i8]).collect();
+        for bits in [2, 4, 6] {
+            let mut expected = vec![0u8; codes.len() * bits / 8];
+            for (i, &v) in codes.iter().enumerate() {
+                for bit in 0..bits {
+                    let at = i * bits + bit;
+                    expected[at / 8] |= ((v as u8 >> bit) & 1) << (at % 8);
+                }
+            }
+            assert_eq!(pack_rows(&codes, bits as u8), expected);
+        }
     }
 
     #[test]
