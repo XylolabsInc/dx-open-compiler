@@ -183,8 +183,14 @@ fn permute(g: &mut GraphBuilder, x: Tensor, bit: usize, out: Tensor) {
     g.store_after(&out, l, false);
 }
 
+// The segment taken by an input exactly on a breakpoint is not measured on
+// silicon. A zero difference marks a tie in max_pair and winner, so keep it
+// strictly inside the upper segment under either boundary rule.
+const BELOW_ZERO: f32 = -1e-30;
+
 fn sign(negative: f32, nonnegative: f32) -> Pwl {
     let mut t = Pwl::linear(0.);
+    t.breaks[7] = BELOW_ZERO;
     t.icpt[..8].fill(negative);
     t.icpt[8..].fill(nonnegative);
     t
@@ -560,4 +566,24 @@ pub fn winner(vocab: usize) -> Result<NpuGraph> {
         g.scale(best, 1., part(g.output(), 16 * i, 16))?;
     }
     finish(g)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_difference_stays_nonnegative_under_either_boundary_rule() {
+        let t = sign(0., 1.);
+        assert!(t.check().is_ok());
+        for inclusive in [false, true] {
+            let mask = |x: f32| t.icpt[t.breaks.iter().filter(|&&b| if inclusive { b <= x } else { b < x }).count()];
+            for x in [0., -0., f32::MIN_POSITIVE, 1.] {
+                assert_eq!(mask(x), 1., "{x} inclusive={inclusive}");
+            }
+            for x in [-1e-20, -2f32.powi(-15), -1.] {
+                assert_eq!(mask(x), 0., "{x} inclusive={inclusive}");
+            }
+        }
+    }
 }
