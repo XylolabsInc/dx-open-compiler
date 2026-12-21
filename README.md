@@ -71,7 +71,7 @@ on DX-M1 with INT8 weights, greedy decoding and 128 tokens each for input and ou
 
 | Command | Action |
 | --- | --- |
-| `dxcc compile` | Compile ONNX (`minmax`/`mse`/`gptq`/`--plus`) |
+| `dxcc compile` | Compile ONNX (`minmax`/`mse`/`gptq`/`--plus`; with `--plus`, `--bits 6/4/2` and `--importance` from a llama.cpp imatrix) |
 | `dxcc ffn2` | Build a gated FFN with a two-plane down projection (`--rows N` for prefill, `--bits W` for weights) |
 | `dxcc sconv` | Build an LFM3 ShortConv graph (`--bits W` for both projections or `--bits W1,W2` for separate widths) |
 | `dxcc vla-row` | Re-emit a compiled VLA row projection for host-encoded INT8 rows (`--two-plane`) |
@@ -81,6 +81,8 @@ on DX-M1 with INT8 weights, greedy decoding and 128 tokens each for input and ou
 | `dxcc inspect` / `sim` / `check` / `validate` | Inspect, host-simulate, compare, and validate DXNN command streams |
 | `dxcc ext-attach` / `ext-inspect` | Attach or inspect optional `xylo_ext` metadata in `.dxnn` v9 |
 | `dxcc bundle` / `convert-dir` / `inspect-bundle` | Build, convert (`pack/` + `graphs/`), and inspect `.dxpack` (`DXPK` v1) shared-weight bundles |
+
+Per-group weight widths for LLM packs come from `tools/llm/qwen3_plus.py build --bits-map`, and `tools/llm/bits_search.py` picks them for a size budget ([quantization-and-calibration.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/quantization-and-calibration.md)).
 
 [Benchmark results and compiler comparisons](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md)
 
