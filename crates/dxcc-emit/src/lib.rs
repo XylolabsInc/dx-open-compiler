@@ -320,18 +320,18 @@ pub fn compile_graph_with(
     opts: &Options,
     linear: LinearOptions,
 ) -> Result<(Dxnn, Quantized), EmitError> {
-    let g = linear.prepare(graph)?;
+    let mut g = linear.prepare(graph)?;
     if g.nodes.len() != 1 || g.inputs.len() != 1 || g.outputs.len() != 1 {
         return Err(EmitError::Graph(format!("phase 1 compiles one Linear with one input and one output; got {} nodes", g.nodes.len())));
     }
-    let node = &g.nodes[0];
+    let node = &mut g.nodes[0];
     if let Op::Conv2d { .. } = &node.op {
         if linear.prefill_seq.is_some() || linear.k_split != KSplit::Count(1) {
             return Err(EmitError::Graph("K splitting and prefill require a linear projection".into()));
         }
-        return compile_conv(target, &g, samples, calibrator, opts);
+        return compile_conv(target, &mut g, samples, calibrator, opts);
     }
-    let Op::Linear { n, k, weight, bias } = &node.op else {
+    let Op::Linear { n, k, weight, bias } = &mut node.op else {
         return Err(EmitError::Graph(format!("op {:?} is not lowered yet", node.op_type)));
     };
     let (n, k) = (*n, *k);
@@ -354,8 +354,7 @@ pub fn compile_graph_with(
     };
     let range = calibrator.range().ok_or_else(|| EmitError::Graph("no calibration samples".into()))?;
     let iq = InputQuant::from_range(range.0, range.1)?;
-    let w = Matrix::new(n, k, weight.clone());
-    let qw = opts.weights.quantize(&w, Some(&x))?;
+    let qw = opts.weights.quantize(&Matrix::new(n, k, std::mem::take(weight)), Some(&x))?;
     let (scale, bprefix) = fold_prefix(&qw.q, n, k, &qw.step, &iq, bias.as_deref());
     let spec = LinearSpec { k, n, flat_input };
     let layer = LinearLayer {
@@ -385,29 +384,28 @@ pub fn emit_conv(target: &dyn Target, spec: ConvSpec, meta: &LayerMeta, data: &C
 /// One convolution reading the graph input (after `prepare`).
 fn compile_conv(
     target: &dyn Target,
-    g: &Graph,
+    g: &mut Graph,
     samples: &[Vec<f32>],
     calibrator: &mut dyn ActivationCalibrator,
     opts: &Options,
 ) -> Result<(Dxnn, Quantized), EmitError> {
-    let node = &g.nodes[0];
-    let Op::Conv2d { n, c, k, s, depthwise, weight, bias } = &node.op else { unreachable!() };
+    let node = &mut g.nodes[0];
+    let Op::Conv2d { n, c, k, s, depthwise, weight, bias } = &mut node.op else { unreachable!() };
     let input = &g.inputs[0];
     if input.shape.len() != 4 || input.shape[1] != *c || node.inputs.first() != Some(&input.name) {
         return Err(EmitError::Graph("the convolution must read the [1, C, H, W] graph input directly".into()));
     }
     let spec = ConvSpec { c: *c, n: *n, h: input.shape[2], w: input.shape[3], k: *k, s: *s, depthwise: *depthwise };
-    let width = if *depthwise { k * k } else { c * k * k };
+    let width = if spec.depthwise { spec.k * spec.k } else { spec.c * spec.k * spec.k };
     for x in samples {
-        if x.len() != c * spec.h * spec.w {
-            return Err(EmitError::Graph(format!("calibration sample of {} values, input has {}", x.len(), c * spec.h * spec.w)));
+        if x.len() != spec.c * spec.h * spec.w {
+            return Err(EmitError::Graph(format!("calibration sample of {} values, input has {}", x.len(), spec.c * spec.h * spec.w)));
         }
         calibrator.observe(x);
     }
     let range = calibrator.range().ok_or_else(|| EmitError::Graph("no calibration samples".into()))?;
     let iq = InputQuant::from_range(range.0, range.1)?;
-    let w = Matrix::new(*n, width, weight.clone());
-    let qw = opts.weights.quantize(&w, None)?;
+    let qw = opts.weights.quantize(&Matrix::new(*n, width, std::mem::take(weight)), None)?;
     let (scale, bprefix) = fold_prefix(&qw.q, *n, width, &qw.step, &iq, bias.as_deref());
     let data = ConvData { q: &qw.q, scale: &scale, bias: &bprefix, inv: iq.inv, off: iq.off };
     let graph = target.compile_conv(spec, &data)?;
@@ -480,12 +478,12 @@ pub fn compile_graph_plus_with(
     linear: LinearOptions,
 ) -> Result<PlusCompiled, EmitError> {
     use dxcc_quant::plus::{INV_UNIT, OFF_UNIT, quantize_group};
-    let g = linear.prepare(graph)?;
+    let mut g = linear.prepare(graph)?;
     if g.nodes.len() != 1 || g.inputs.len() != 1 || g.outputs.len() != 1 {
         return Err(EmitError::Graph(format!("phase 1 compiles one Linear with one input and one output; got {} nodes", g.nodes.len())));
     }
-    let node = &g.nodes[0];
-    let Op::Linear { n, k, weight, bias } = &node.op else {
+    let node = &mut g.nodes[0];
+    let Op::Linear { n, k, weight, bias } = &mut node.op else {
         return Err(EmitError::Graph(format!("op {:?} is not lowered yet", node.op_type)));
     };
     let (n, k) = (*n, *k);
@@ -496,8 +494,7 @@ pub fn compile_graph_plus_with(
     if samples.cols != k || samples.rows == 0 {
         return Err(EmitError::Graph(format!("calibration has {} x {} values, the input has {k} channels", samples.rows, samples.cols)));
     }
-    let w = Matrix::new(n, k, weight.clone());
-    let r = quantize_group(samples, &w, method, INV_UNIT, OFF_UNIT)?;
+    let r = quantize_group(samples, &Matrix::new(n, k, std::mem::take(weight)), method, INV_UNIT, OFF_UNIT)?;
     // the clip moves into the graph's input range; the host gain stays max|x * in_scale|
     let iq = InputQuant::from_range(-r.clip, r.clip)?;
     let (scale, bprefix) = r.prefix(k, iq.inv, iq.off);
@@ -528,7 +525,7 @@ pub fn compile_graph_plus_with(
             LinearData { q: &r.q[start * k..end * k], scale: &scale[start..end], bias: &bprefix[start..end], inv: iq.inv, off: iq.off };
         graphs.push(linear.emit(target, &layer, &ld, profile)?);
     }
-    let host = HostScales { method: method_name, alpha: r.alpha, clip: r.clip, in_scale: r.in_scale, bias: bias.clone() };
+    let host = HostScales { method: method_name, alpha: r.alpha, clip: r.clip, in_scale: r.in_scale, bias: bias.take() };
     Ok(PlusCompiled { graphs, host, q: r.q, scale, bias: bprefix, inv: iq.inv, off: iq.off })
 }
 
@@ -585,6 +582,29 @@ mod tests {
             let (q2, s2, b2) = t.unpack_linear(q.spec, back.section(&["compiled_data", "M1A_4K", GRAPH, "weight"]).unwrap()).unwrap();
             assert_eq!((q2, s2, b2), (q.q.clone(), q.scale.clone(), q.bias.clone()));
         }
+    }
+
+    #[test]
+    fn prepared_weights_and_bias_survive_repeated_sharded_compilation() {
+        use dxcc_quant::plus::Method;
+        let t = dxcc_target::by_name("M1A").unwrap();
+        let mut graph = model(64, 128, true);
+        prepare(&mut graph).unwrap();
+        let Op::Linear { weight, bias, .. } = &mut graph.nodes[0].op else { unreachable!() };
+        *bias = Some((0..128).map(|i| i as f32 / 128.0).collect());
+        let original = (weight.clone(), bias.clone());
+        let samples = Matrix::new(4, 64, samples(64).concat());
+        let compile = |shard| compile_graph_plus(t.as_ref(), &graph, &samples, Method::Rtn, &Profile::default(), shard).unwrap();
+        let whole = compile(None);
+        let split = compile(Some(64));
+        assert_eq!(split.graphs.len(), 2);
+        assert_eq!(split.host.bias, original.1);
+        assert_eq!(split.q, whole.q);
+        assert_eq!(split.scale, whole.scale);
+        assert_eq!(split.bias, whole.bias);
+        let Op::Linear { weight, bias, .. } = &graph.nodes[0].op else { unreachable!() };
+        assert_eq!(weight, &original.0);
+        assert_eq!(bias, &original.1);
     }
 
     #[test]
