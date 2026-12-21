@@ -99,6 +99,18 @@ enum Cmd {
         /// Compile S positions of one linear projection as [1,C,1,S] (1 to 128).
         #[arg(long, value_name = "S", value_parser = clap::value_parser!(u8).range(1..=128))]
         prefill_seq: Option<u8>,
+        /// With --plus: weight width 8, 6, 4 or 2. Below 8 the graphs are stored packed. Either
+        /// this, --importance or --quant-meta records the width in an xylo_ext quant section
+        #[arg(long, value_parser = ["8", "6", "4", "2"])]
+        bits: Option<String>,
+        /// With --plus: mean square input per channel (FP32 .npy, K values, e.g. from a llama.cpp
+        /// imatrix via tools/llm/imatrix.py); weights the row-step search and the GPTQ Hessian
+        #[arg(long)]
+        importance: Option<PathBuf>,
+        /// With --plus: JSON merged into the xylo_ext quant section ({"imatrix": {...},
+        /// "calibration": "..."}, FORMAT_EXT.md 1.3)
+        #[arg(long)]
+        quant_meta: Option<PathBuf>,
     },
     /// Apply the ONNX rewrites (pow2, div-const, softmax, rmsnorm, rotate-half) and write the model
     Rewrite {
@@ -594,6 +606,41 @@ fn two_widths(bits: Option<&str>) -> Result<[u8; 2]> {
     }
 }
 
+/// The xylo_ext of a `compile --plus` graph: its weight width (one block covering the graph),
+/// the quantizer, and the imatrix and calibration fields of `--quant-meta`.
+fn quant_record(name: &str, bits: u8, method: &str, meta: &serde_json::Value) -> Result<dxcc_pack::XyloExt> {
+    let wb = dxcc_pack::WeightBits::from_bits(bits).with_context(|| format!("weight width {bits}"))?;
+    let obj = meta.as_object().context("--quant-meta: expected a JSON object")?;
+    for k in obj.keys() {
+        if !["imatrix", "calibration", "method"].contains(&k.as_str()) {
+            bail!("--quant-meta: unknown key {k} (imatrix, calibration, method)");
+        }
+    }
+    let imatrix = match obj.get("imatrix") {
+        Some(v) => Some(serde_json::from_value::<dxcc_pack::ImatrixRef>(v.clone()).context("--quant-meta: imatrix")?),
+        None => None,
+    };
+    let quant = dxcc_pack::QuantExt {
+        default_bits: Some(wb),
+        blocks: vec![dxcc_pack::QuantBlock {
+            name: name.to_string(),
+            cmd_range: None,
+            tile_indices: vec![],
+            weight_bits: wb,
+            act_bits: Some(8),
+            two_plane_residual: false,
+            group_size: None,
+            scales: vec![],
+            zero_points: vec![],
+        }],
+        method: Some(obj.get("method").and_then(|v| v.as_str()).unwrap_or(method).to_string()),
+        imatrix,
+        calibration: obj.get("calibration").and_then(|v| v.as_str()).map(str::to_string),
+        ..Default::default()
+    };
+    Ok(dxcc_pack::XyloExt { quant: Some(quant), ..Default::default() })
+}
+
 fn target(name: &str) -> Result<Box<dyn dxcc_target::Target>> {
     dxcc_target::by_name(name).with_context(|| format!("unknown target {name}"))
 }
@@ -674,6 +721,9 @@ fn main() -> Result<()> {
             tensors,
             k_split,
             prefill_seq,
+            bits,
+            importance,
+            quant_meta,
         } => {
             let prefill_seq = prefill_seq.map(usize::from);
             let linear = LinearOptions { k_split, prefill_seq };
@@ -703,7 +753,27 @@ fn main() -> Result<()> {
                     eprintln!("profile load: {:.3}s", t0.elapsed().as_secs_f64());
                 }
                 let samples = dxcc_quant::Matrix::new(x.shape[0], x.data.len() / x.shape[0], x.data);
-                let mut pc = dxcc_emit::compile_graph_plus_with(tg.as_ref(), &graph, &samples, method, &prof, split, linear)?;
+                let width: u8 = bits.as_deref().unwrap_or("8").parse()?;
+                let imp = match &importance {
+                    Some(p) => {
+                        let a = npy::read(p)?;
+                        if a.data.len() != samples.cols {
+                            bail!("--importance {} has {} values, the input {}", p.display(), a.data.len(), samples.cols);
+                        }
+                        if a.data.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                            bail!("--importance {}: values must be finite and non-negative", p.display());
+                        }
+                        Some(a.data)
+                    }
+                    None => None,
+                };
+                let record = bits.is_some() || importance.is_some() || quant_meta.is_some();
+                let gopts = dxcc_quant::plus::GroupOptions { bits: width, importance: imp };
+                let mut pc = if gopts == dxcc_quant::plus::GroupOptions::default() {
+                    dxcc_emit::compile_graph_plus_with(tg.as_ref(), &graph, &samples, method, &prof, split, linear)?
+                } else {
+                    dxcc_emit::compile_graph_plus_opts(tg.as_ref(), &graph, &samples, method, &prof, split, linear, &gopts)?
+                };
                 let paths: Vec<PathBuf> = if pc.graphs.len() == 1 {
                     vec![output.clone()]
                 } else {
@@ -711,6 +781,35 @@ fn main() -> Result<()> {
                     let ext = output.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "dxnn".into());
                     (0..pc.graphs.len()).map(|i| output.with_file_name(format!("{stem}{i:02}.{ext}"))).collect()
                 };
+                if width < 8 {
+                    let w = dxcc_target::m1a_pack::Widths::all(dxcc_target::m1a_pack::Width::Bits(width));
+                    for (d, p) in pc.graphs.iter_mut().zip(&paths) {
+                        dxcc::pack_file(d, &w, true)?;
+                        // every weight fetch must have taken the width (whole groups of 64 outputs)
+                        for (_, rmap) in rmap_of(d) {
+                            let ts = dxcc_target::m1a_pack::tiles(&decode(&rmap)?);
+                            if let Some(t) = ts.iter().find(|t| t.bits != Some(width)) {
+                                bail!(
+                                    "{}: command {} kept {:?} bits; --bits needs outputs in whole groups of 64",
+                                    p.display(),
+                                    t.cmd,
+                                    t.bits
+                                );
+                            }
+                        }
+                    }
+                }
+                if record {
+                    let meta: serde_json::Value = match &quant_meta {
+                        Some(p) => serde_json::from_slice(&std::fs::read(p).with_context(|| format!("reading {}", p.display()))?)
+                            .with_context(|| format!("parsing {}", p.display()))?,
+                        None => serde_json::json!({}),
+                    };
+                    for (d, p) in pc.graphs.iter_mut().zip(&paths) {
+                        let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                        dxcc_pack::attach_xylo_ext(d, &quant_record(&name, width, &format!("{method:?}").to_lowercase(), &meta)?)?;
+                    }
+                }
                 for (d, p) in pc.graphs.iter_mut().zip(&paths) {
                     d.write(p)?;
                 }
@@ -739,6 +838,9 @@ fn main() -> Result<()> {
                     scales.display()
                 );
                 return Ok(());
+            }
+            if bits.is_some() || importance.is_some() || quant_meta.is_some() {
+                bail!("--bits, --importance and --quant-meta need --plus");
             }
             let samples = rows(&calibration(npy::read(&calib)?, prefill_seq)?)?;
             let wq = weight_quantizer(&weights).with_context(|| format!("unknown weight quantizer {weights}"))?;
