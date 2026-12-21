@@ -7,6 +7,10 @@
           `dxcc compile --plus` -> graphs/ (l00_qkv.dxnn ... head18.dxnn) and pack/ (the runtime's
           host files, "zoo" layout: per-channel input scales, per-token gains, head scales).
           Then scores the emulated pack against FP32 on WikiText-2 (8 x 512) and the chat prompts.
+          --bits-map gives each group a weight width (8, 6, 4 or 2; packed below 8), --imatrix a
+          llama.cpp importance matrix (GGUF or legacy .dat) for the weight quantizer; either writes
+          pack/quant.json and an xylo_ext quant section in every graph. --imatrix-out writes the
+          calibration inputs' importance matrix (llama.cpp GGUF) as captured during the build.
   ids     writes the same evaluation sequences as ids files for `dx_open_llm --trace`.
   score   KL and top-1 against FP32 for logits traced on a module (<stem>.logits.f32 files).
 
@@ -39,6 +43,8 @@ EVAL = {
 }
 SHARD = 8192
 ROTARY_ROWS = 2048
+GROUPS = ("qkv", "o", "mlp_in", "mlp_out")
+ALIASES = {"gate_up": "mlp_in", "down": "mlp_out"}
 
 
 # ------------------------------------------------------------------------------- device arithmetic
@@ -234,6 +240,64 @@ def conv_model(path, w):
     onnx.save(m, str(path))
 
 
+# ------------------------------------------------------------------------------- widths and importance
+def canonical(name):
+    for old, new in ALIASES.items():
+        if name.endswith("_" + old):
+            return name[: -len(old)] + new
+    return name
+
+
+def group_names(layers):
+    return [f"l{i:02}_{g}" for i in range(layers) for g in GROUPS] + ["head"]
+
+
+def bits_map(spec, layers):
+    """Weight width per group from a JSON file ({"bits": {...}} or {"default": W, "groups": {...}}) or an
+    inline list of glob=width items applied in order, e.g. "*=6,head=8,l0[0-3]_mlp_out=8"."""
+    import fnmatch
+    names = group_names(layers)
+    if spec is None:
+        return None
+    if Path(spec).is_file():
+        js = json.loads(Path(spec).read_text())
+        table = js.get("bits") or js.get("groups") or {}
+        out = {n: int(js.get("default", 8)) for n in names}
+        for k, v in table.items():
+            k = canonical(k)
+            if k not in out:
+                raise SystemExit(f"--bits-map: unknown group {k}")
+            out[k] = int(v)
+    else:
+        out = {n: 8 for n in names}
+        for item in spec.split(","):
+            pat, _, b = item.partition("=")
+            hit = [n for n in names if fnmatch.fnmatchcase(n, canonical(pat.strip()))]
+            if not hit or not b:
+                raise SystemExit(f"--bits-map: {item!r} names no group or no width")
+            for n in hit:
+                out[n] = int(b)
+    bad = {n: b for n, b in out.items() if b not in (2, 4, 6, 8)}
+    if bad:
+        raise SystemExit(f"--bits-map: widths must be 2, 4, 6 or 8: {bad}")
+    return out
+
+
+def imatrix_module():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import imatrix
+    return imatrix
+
+
+def load_imatrix(path):
+    mod = imatrix_module()
+    return mod, mod.read(path)
+
+
+def calibration_note(a):
+    return f"{Path(a.wiki_train).name}: {a.ncal} x {a.seqlen} tokens from token 1000"
+
+
 def compile_group(a, name, w, x, split=None):
     """Compile one group with dxcc (or reuse an earlier run's result) and return its emulation."""
     out = Path(a.out)
@@ -249,6 +313,7 @@ def compile_group(a, name, w, x, split=None):
                "-o", str(graphs / f"{name}.dxnn"), "--plus", a.method, "--scales", str(js), "--tensors", str(prefix)]
         if split:
             cmd += ["--split", str(split)]
+        cmd += quant_args(a, name, w.shape[1], tmp)
         t = time.time()
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
         seconds = time.time() - t
@@ -264,6 +329,31 @@ def compile_group(a, name, w, x, split=None):
         ref = Path(a.reference)
         return Npu(str(ref / "tensors" / name), json.loads((ref / "scales" / f"{name}.json").read_text()))
     return Npu(str(prefix), json.loads(js.read_text()))
+
+
+def quant_args(a, name, k, tmp):
+    """--bits / --importance / --quant-meta for one group; none for a default build."""
+    if a.widths is None and a.im is None:
+        return []
+    args = ["--bits", str(a.widths[name] if a.widths else 8)]
+    meta = {"calibration": calibration_note(a)}
+    if a.im is not None:
+        imp, entries = a.imx.group_importance(a.im, name, k)
+        if imp is not None:
+            np.save(tmp / f"{name}.imp.npy", imp.astype(np.float32))
+            args += ["--importance", str(tmp / f"{name}.imp.npy")]
+            meta["imatrix"] = a.im.ref(entries)
+    (tmp / f"{name}.meta.json").write_text(json.dumps(meta))
+    return args + ["--quant-meta", str(tmp / f"{name}.meta.json")]
+
+
+def collect_importance(a, name, x):
+    """Sum of squared calibration inputs for --imatrix-out, under llama.cpp's tensor names."""
+    if a.imatrix_out is None:
+        return
+    sq = (x.double() ** 2).sum(0).numpy()
+    for entry in a.imx.group_entries(name)[:1 if name == "head" else None]:
+        a.collected.add(entry, sq, x.shape[0])
 
 
 def compare_group(a, name, split, tmp):
@@ -297,6 +387,25 @@ def write_pack(a, m):
     np.asarray(sc("head"), "<f4").tofile(out / "head_scale.f32")
     m.embed.half().numpy().tofile(out / "embed_head.f16")
     torch.cat([m.cos, m.sin], 1).numpy().astype("<f4").tofile(out / "rotary.f32")
+    if a.widths is not None or a.im is not None:
+        write_quant_json(a, m, out)
+
+
+def write_quant_json(a, m, out):
+    """pack/quant.json: the weight width of every group (dx-open-runtime checks the graphs against it)."""
+    shapes = {"qkv": (m.D, (m.H + 2 * m.KV) * m.hd), "o": (m.H * m.hd, m.D), "mlp_in": (m.D, 2 * m.F), "mlp_out": (m.F, m.D)}
+    widths = a.widths or {n: 8 for n in group_names(m.L)}
+    params = nbytes = bits = 0
+    for n, b in widths.items():
+        k, nout = (m.D, m.V) if n == "head" else shapes[n.split("_", 1)[1]]
+        params += k * nout
+        bits += k * nout * b
+        nbytes += k * nout * b // 8 + 8 * nout
+    js = {"version": 1, "method": a.method, "bits": widths, "bits_per_weight": round(bits / params, 4),
+          "weight_bytes": nbytes, "calibration": calibration_note(a)}
+    if a.im is not None:
+        js["imatrix"] = a.im.ref()
+    (out / "quant.json").write_text(json.dumps(js, indent=1) + "\n")
 
 
 @torch.no_grad()
@@ -305,6 +414,11 @@ def build(a):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model, local_files_only=True)
     m = Qwen3(a.model)
+    a.widths = bits_map(a.bits_map, m.L)
+    a.imx, a.im = load_imatrix(a.imatrix) if a.imatrix else (None, None)
+    if a.imatrix_out:
+        a.imx = a.imx or imatrix_module()
+        a.collected = a.imx.Imatrix()
     cal = torch.stack(wiki(tok, a.wiki_train, a.ncal, a.seqlen, offset=1000))
     seqs, n = cal.shape
     hidden = m.embed16[cal.reshape(-1)]
@@ -314,6 +428,7 @@ def build(a):
         lay = m.layers[i]
         for g in ("qkv", "o", "mlp_in", "mlp_out"):
             x = m.layer_parts(i, hidden, seqs, n, until=g)
+            collect_importance(a, f"l{i:02}_{g}", x)
             m.npu[f"l{i:02}_{g}"] = compile_group(a, f"l{i:02}_{g}", lay[g], x)
             del x
         hidden = m.layer_parts(i, hidden, seqs, n)
@@ -321,8 +436,14 @@ def build(a):
     if a.layers is not None:
         return
     xf = m.rms(hidden, m.final_norm)
+    collect_importance(a, "head", xf)
     m.npu["head"] = compile_group(a, "head", m.head_w, xf, split=SHARD)
     write_pack(a, m)
+    if a.imatrix_out:
+        a.collected.datasets = [Path(a.wiki_train).name]
+        a.collected.chunk_count, a.collected.chunk_size = a.ncal, a.seqlen
+        writer = a.imx.write_dat if str(a.imatrix_out).endswith(".dat") else a.imx.write_gguf
+        writer(a.collected, a.imatrix_out)
     shutil.rmtree(Path(a.out) / "tmp", ignore_errors=True)
     res = {"method": a.method, "cal_sequences": a.ncal, "build_seconds": time.time() - t0}
     sets = eval_sets(tok, m.hf, a)
@@ -382,6 +503,9 @@ def main():
     p.add_argument("--seqlen", type=int, default=512)
     p.add_argument("--layers", type=int, help="build only the first N layers (timing runs)")
     p.add_argument("--reference", help="build: compare every group with this earlier build and emulate with its tensors")
+    p.add_argument("--bits-map", help="build: weight width per group (JSON file or glob=width list, e.g. '*=6,head=8')")
+    p.add_argument("--imatrix", help="build: llama.cpp importance matrix (GGUF or legacy .dat) for the weight quantizer")
+    p.add_argument("--imatrix-out", help="build: write the calibration inputs' importance matrix here (.gguf or .dat)")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--ids", help="score: directory with the ids files")
     p.add_argument("--logits", help="score: directory with <stem>.logits.f32")

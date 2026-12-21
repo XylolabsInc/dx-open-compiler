@@ -43,6 +43,21 @@ Payload holds UTF-8 JSON alongside `graph_info`, `compile_config`, `rmap`, `weig
 | `blocks` | `QuantBlock[]` | Per-block overrides: `name`, `cmd_range` (`[start, end]`), `tile_indices`, `weight_bits`, `act_bits`, `two_plane_residual`, `group_size`, `scales`, `zero_points` |
 | `outliers` | `OutlierChannelSpec[]` | `tensor`, `channel_indices`, `scales`, `zero_points`, optional `host_tensor_ref` in `.dxpack` |
 | `per_group` | `GroupQuantSpec` (optional) | `group_size`, `symmetric`, `scales`, `zero_points`, `input_scales`, `bias` |
+| `method` | `string` (optional) | Weight quantizer that produced the codes (`plus`, `gptq`, `search`, `rtn`) |
+| `imatrix` | `ImatrixRef` (optional) | Importance matrix the quantizer used: `sha256` (64 lowercase hex digits of the file), `format` (`gguf` or `dat`), `datasets`, `chunk_count`, `chunk_size`, `entries` (llama.cpp tensor names read for this graph) |
+| `calibration` | `string` (optional) | Calibration data behind the activation ranges and Hessians |
+
+All three are omitted when absent, so a section written before they existed reads and writes back byte for byte; the schema version stays `1`. `dxcc compile --plus` writes a quant section when given `--bits`, `--importance` or `--quant-meta`: `default_bits` and one block named after the graph file carry the width, `method` the `--plus` quantizer, and `imatrix` and `calibration` come from the `--quant-meta` JSON. Without those options the compiler writes no `xylo_ext`.
+
+A pack built by `tools/llm/qwen3_plus.py build --bits-map` or `--imatrix` also holds `pack/quant.json`:
+
+```json
+{"version": 1, "method": "plus", "bits": {"l00_qkv": 8, "l00_o": 6, "l00_mlp_in": 6, "l00_mlp_out": 4, "head": 6},
+ "bits_per_weight": 5.79, "weight_bytes": 1251563520, "calibration": "wiki.train.tokens: 48 x 512 tokens from token 1000",
+ "imatrix": {"sha256": "...", "format": "gguf", "datasets": ["calibration.txt"], "chunk_count": 256, "chunk_size": 512}}
+```
+
+`bits` names every projection group; a group maps to `<name>.dxnn` or to its shards `<name>00.dxnn`, `<name>01.dxnn`, ... (the LM head is `head00.dxnn` onwards). dx-open-runtime compares each named graph's weight fetches (width field, FORMAT.md section 3a) with this table and with the graph's own quant section before it loads the pack.
 
 ### 1.4 `io_hints` (`IoHints`)
 
