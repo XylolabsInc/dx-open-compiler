@@ -323,14 +323,16 @@ class Rotation:
         return {"block": self.block, "signs": signs}
 
 
-def fold_rotation(m, seed=3000):
+def fold_rotation(m, signed=False, seed=3000):
     """Rotate the residual stream of a Qwen3 model offline (out of place, m.hf untouched). Returns
-    the record for quant.json."""
+    the record for quant.json. Random signs are optional: on Qwen3-1.7B they changed W6 KL by
+    less than the run-to-run spread of the recipes, so the default is the plain Hadamard."""
     d, hd = m.D, m.hd
     block = d & (-d)
-    signs = np.random.default_rng(seed + d).integers(0, 2, d).astype(bool)
     r = torch.block_diag(*([hadamard(block).double()] * (d // block)))
-    r = torch.from_numpy(np.where(signs, -1.0, 1.0))[:, None] * r
+    signs = np.random.default_rng(seed + d).integers(0, 2, d).astype(bool) if signed else None
+    if signed:
+        r = torch.from_numpy(np.where(signs, -1.0, 1.0))[:, None] * r
     rh = hadamard(hd).double()
     m.embed = (m.embed.double() @ r).float()
     m.embed16 = m.embed.half().float()
@@ -347,7 +349,8 @@ def fold_rotation(m, seed=3000):
         lay["in_norm"], lay["post_norm"] = torch.ones_like(lay["in_norm"]), torch.ones_like(lay["post_norm"])
     m.head_w = ((m.head_w.double() * m.final_norm.double()[None, :]) @ r).float()
     m.final_norm = torch.ones_like(m.final_norm)
-    return {"mode": "fold", "block": block, "signs": np.packbits(signs, bitorder="little").tobytes().hex(), "head_dim_block": hd}
+    return {"mode": "fold", "block": block, "head_dim_block": hd,
+            "signs": None if signs is None else np.packbits(signs, bitorder="little").tobytes().hex()}
 
 
 class Rotated:
@@ -416,7 +419,7 @@ def compile_group(a, name, w, x, split=None):
     key = None if (a.widths is None and a.im is None and not a.rotate) else json.dumps(
         {"bits": a.widths[name] if a.widths else 8, "imatrix": a.im.sha256 if a.im is not None else None,
          **({"rotation": rot.to_json() if rot else None} if a.rotate == "search" else {}),
-         **({"fold": a.fold["signs"][:16]} if a.rotate == "fold" else {})})
+         **({"fold": [a.fold["block"], (a.fold["signs"] or "")[:16]]} if a.rotate in ("fold", "fold-signed") else {})})
     stamp = scales / f"{name}.quant"
     stale = key is not None and (not stamp.exists() or stamp.read_text() != key)
     if stale or not (js.exists() and first.exists() and Path(f"{prefix}.B.f32").exists()):
@@ -536,7 +539,7 @@ def write_quant_json(a, m, out):
         # version 2: a runtime that cannot rotate the inputs must refuse the pack
         js["version"] = 2
         js["rotations"] = {n: r.to_json() for n, r in a.rotations.items() if r is not None}
-    elif a.rotate == "fold":
+    elif a.rotate in ("fold", "fold-signed"):
         js["rotation_fold"] = a.fold     # folded into the weights and host tables; nothing to do at run time
     (out / "quant.json").write_text(json.dumps(js, indent=1) + "\n")
 
@@ -552,7 +555,7 @@ def build(a):
     if a.rotate and a.im is not None:
         raise SystemExit("--rotate with --imatrix: the importance of rotated inputs is not a diagonal; use one of them")
     a.rotations = {}
-    a.fold = fold_rotation(m) if a.rotate == "fold" else None
+    a.fold = fold_rotation(m, signed=a.rotate == "fold-signed") if a.rotate in ("fold", "fold-signed") else None
     if a.imatrix_out:
         a.imx = a.imx or imatrix_module()
         a.collected = a.imx.Imatrix()
@@ -643,8 +646,9 @@ def main():
     p.add_argument("--bits-map", help="build: weight width per group (JSON file or glob=width list, e.g. '*=6,head=8')")
     p.add_argument("--imatrix", help="build: llama.cpp importance matrix (GGUF or legacy .dat) for the weight quantizer")
     p.add_argument("--imatrix-out", help="build: write the calibration inputs' importance matrix here (.gguf or .dat)")
-    p.add_argument("--rotate", choices=["fold", "search"], help="build: fold = offline residual-stream rotation (no runtime "
-                   "change); search = per-group input rotation (experimental, needs host rotation)")
+    p.add_argument("--rotate", choices=["fold", "fold-signed", "search"], help="build: fold = offline residual-stream "
+                   "Hadamard (fold-signed adds random signs; no runtime change); search = per-group input rotation "
+                   "(experimental, needs host rotation)")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--ids", help="score: directory with the ids files")
     p.add_argument("--logits", help="score: directory with <stem>.logits.f32")
