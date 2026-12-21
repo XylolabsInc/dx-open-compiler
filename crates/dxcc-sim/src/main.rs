@@ -7,7 +7,7 @@ use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use dxcc_sim::{Graph, golden};
+use dxcc_sim::{Graph, golden, latency::Calibration};
 
 #[derive(Parser)]
 #[command(version, about = "Host simulator for documented DEEPX DX-M1 graphs")]
@@ -35,13 +35,21 @@ enum Command {
     /// Describe the decoded command forms and weight widths
     Coverage { graph: PathBuf },
     /// Estimate approximate serial latency per submission
-    Time { graph: PathBuf },
+    Time {
+        graph: PathBuf,
+        /// Use the fit from before the silicon calibration (4.861 µs per command)
+        #[arg(long)]
+        legacy: bool,
+        /// Also print the work counts the estimate is built from
+        #[arg(long)]
+        work: bool,
+    },
 }
 
 fn main() -> Result<()> {
     let args = Cli::parse();
     let path = match &args.command {
-        Command::Run { graph, .. } | Command::Check { graph, .. } | Command::Coverage { graph } | Command::Time { graph } => graph,
+        Command::Run { graph, .. } | Command::Check { graph, .. } | Command::Coverage { graph } | Command::Time { graph, .. } => graph,
     };
     let graph = Graph::read(path).with_context(|| format!("decode {}", path.display()))?;
     match &args.command {
@@ -56,9 +64,17 @@ fn main() -> Result<()> {
             let frames = golden::check(&graph, inputs, golden)?;
             println!("{frames} frame(s) match bit for bit");
         }
-        Command::Time { .. } => {
-            let t = graph.approximate_latency();
-            println!("Approximate per frame, one core and one serial submission");
+        Command::Time { legacy, work, .. } => {
+            let calibration = if *legacy { Calibration::Legacy } else { Calibration::Silicon };
+            let t = graph.approximate_latency_with(calibration);
+            if *work {
+                let w = graph.work();
+                println!(
+                    "work commands={} weight_bytes={} weight_codes={} macs={} device_tensor_bytes={} input_bytes={} output_bytes={}",
+                    w.commands, w.weight_bytes, w.weight_codes, w.macs, w.device_tensor_bytes, w.input_bytes, w.output_bytes
+                );
+            }
+            println!("Approximate per frame, one core and one serial submission ({calibration:?} calibration)");
             println!("  NPU          {:9.2} µs", t.npu_us);
             println!("  Host/DMA     {:9.2} µs", t.host_dma_us);
             println!("  Serial total {:9.2} µs", t.serial_us());
