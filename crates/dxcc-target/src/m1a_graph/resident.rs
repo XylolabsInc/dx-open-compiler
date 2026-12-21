@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+//! Row kernels for a resident decoder. All public graph boundaries
+//! are 64-channel aligned. Internally the SFU moves 16 floats per DMA unit.
+
+use super::*;
+use Binary::{Add, Mul};
+type Result<T> = std::result::Result<T, TargetError>;
+
+fn width(n: usize) -> Result<()> {
+    if !(64..=32768).contains(&n) || !n.is_multiple_of(64) {
+        return unsupported(format!("resident row width {n}"));
+    }
+    Ok(())
+}
+
+fn part(x: Tensor, start: usize, len: usize) -> Tensor {
+    assert!(start + len <= x.ch && start.is_multiple_of(16) && len.is_multiple_of(16) && !x.int8);
+    Tensor { at: x.at + (start / 16) as u32, ch: len, ..x }
+}
+
+fn finish(mut g: GraphBuilder) -> Result<NpuGraph> {
+    // FAST_PLAN requires a nonempty WEIGHT region even on pure ALU graphs.
+    if g.weight.is_empty() {
+        g.weight.resize(64, 0);
+    }
+    if g.cmds.len() > 65535 {
+        return unsupported("resident stream exceeds the command index");
+    }
+    g.finish()
+}
+
+// WEIGHT is rebound to the selected device row. No host input is read.
+// Use one raw 8-bit fetch followed immediately by the matching store.
+fn fetch(g: &mut GraphBuilder, dst: Tensor) {
+    let u = dst.units();
+    let layer = g.next_layer();
+    g.weight.resize(u as usize * 64, 0);
+    let mut c = Command::default();
+    c.set(120, NONE4);
+    c.set(125, 0x40);
+    c.set(130, m1a::DMA);
+    c.set_halves(131, u, u);
+    c.set(133, sram(1));
+    c.set(205, NONE4);
+    g.push(c, layer);
+    g.store_after(&dst, layer, dst.int8);
+}
+
+pub fn copy(n: usize) -> Result<NpuGraph> {
+    width(n)?;
+    let mut g = GraphBuilder::new(n);
+    g.set_total_input(64)?;
+    let y = g.output();
+    fetch(&mut g, y);
+    finish(g)
+}
+
+/// Exact FP16 row lookup. Export the sign and upper seven magnitude bits
+/// as +/- (high + 1), and the low byte as low - 128. For magnitude h the
+/// half exponent is floor(h/4). Exponents 0 and 1 share a linear segment.
+/// Two disjoint sets of 15 breakpoints cover all finite halves.
+pub fn embedding(n: usize) -> Result<NpuGraph> {
+    width(n)?;
+    let mut g = GraphBuilder::new(n);
+    g.set_total_input(64)?;
+    let y = g.output();
+    let codes = g.alloc_i8(n * 2)?;
+    fetch(&mut g, codes);
+    let hi = g.alloc_f32(n)?;
+    let low = g.alloc_f32(n)?;
+    let h = g.alloc_f32(n)?;
+    let temp = g.alloc_f32(n)?;
+    let scale = g.alloc_f32(n)?;
+    g.dequant(codes.slice(0, n), 1., 0., hi)?;
+    g.dequant(codes.slice(n, n), 1., 0., low)?;
+    let mut abs = magnitude();
+    abs.icpt.fill(-1.);
+    g.act(hi, &abs, h)?;
+    for (out, mantissa) in [(y, true), (scale, false)] {
+        for upper in [false, true] {
+            let mut table = Pwl::linear(0.);
+            for (j, knot) in table.breaks.iter_mut().enumerate() {
+                *knot = 4. * (j + if upper { 16 } else { 2 }) as f32;
+            }
+            for j in 0..16 {
+                if (!upper && j == 15) || (upper && j == 0) {
+                    continue;
+                }
+                let exp = if upper { j + 15 } else { j + 1 };
+                let step = 2f32.powi(exp as i32 - 25);
+                if mantissa {
+                    table.slope[j] = 256. * step;
+                    table.icpt[j] = (1152. - 1024. * exp as f32) * step;
+                } else {
+                    table.icpt[j] = step;
+                }
+            }
+            g.act(h, &table, if upper { temp } else { out })?;
+            if upper {
+                g.binary(Add, out, temp, out)?;
+            }
+        }
+    }
+    g.binary(Mul, low, scale, temp)?;
+    g.binary(Add, y, temp, y)?;
+    g.act(hi, &sign(-1., 1.), temp)?;
+    g.binary(Mul, y, temp, y)?;
+    finish(g)
+}
+
+fn prefetch(g: &mut GraphBuilder, x: Tensor, other: Option<Tensor>) -> u32 {
+    let mut c = Command::default();
+    c.set(120, NONE4);
+    c.set(205, NONE4);
+    let u = x.units();
+    c.set_halves(134, if x.input { m1a::DMA } else { DMA_INT8_IN }, u);
+    c.set(135, u);
+    c.set(136, x.at);
+    c.set(137, u);
+    c.set(138, sram(1));
+    if let Some(y) = other {
+        assert!(!y.input);
+        // A separate main load permits a shorter scalar or repeated row.
+        c.set_halves(219, DMA_INT8_IN, y.units());
+        c.set(220, y.units());
+        c.set(221, y.at);
+        c.set(222, y.units());
+        c.set(223, sram(4));
+    }
+    let layer = g.next_layer();
+    g.push(c, layer);
+    layer
+}
+
+fn reduce(g: &mut GraphBuilder, layer: u32, src: u8, dst: u8, cols: usize, rows: usize) {
+    let u = (cols / 16) as u32;
+    assert!(cols.is_multiple_of(16) && rows <= 16 && rows * cols <= 32768);
+    let mut c = GraphBuilder::sram_op(0, 1, src, NO_EVENT, dst);
+    c.set(121, (4 << 24) | (u << 12) | u);
+    c.set_halves(122, u * rows as u32, rows as u32);
+    g.push(c, layer);
+}
+
+fn save(g: &mut GraphBuilder, layer: u32, bank: u32, out: Tensor) {
+    g.store_after(&out, layer, false);
+    g.cmds.last_mut().unwrap().set(143, sram(bank));
+}
+
+fn times(g: &mut GraphBuilder, layer: u32, x: u8, b: u8, n: usize, period: usize, broadcast: bool) {
+    assert!(n.is_multiple_of(period) && period.is_multiple_of(16));
+    let mut c = GraphBuilder::sram_op(0x8080, (n / 16) as u32, x, b, 6);
+    if broadcast {
+        c.set(75, (1 << 24) | ((period as u32 / 16) << 16) | period as u32);
+    } else {
+        c.set(87, 1);
+        c.set_halves(88, (period / 16) as u32, 0);
+        c.set_halves(89, (n / period) as u32, 0);
+    }
+    g.push(c, layer);
+}
+
+fn repeat_mul(g: &mut GraphBuilder, x: Tensor, row: Tensor, out: Tensor) {
+    let l = prefetch(g, x, Some(row));
+    times(g, l, 1, 4, x.ch, row.ch, false);
+    save(g, l, 6, out);
+}
+
+// Replicate a lane permutation by applying 16 one-hot rows and reducing.
+// No dependence on a maximum-mode encoding or a particular sum tree.
+fn permute(g: &mut GraphBuilder, x: Tensor, bit: usize, out: Tensor) {
+    let l = prefetch(g, x, None);
+    let mask: Vec<f32> = (0..256).map(|i| if (i / 16) ^ bit == i % 16 { 1. } else { 0. }).collect();
+    let at = g.constant(&mask);
+    let c = g.cmds.last_mut().unwrap();
+    c.set(125, 0x40);
+    c.set(130, m1a::DMA);
+    c.set_halves(131, 16, 16);
+    c.set(132, at);
+    c.set(133, sram(4));
+    times(g, l, 4, 1, 256, 16, false);
+    reduce(g, l, 6, 1, 16, 16);
+    g.store_after(&out, l, false);
+}
+
+fn sign(negative: f32, nonnegative: f32) -> Pwl {
+    let mut t = Pwl::linear(0.);
+    t.icpt[..8].fill(negative);
+    t.icpt[8..].fill(nonnegative);
+    t
+}
+
+fn sub(g: &mut GraphBuilder, a: Tensor, b: Tensor, out: Tensor) -> Result<()> {
+    let t = g.alloc_f32(b.ch.next_multiple_of(64))?;
+    let tmp = part(t, 0, b.ch);
+    g.scale(b, -1., tmp)?;
+    g.binary(Add, a, tmp, out)?;
+    g.free(t)
+}
+
+// Select an original operand. Reconstructing max as b+relu(a-b) loses
+// low bits to cancellation and can turn a genuine winner into a tie.
+fn max_pair(g: &mut GraphBuilder, a: Tensor, b: Tensor, out: Tensor) -> Result<()> {
+    let mut temp = Vec::new();
+    let mut alloc = || -> Result<Tensor> {
+        let t = g.alloc_f32(a.ch.next_multiple_of(64))?;
+        temp.push(t);
+        Ok(part(t, 0, a.ch))
+    };
+    let (diff, mask, left, right) = (alloc()?, alloc()?, alloc()?, alloc()?);
+    sub(g, a, b, diff)?;
+    g.act(diff, &sign(0., 1.), mask)?;
+    g.binary(Mul, a, mask, left)?;
+    g.act(diff, &sign(1., 0.), mask)?;
+    g.binary(Mul, b, mask, right)?;
+    g.binary(Add, left, right, out)?;
+    for t in temp {
+        g.free(t)?;
+    }
+    Ok(())
+}
+
+/// Destructive maximum over a multiple of 16 channels. Tail first, then
+/// halve, then a butterfly within the final DMA word. All 16 lanes agree.
+fn maximum(g: &mut GraphBuilder, mut x: Tensor) -> Result<Tensor> {
+    while x.ch > 16 {
+        let take = x.ch.next_power_of_two() / 2;
+        let mut i = 0;
+        while i < x.ch - take {
+            let n = (x.ch - take - i).min(32768);
+            let a = part(x, i, n);
+            max_pair(g, a, part(x, take + i, n), a)?;
+            i += n;
+        }
+        x = part(x, 0, take);
+    }
+    let scratch = g.alloc_f32(64)?;
+    for bit in [1, 2, 4, 8] {
+        let b = part(scratch, 0, 16);
+        permute(g, x, bit, b);
+        max_pair(g, x, b, x)?;
+    }
+    g.free(scratch)?;
+    Ok(x)
+}
+
+// Compute 1/x on one repeated positive scalar. Square the existing
+// range-reduced rsqrt and take one reciprocal Newton step.
+fn inverse(g: &mut GraphBuilder, x: Tensor) -> Result<Tensor> {
+    let tmp = g.alloc_f32(64)?;
+    let inv = part(tmp, 0, 16);
+    let l = prefetch(g, x, None);
+    g.push(GraphBuilder::sram_op(0x80, 1, 1, NO_EVENT, 2), l);
+    rsqrt::emit(g, l);
+    g.push(GraphBuilder::sram_op(0xa0, 1, 0, NO_EVENT, 6), l);
+    let mut neg = GraphBuilder::sram_op(0x8080, 1, 1, 6, 2);
+    neg.set_f32(17, -1.);
+    g.push(neg, l);
+    let mut step = GraphBuilder::sram_op(0x8080, 1, 2, 6, 1);
+    step.set_f32(18, 2.);
+    g.push(step, l);
+    g.store_after(&inv, l, false);
+    Ok(inv)
+}
+
+fn magnitude() -> Pwl {
+    let mut p = Pwl::linear(1.);
+    p.slope[..8].fill(-1.);
+    p
+}
+
+/// [x, scale] -> [gain (64 copies), x*scale/gain]. The gain is passed
+/// around a packed projection and restored by post(). For the head the
+/// positive common factor does not affect greedy selection.
+pub fn balance(n: usize) -> Result<NpuGraph> {
+    width(n)?;
+    let mut g = GraphBuilder::new(n + 64);
+    let input = g.input_f32(2 * n)?;
+    let x = g.alloc_f32(n)?;
+    g.scale(input.slice(n, n), 1., x)?;
+    g.binary(Mul, input.slice(0, n), x, x)?;
+    let abs = g.alloc_f32(n)?;
+    g.act(x, &magnitude(), abs)?;
+    let peak = maximum(&mut g, abs)?;
+    let mut floor = Pwl::linear(1.);
+    floor.breaks[7] = 1e-8;
+    floor.slope[..8].fill(0.);
+    floor.icpt[..8].fill(1e-8);
+    g.act(peak, &floor, peak)?;
+    let out = g.output();
+    for i in 0..4 {
+        g.scale(peak, 1., part(out, 16 * i, 16))?;
+    }
+    let inv = inverse(&mut g, peak)?;
+    repeat_mul(&mut g, x, inv, out.slice(64, n));
+    finish(g)
+}
+
+/// [projection, scale, gain] -> projection * scale * gain.
+pub fn post(n: usize) -> Result<NpuGraph> {
+    width(n)?;
+    let mut g = GraphBuilder::new(n);
+    let x = g.input_f32(2 * n + 64)?;
+    let y = g.output();
+    g.scale(x.slice(n, n), 1., y)?;
+    g.binary(Mul, x.slice(0, n), y, y)?;
+    let gain = g.alloc_f32(64)?;
+    g.scale(x.slice(2 * n, 64), 1., gain)?;
+    repeat_mul(&mut g, y, gain, y);
+    finish(g)
+}
+
+/// Apply a packed input scale without peak normalization (fused FFN and mega).
+pub fn product(n: usize) -> Result<NpuGraph> {
+    width(n)?;
+    let mut g = GraphBuilder::new(n);
+    let x = g.input_f32(2 * n)?;
+    let y = g.output();
+    g.scale(x.slice(0, n), 1., y)?;
+    g.binary(Mul, x.slice(n, n), y, y)?;
+    finish(g)
+}
+
+/// [x, gamma] -> RMSNorm(x)*gamma or [x, residual] -> x+residual.
+pub fn pair(n: usize, eps: Option<f32>) -> Result<NpuGraph> {
+    width(n)?;
+    let mut g = GraphBuilder::new(n);
+    let x = g.input_f32(2 * n)?;
+    let y = g.output();
+    g.scale(x.slice(0, n), 1., y)?;
+    if let Some(eps) = eps {
+        g.rmsnorm(y, &vec![1.; n], eps, y)?;
+        g.binary(Mul, x.slice(n, n), y, y)?;
+    } else {
+        g.binary(Add, x.slice(n, n), y, y)?;
+    }
+    finish(g)
+}
+
+/// [Q,K,V,gamma_q,gamma_k,cos,sin] -> [rotated Q, rotated K, V].
+pub fn rotate(heads: usize, kv: usize, eps: f32) -> Result<NpuGraph> {
+    if heads == 0 || heads > 64 || kv == 0 || !heads.is_multiple_of(kv) {
+        return unsupported("invalid GQA shape");
+    }
+    let n = (heads + 2 * kv) * 128;
+    let mut g = GraphBuilder::new(n);
+    let x = g.input_f32(n + 384)?;
+    let y = g.output();
+    let t = g.alloc_f32(128)?;
+    let u = g.alloc_f32(128)?;
+    for h in 0..heads + kv {
+        g.scale(x.slice(h * 128, 128), 1., t)?;
+        g.rmsnorm(t, &[1.; 128], eps, t)?;
+        g.binary(Mul, x.slice(n + 128 * usize::from(h >= heads), 128), t, t)?;
+        for i in 0..2 {
+            let a = u.slice(0, 64);
+            let b = u.slice(64, 64);
+            g.binary(Mul, x.slice(n + 256, 64), t.slice(i * 64, 64), a)?;
+            g.binary(Mul, x.slice(n + 320, 64), t.slice((1 - i) * 64, 64), b)?;
+            if i == 0 {
+                g.scale(b, -1., b)?;
+            }
+            g.binary(Add, a, b, y.slice(h * 128 + i * 64, 64))?;
+        }
+    }
+    g.scale(x.slice(n - kv * 128, kv * 128), 1., y.slice(n - kv * 128, kv * 128))?;
+    finish(g)
+}
+
+// exp(x), x <= 0. A cubic about the midpoint of each unit interval
+// approximates exp(x/8); three squarings undo the range reduction.
+// Below -14 the absolute discarded mass per entry is less than 8.4e-7.
+fn exp_neg(g: &mut GraphBuilder, x: Tensor) -> Result<()> {
+    let d = g.alloc_f32(x.ch)?;
+    let y = g.alloc_f32(x.ch)?;
+    let mut frac = Pwl::linear(0.);
+    let mut value = Pwl::linear(0.);
+    for i in 0..15 {
+        let knot = i as f32 - 14.;
+        frac.breaks[i] = knot;
+        value.breaks[i] = knot;
+        let center = (knot + 0.5).min(0.) / 8.;
+        frac.slope[i + 1] = 0.125;
+        frac.icpt[i + 1] = -center;
+        value.icpt[i + 1] = center.exp();
+    }
+    g.act(x, &frac, d)?;
+    g.act(x, &value, x)?;
+    let affine = |scale: f32, offset: f32| {
+        let mut p = Pwl::linear(scale);
+        p.icpt.fill(offset);
+        p
+    };
+    g.act(d, &affine(1. / 6., 0.5), y)?;
+    for _ in 0..2 {
+        g.binary(Mul, d, y, y)?;
+        g.act(y, &affine(1., 1.), y)?;
+    }
+    g.binary(Mul, x, y, x)?;
+    for _ in 0..3 {
+        g.binary(Mul, x, x, x)?;
+    }
+    g.free(d)?;
+    g.free(y)
+}
+
+/// [gate, up] -> (max(gate,0) - |gate|*exp(-|gate|)/(1+exp(-|gate|))) * up.
+pub fn swiglu(n: usize) -> Result<NpuGraph> {
+    width(n)?;
+    let mut g = GraphBuilder::new(n);
+    let x = g.input_f32(n * 2)?;
+    let y = g.output();
+    let a = g.alloc_f32(n)?;
+    let e = g.alloc_f32(n)?;
+    let denom = g.alloc_f32(n)?;
+    let t = g.alloc_f32(n)?;
+    g.act(x.slice(0, n), &magnitude(), a)?;
+    g.scale(a, -1., e)?;
+    exp_neg(&mut g, e)?;
+    let mut p = Pwl::linear(1.);
+    p.icpt.fill(1.);
+    g.act(e, &p, denom)?;
+    // 2/3 has relative error <= 1/3 for reciprocals on [1,2].
+    p.slope.fill(0.);
+    p.icpt.fill(2. / 3.);
+    g.act(e, &p, y)?;
+    p.slope.fill(-1.);
+    p.icpt.fill(2.);
+    for _ in 0..4 {
+        g.binary(Mul, y, denom, t)?;
+        g.act(t, &p, t)?;
+        g.binary(Mul, y, t, y)?;
+    }
+    g.binary(Mul, y, e, y)?;
+    g.binary(Mul, y, a, y)?;
+    let mut relu = Pwl::linear(1.);
+    relu.slope[..8].fill(0.);
+    g.act(x.slice(0, n), &relu, t)?;
+    sub(&mut g, t, y, y)?;
+    g.binary(Mul, x.slice(n, n), y, y)?;
+    finish(g)
+}
+
+/// A single query head over a resident, head-major KV slab. Grouped
+/// query heads bind the same K and V ranges. The additional row is a
+/// causal additive mask, zero through the just-written position.
+pub fn attention(context: usize) -> Result<NpuGraph> {
+    if !(64..=2048).contains(&context) || !context.is_multiple_of(64) {
+        return unsupported("invalid resident context");
+    }
+    const D: usize = 128;
+    const TILE: usize = D * 16;
+    let mut g = GraphBuilder::new(D);
+    let x = g.input_f32(D + context + 2 * D * context)?;
+    let q = g.alloc_f32(D)?;
+    g.scale(x.slice(0, D), 1., q)?;
+    let k = x.slice(D + context, context * D);
+    let v = x.slice(D + context + context * D, context * D);
+    let scores = g.alloc_f32(context)?;
+    for start in (0..context).step_by(16) {
+        let l = prefetch(&mut g, k.slice(start * D, TILE), Some(q));
+        times(&mut g, l, 1, 4, TILE, D, false);
+        reduce(&mut g, l, 6, 1, D, 16);
+        g.store_after(&part(scores, start, 16), l, false);
+    }
+    g.scale(scores, 1. / (D as f32).sqrt(), scores)?;
+    g.binary(Add, x.slice(D, context), scores, scores)?;
+    let tmp = g.alloc_f32(context)?;
+    g.scale(scores, 1., tmp)?;
+    let peak = maximum(&mut g, tmp)?;
+    let ones = g.alloc_f32(context)?;
+    let mut one = Pwl::linear(0.);
+    one.icpt.fill(1.);
+    g.act(scores, &one, ones)?;
+    repeat_mul(&mut g, ones, peak, tmp);
+    sub(&mut g, scores, tmp, scores)?;
+    exp_neg(&mut g, scores)?;
+    let l = prefetch(&mut g, scores, None);
+    reduce(&mut g, l, 1, 6, context, 1);
+    let sum = part(tmp, 0, 16);
+    save(&mut g, l, 6, sum);
+    let inv = inverse(&mut g, sum)?;
+    let l = prefetch(&mut g, scores, Some(inv));
+    times(&mut g, l, 1, 4, context, context, true);
+    save(&mut g, l, 6, scores);
+    // Broadcast each probability across one V row, then sum columns
+    // with a balanced tree. Keep K/V in FP32 storage through attention.
+    let pv = g.alloc_f32(context * D)?;
+    for start in (0..context).step_by(16) {
+        let l = prefetch(&mut g, v.slice(start * D, TILE), Some(part(scores, start, 16)));
+        times(&mut g, l, 1, 4, TILE, D, true);
+        save(&mut g, l, 6, pv.slice(start * D, TILE));
+    }
+    let mut rows = context;
+    while rows > 1 {
+        let split = rows.next_power_of_two() / 2;
+        let n = (rows - split) * D;
+        for i in (0..n).step_by(32768) {
+            let len = (n - i).min(32768);
+            let a = pv.slice(i, len);
+            g.binary(Add, a, pv.slice(split * D + i, len), a)?;
+        }
+        rows = split;
+    }
+    g.scale(pv.slice(0, D), 1., g.output())?;
+    finish(g)
+}
+
+/// Gumbel-max sampling. WEIGHT points to this shard of the next noise
+/// row. The two scalar inputs have 64 copies each. Scaling by temperature
+/// here avoids dividing logits by a potentially very small temperature.
+pub fn draw(n: usize) -> Result<NpuGraph> {
+    width(n)?;
+    let mut g = GraphBuilder::new(n);
+    let x = g.input_f32(n + 128)?;
+    let noise = g.alloc_f32(n)?;
+    fetch(&mut g, noise);
+    let t = g.alloc_f32(64)?;
+    g.scale(x.slice(n + 64, 64), 1., t)?;
+    repeat_mul(&mut g, noise, t, noise);
+    g.scale(x.slice(n, 64), 1., t)?;
+    let out = g.output();
+    repeat_mul(&mut g, x.slice(0, n), t, out);
+    g.binary(Add, out, noise, out)?;
+    finish(g)
+}
+
+/// Return the first maximum as a single exact FP24 word. Descending
+/// positive FP24 codes make a second maximum choose the least tied ID.
+/// A numeric FP24 cast would lose odd token IDs above 65536.
+pub fn winner(vocab: usize) -> Result<NpuGraph> {
+    if !(64..=262144).contains(&vocab) || !vocab.is_multiple_of(64) {
+        return unsupported("invalid resident vocabulary");
+    }
+    let mut g = GraphBuilder::new(64);
+    let x = g.input_f32(vocab)?;
+    let buf = g.alloc_f32(vocab)?;
+    let chunks = || (0..vocab).step_by(32768).map(|i| (i, (vocab - i).min(32768)));
+    for (i, n) in chunks() {
+        g.scale(x.slice(i, n), 1., buf.slice(i, n))?;
+    }
+    let peak = maximum(&mut g, buf)?;
+    let neg = g.alloc_f32(64)?;
+    let neg = part(neg, 0, 16);
+    g.scale(peak, -1., neg)?;
+    let mut one = Pwl::linear(0.);
+    one.icpt.fill(1.);
+    for (i, n) in chunks() {
+        let a = x.slice(i, n);
+        let b = buf.slice(i, n);
+        g.act(a, &one, b)?;
+        repeat_mul(&mut g, b, neg, b);
+        g.binary(Add, a, b, b)?;
+        g.act(b, &sign(0., 1.), b)?;
+        let codes: Vec<_> = (i..i + n).map(|j| f32::from_bits(0x4000_0000 - ((j as u32) << 8))).collect();
+        g.mul_const(b, &codes, b)?;
+    }
+    let best = maximum(&mut g, buf)?;
+    for i in 0..4 {
+        g.scale(best, 1., part(g.output(), 16 * i, 16))?;
+    }
+    finish(g)
+}

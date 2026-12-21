@@ -134,6 +134,28 @@ impl<'a> Machine<'a> {
             Compute::None => {}
             Compute::Convert(c) => self.convert(c)?,
             Compute::Vector(v) => self.vector(v)?,
+            Compute::Sram(op) => {
+                let read = |addr, count: usize| -> Result<Vec<f32>> {
+                    let buf = self
+                        .sram
+                        .read(addr, 4 * count, Kind::F32)
+                        .or_else(|| {
+                            self.tiles
+                                .get(&addr)
+                                .filter(|f| f.bits == 8 && f.partial == 0 && f.len == 4 * count)
+                                .and_then(|_| self.sram.read(addr, 4 * count, Kind::Weight))
+                        })
+                        .ok_or_else(|| self.error(120, "uninitialized SRAM operand"))?;
+                    Ok((0..count).map(|i| fp24::truncate(f32_at(buf, i))).collect())
+                };
+                let rhs = op.rhs.map(|a| read(a, op.repeat)).transpose()?.unwrap_or_default();
+                let mut out = op.eval(&read(op.src, op.count)?, &rhs);
+                if out.iter().any(|x| !x.is_finite()) {
+                    return Err(self.error(13, "non-finite SRAM result"));
+                }
+                out.resize(out.len().next_multiple_of(16), 0.);
+                self.write_sram(op.dst, &out.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(), Kind::F32);
+            }
             Compute::Image(img) => {
                 let out = img.pes.iter().enumerate().map(|(i, pe)| self.image(&img.op, pe, 120 + 85 * i)).collect::<Result<Vec<_>>>()?;
                 for (pe, bytes) in img.pes.iter().zip(out) {
@@ -172,6 +194,14 @@ impl<'a> Machine<'a> {
         let all = self
             .sram
             .read(t.sram, t.total(), t.kind)
+            .or_else(|| {
+                // A complete, uncompressed row can be moved byte-for-byte
+                // from WEIGHT DMA to the output store without arithmetic.
+                self.tiles
+                    .get(&t.sram)
+                    .filter(|f| f.bits == 8 && f.partial == 0 && f.len == t.total() && f.command + 1 == self.command)
+                    .and_then(|_| self.sram.read(t.sram, t.total(), Kind::Weight))
+            })
             .ok_or_else(|| self.error(t.word + 4, "store reads absent or differently typed SRAM data"))?;
         for (i, row) in all.chunks_exact(t.bytes).enumerate() {
             self.output.write(t.dram + i * t.stride, row, t.kind);

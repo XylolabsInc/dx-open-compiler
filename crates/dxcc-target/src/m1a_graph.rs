@@ -10,6 +10,7 @@
 //! load FP32 operands from DRAM and store the result from bank 1. Normalization keeps the
 //! intermediate vectors and scalars in SRAM between a single prefetch and store.
 
+pub mod resident;
 mod rsqrt;
 
 use crate::m1a::{

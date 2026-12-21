@@ -25,6 +25,9 @@ enum Command {
         output: PathBuf,
         #[arg(long, default_value_t = 1)]
         frames: usize,
+        /// Use a resident row instead of the graph's WEIGHT section.
+        #[arg(long)]
+        weights: Option<PathBuf>,
     },
     /// Compare logical FP32 outputs with recorded device files
     Check {
@@ -43,9 +46,12 @@ fn main() -> Result<()> {
     let path = match &args.command {
         Command::Run { graph, .. } | Command::Check { graph, .. } | Command::Coverage { graph } | Command::Time { graph } => graph,
     };
-    let graph = Graph::read(path).with_context(|| format!("decode {}", path.display()))?;
+    let mut graph = Graph::read(path).with_context(|| format!("decode {}", path.display()))?;
     match &args.command {
-        Command::Run { input, output, frames, .. } => {
+        Command::Run { input, output, frames, weights, .. } => {
+            if let Some(file) = weights {
+                graph.bind_weights(&fs::read(file)?)?;
+            }
             let raw = fs::read(input).with_context(|| format!("read {}", input.display()))?;
             let result = graph.run_bytes(&raw, *frames)?;
             fs::write(output, result).with_context(|| format!("write {}", output.display()))?;

@@ -12,6 +12,7 @@ use dxcc_quant::{ActivationCalibrator, MinMaxCalibrator, PercentileCalibrator, w
 use std::path::PathBuf;
 
 mod graphs;
+mod resident;
 mod vla_row;
 
 fn parse_k_split(value: &str) -> Result<KSplit, String> {
@@ -250,6 +251,22 @@ enum Cmd {
         /// Default false preserves main's silicon-verified emission byte-for-byte.
         #[arg(long)]
         compact_ops: bool,
+    },
+    /// Emit auxiliary DX-M1 decoder graphs for a Qwen3 pack, keeping projections intact.
+    Resident {
+        #[arg(long)]
+        pack: PathBuf,
+        /// KV capacity in tokens (multiple of 64).
+        #[arg(long, default_value_t = 256)]
+        context: usize,
+        /// Precompute this many rows of Gumbel noise for temperature sampling.
+        #[arg(long, default_value_t = 0)]
+        draws: usize,
+        /// Seed for the optional resident noise table.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(short, long)]
+        output: PathBuf,
     },
     /// Normalize one FP32 vector in SRAM. Gamma defaults to all ones. (No per-graph parity record.)
     Rmsnorm {
@@ -984,6 +1001,7 @@ fn main() -> Result<()> {
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
+        Cmd::Resident { pack, context, draws, seed, output } => resident::emit(&pack, context, draws, seed, &output)?,
         Cmd::Rmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
             let g = graphs::rmsnorm(d, eps, gamma.as_deref(), fast_rsqrt)?;
             graphs::write_decoder("rmsnorm", g, &output, &profile)?;

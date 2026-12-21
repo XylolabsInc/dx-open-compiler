@@ -693,3 +693,41 @@ fn fp32_output_channel_tiles_store_each_tile_at_its_channels() {
         compare_cnn(images, ops);
     }
 }
+
+fn resident_graph(g: NpuGraph) -> Graph {
+    let file = support::container(&g, &[1, g.input.size / 4], &[1, g.output.size / 4], "Gemm", &Profile::own());
+    assert!(compiler_issues(&file).is_empty());
+    Graph::from_dxnn(&file).unwrap()
+}
+
+#[test]
+fn resident_row_rebinding_and_first_winner() {
+    use dxcc_target::m1a_graph::resident;
+    let mut dma = resident_graph(resident::copy(64).unwrap());
+    assert!(dma.bind_weights(&[0; 255]).is_err());
+    let values: Vec<_> = (0..64).map(|i| i as f32 / 37.).collect();
+    dma.bind_weights(&values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    assert_eq!(dma.run(&[0.; 64]).unwrap(), values);
+    let winner = resident_graph(resident::winner(65728).unwrap());
+    let mut logits = vec![-1234.; 65728];
+    for i in [65727, 65537, 17, 0] {
+        logits[i] = -0.03125;
+        let out = winner.run(&logits).unwrap();
+        assert!(out.iter().all(|x| x.to_bits() == 0x4000_0000 - ((i as u32) << 8)));
+    }
+}
+
+#[test]
+fn resident_gqa_excludes_stale_rows() {
+    use dxcc_target::m1a_graph::resident;
+    assert!(resident::attention(63).is_err());
+    assert!(resident::rotate(3, 2, 1e-6).is_err());
+    let graph = resident_graph(resident::attention(64).unwrap());
+    let mut input = vec![0.; 128 + 64 + 2 * 64 * 128];
+    input[128 + 2..192].fill(-1e6);
+    let v = 192 + 64 * 128;
+    input[v..v + 128].fill(-2.);
+    input[v + 128..v + 256].fill(6.);
+    input[v + 256..].fill(1000.);
+    assert!(graph.run(&input).unwrap().iter().all(|x| (x - 2.).abs() < 5e-4));
+}

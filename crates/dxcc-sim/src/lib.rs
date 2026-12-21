@@ -10,6 +10,7 @@ mod decode;
 mod execute;
 mod fp24;
 mod metadata;
+mod sram;
 
 pub mod golden;
 pub mod latency;
@@ -92,6 +93,15 @@ impl Graph {
             weights: m.weight.to_vec(),
             steps,
         })
+    }
+
+    /// Rebind a complete WEIGHT region, for example to replay an indexed DMA row.
+    pub fn bind_weights(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != self.weights.len() {
+            return Err(Error::Input("resident weight extent mismatch".into()));
+        }
+        self.weights.copy_from_slice(bytes);
+        Ok(())
     }
 
     /// The graph name stored in the DXNN file.
