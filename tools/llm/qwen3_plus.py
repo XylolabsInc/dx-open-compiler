@@ -51,6 +51,33 @@ EVAL = {
     "code_python": "Write a Python function that reverses a list without changing the input.",
     "code_sql": "Write SQL to count orders by customer_id from a table named orders.",
 }
+# Chat calibration prompts (--calib-chat), disjoint from EVAL: the same languages and kinds of task.
+CHAT_CAL = (
+    "Explain in two sentences what photosynthesis does for a plant.",
+    "Give three tips for writing a clear email to a busy colleague.",
+    "What is the difference between weather and climate?",
+    "Summarize the plot of a heist movie in three sentences.",
+    "Why do metals conduct electricity well? Keep it short.",
+    "List four common causes of a car engine overheating.",
+    "Translate 'Where is the train station?' into Spanish and French.",
+    "Describe how a refrigerator keeps food cold.",
+    "서울에서 부산까지 KTX로 얼마나 걸리나요?",
+    "김치를 처음 담그는 사람에게 주의할 점을 세 가지 알려 주세요.",
+    "광합성이 무엇인지 초등학생에게 설명해 주세요.",
+    "좋은 수면 습관을 세 가지만 추천해 주세요.",
+    "Calculate 125 + 378 - 96 and show the steps.",
+    "A train travels 180 km in 2.5 hours. What is its average speed?",
+    "Solve for x: 3x + 7 = 31.",
+    "What is 15% of 260? Explain briefly.",
+    "Is 221 a prime number? Show how you checked.",
+    "Convert 3/8 to a decimal and a percentage.",
+    "Write a Python function that returns the n-th Fibonacci number iteratively.",
+    "Write a JavaScript function that removes duplicate values from an array.",
+    "Write SQL that returns the five most recent rows from a table named events.",
+    "Explain what a Python list comprehension is, with one example.",
+    "Write a bash one-liner that counts the lines in every .txt file in a folder.",
+    "Write a C function that swaps two integers through pointers.",
+)
 SHARD = 8192
 ROTARY_ROWS = 2048
 GROUPS = ("qkv", "o", "mlp_in", "mlp_out")
@@ -175,15 +202,16 @@ class Qwen3:
         s = s.masked_fill(torch.triu(torch.ones(n, n, dtype=torch.bool, device=s.device), 1), float("-inf"))
         return torch.einsum("htu,uhd->thd", s.softmax(-1), v).reshape(n, qw)
 
-    def layer_parts(self, i, hidden, seqs, n, until=None):
-        """Run layer i over `seqs` sequences of n tokens ([seqs * n, D]); stop and return the input
-        of group `until` if given."""
+    def layer_parts(self, i, hidden, lens, until=None):
+        """Run layer i over sequences of the given lengths, stacked ([sum(lens), D]; each starts at
+        position 0); stop and return the input of group `until` if given."""
         lay = self.layers[i]
         x = self.rms(hidden, lay["in_norm"])
         if until == "qkv":
             return x
         qkv = self.project(f"l{i:02}_qkv", lay["qkv"], x)
-        att = torch.cat([self.attention(i, qkv[s * n:(s + 1) * n], n) for s in range(seqs)])
+        starts = np.cumsum([0] + list(lens[:-1])).tolist()
+        att = torch.cat([self.attention(i, qkv[s:s + n], n) for s, n in zip(starts, lens)])
         if until == "o":
             return att
         hidden = hidden + self.project(f"l{i:02}_o", lay["o"], att)
@@ -200,7 +228,7 @@ class Qwen3:
         n = ids.numel()
         hidden = self.embed16[ids.to(self.embed16.device)]
         for i in range(self.L):
-            hidden = self.layer_parts(i, hidden, 1, n)
+            hidden = self.layer_parts(i, hidden, [n])
         return self.project("head", self.head_w, self.rms(hidden, self.final_norm))
 
 
@@ -208,6 +236,46 @@ class Qwen3:
 def wiki(tok, path, nseq, seqlen, offset=0):
     ids = tok(Path(path).read_text(), return_tensors="pt").input_ids[0]
     return list(ids[offset:offset + nseq * seqlen].view(nseq, seqlen))
+
+
+@torch.no_grad()
+def chat_seqs(tok, hf, count, new_tokens, cache=None):
+    """The first `count` CHAT_CAL prompts in the chat template, each answered greedily by the FP model
+    (up to `new_tokens`); every prompt and answer stays its own calibration sequence, starting at
+    position 0 like the evaluation prompts. (Packing them into --seqlen rows put many template starts
+    in the middle of long rows and made the builds worse.) `cache` (a text file: one header line, then
+    one sequence per line) skips the generation on a rerun."""
+    if count > len(CHAT_CAL):
+        raise SystemExit(f"--calib-chat: at most {len(CHAT_CAL)} prompts")
+    header = f"qwen3_plus chat-calibration v2 batched prompts={count} new_tokens={new_tokens} vocab={len(tok)}"
+    if cache is not None and Path(cache).exists():
+        lines = Path(cache).read_text().split("\n")
+        if lines[0] == header:
+            return [torch.tensor([int(t) for t in line.split()]) for line in lines[1:] if line.strip()]
+    prompts = []
+    for text in CHAT_CAL[:count]:
+        out = tok.apply_chat_template([{"role": "user", "content": text}], tokenize=True, add_generation_prompt=True,
+                                      enable_thinking=False, return_dict=False)
+        prompts.append(torch.tensor(out["input_ids"] if hasattr(out, "keys") else out).reshape(-1))
+    # one left-padded batch: a few hundred decode steps instead of one per prompt and token
+    pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+    width = max(p.numel() for p in prompts)
+    ids = torch.full((count, width), pad, dtype=torch.long)
+    mask = torch.zeros((count, width), dtype=torch.long)
+    for i, p in enumerate(prompts):
+        ids[i, width - p.numel():], mask[i, width - p.numel():] = p, 1
+    full = hf.generate(ids.to(hf.device), attention_mask=mask.to(hf.device), max_new_tokens=new_tokens,
+                       do_sample=False, temperature=None, top_p=None, top_k=None, pad_token_id=pad).cpu()
+    stop = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>")}
+    seqs = []
+    for i, p in enumerate(prompts):
+        answer = full[i, width:].tolist()
+        end = next((j + 1 for j, t in enumerate(answer) if t in stop), len(answer))
+        seqs.append(torch.cat([p, torch.tensor(answer[:end], dtype=torch.long)]))
+    if cache is not None:
+        Path(cache).parent.mkdir(parents=True, exist_ok=True)
+        Path(cache).write_text(header + "\n" + "".join(" ".join(map(str, q.tolist())) + "\n" for q in seqs))
+    return seqs
 
 
 @torch.no_grad()
@@ -424,7 +492,16 @@ def load_imatrix(path):
 
 
 def calibration_note(a):
-    return f"{Path(a.wiki_train).name}: {a.ncal} x {a.seqlen} tokens from token 1000"
+    note = f"{Path(a.wiki_train).name}: {a.ncal} x {a.seqlen} tokens from token 1000"
+    if getattr(a, "chat_seqs", 0):
+        note += (f"; chat: {a.calib_chat} prompts answered greedily (up to {a.calib_chat_tokens} new tokens),"
+                 f" {a.chat_seqs} separate sequences, {a.chat_tokens} tokens")
+    return note
+
+
+def default_build(a):
+    """No width map, importance matrix, rotation or chat calibration: the old byte-identical build."""
+    return a.widths is None and a.im is None and not a.rotate and not a.calib_chat
 
 
 def compile_group(a, name, w, x, split=None):
@@ -437,8 +514,9 @@ def compile_group(a, name, w, x, split=None):
     first = graphs / (f"{name}00.dxnn" if split else f"{name}.dxnn")
     # a rerun reuses a group only if it was built with the same width, importance matrix and rotation
     rot = a.rotations.get(name) if a.rotate == "search" else None
-    key = None if (a.widths is None and a.im is None and not a.rotate) else json.dumps(
+    key = None if default_build(a) else json.dumps(
         {"bits": a.widths[name] if a.widths else 8, "imatrix": a.im.sha256 if a.im is not None else None,
+         **({"calibration": calibration_note(a)} if a.calib_chat else {}),
          **({"rotation": rot.to_json() if rot else None} if a.rotate == "search" else {}),
          **({"fold": [a.fold["block"], (a.fold["signs"] or "")[:16]]} if a.rotate in ("fold", "fold-signed") else {})})
     stamp = scales / f"{name}.quant"
@@ -484,7 +562,7 @@ def compile_rotated(a, name, w, x, split=None):
 
 def quant_args(a, name, k, tmp):
     """--bits / --importance / --quant-meta for one group; none for a default build."""
-    if a.widths is None and a.im is None and not a.rotate:
+    if default_build(a):
         return []
     args = ["--bits", str(a.widths[name] if a.widths else 8)]
     meta = {"calibration": calibration_note(a)}
@@ -565,7 +643,7 @@ def write_quant_json(a, m, out):
     (out / "quant.json").write_text(json.dumps(js, indent=1) + "\n")
 
 
-def build_layer(a, m, i, hidden, seqs, n):
+def build_layer(a, m, i, hidden, lens):
     """Compile layer i's groups in order and return the layer's output. Each group calibrates on its input
     with the groups before it already in the device arithmetic, and each group runs once (the same values
     m.layer_parts computes)."""
@@ -578,7 +656,8 @@ def build_layer(a, m, i, hidden, seqs, n):
         return m.npu[name](x)
 
     qkv = group("qkv", m.rms(hidden, lay["in_norm"]))
-    att = torch.cat([m.attention(i, qkv[s * n:(s + 1) * n], n) for s in range(seqs)])
+    starts = np.cumsum([0] + list(lens[:-1])).tolist()
+    att = torch.cat([m.attention(i, qkv[s:s + n], n) for s, n in zip(starts, lens)])
     del qkv
     hidden = hidden + group("o", att)
     del att
@@ -609,12 +688,19 @@ def build(a):
         a.imx = a.imx or imatrix_module()
         a.collected = a.imx.Imatrix()
     cal = torch.stack(wiki(tok, a.wiki_train, a.ncal, a.seqlen, offset=1000))
-    seqs, n = cal.shape
-    hidden = m.embed16[cal.reshape(-1).to(DEV)]
+    lens, ids = [a.seqlen] * cal.shape[0], [cal.reshape(-1)]
+    a.chat_seqs = a.chat_tokens = 0
+    if a.calib_chat:
+        chats = chat_seqs(tok, m.hf, a.calib_chat, a.calib_chat_tokens, Path(a.out) / "calib_chat.ids")
+        a.chat_seqs, a.chat_tokens = len(chats), sum(c.numel() for c in chats)
+        lens += [c.numel() for c in chats]
+        ids += chats
+        print(f"chat calibration: {a.chat_seqs} separate sequences, {a.chat_tokens} tokens", flush=True)
+    hidden = m.embed16[torch.cat(ids).to(DEV)]
     t0 = time.time()
     layers = range(m.L) if a.layers is None else range(a.layers)
     for i in layers:
-        hidden = build_layer(a, m, i, hidden, seqs, n)
+        hidden = build_layer(a, m, i, hidden, lens)
         print(f"layer {i} done at {time.time() - t0:.0f}s", flush=True)
     if a.layers is not None:
         return
@@ -623,12 +709,12 @@ def build(a):
     m.npu["head"] = compile_rotated(a, "head", m.head_w, xf, split=SHARD)
     write_pack(a, m)
     if a.imatrix_out:
-        a.collected.datasets = [Path(a.wiki_train).name]
-        a.collected.chunk_count, a.collected.chunk_size = a.ncal, a.seqlen
+        a.collected.datasets = [Path(a.wiki_train).name] + (["qwen3_plus chat"] if a.chat_seqs else [])
+        a.collected.chunk_count, a.collected.chunk_size = a.ncal + a.chat_seqs, a.seqlen
         writer = a.imx.write_dat if str(a.imatrix_out).endswith(".dat") else a.imx.write_gguf
         writer(a.collected, a.imatrix_out)
     shutil.rmtree(Path(a.out) / "tmp", ignore_errors=True)
-    res = {"method": a.method, "cal_sequences": a.ncal, "build_seconds": time.time() - t0}
+    res = {"method": a.method, "cal_sequences": a.ncal + a.chat_seqs, "build_seconds": time.time() - t0}
     sets = eval_sets(tok, m.hf, a)
     for name, group in sets.items():
         mq, mf = Metrics(), Metrics()
@@ -638,6 +724,17 @@ def build(a):
         res[name] = mq.result()
         print(name, json.dumps(res[name]), flush=True)
     (Path(a.out) / "emulated.json").write_text(json.dumps(res, indent=1))
+
+
+@torch.no_grad()
+def write_chat_ids(a):
+    """Write --out/calib_chat.ids for a later build with the same --calib-chat and --calib-chat-tokens
+    (generation on a GPU takes seconds; --device cuda)."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(a.model, local_files_only=True)
+    hf = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float32, local_files_only=True).eval().to(a.device)
+    seqs = chat_seqs(tok, hf, a.calib_chat or len(CHAT_CAL), a.calib_chat_tokens, Path(a.out) / "calib_chat.ids")
+    print(f"chat calibration: {len(seqs)} sequences, {sum(q.numel() for q in seqs)} tokens in {Path(a.out) / 'calib_chat.ids'}")
 
 
 def write_ids(a):
@@ -675,14 +772,17 @@ def score(a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["build", "ids", "score"])
+    p.add_argument("cmd", choices=["build", "ids", "score", "chat-ids"])
     p.add_argument("--model", required=True, help="local Hugging Face snapshot directory")
     p.add_argument("--wiki-train")
     p.add_argument("--wiki-test")
-    p.add_argument("--out", help="build: output directory; ids: directory for the ids files")
+    p.add_argument("--out", help="build: output directory; ids: directory for the ids files; chat-ids: the build's --out")
     p.add_argument("--dxcc", default="dxcc")
     p.add_argument("--method", default="plus")
     p.add_argument("--ncal", type=int, default=48)
+    p.add_argument("--calib-chat", type=int, default=0, help="build: also calibrate on this many chat prompts (up to "
+                   f"{len(CHAT_CAL)}), answered greedily by the FP model, each its own sequence")
+    p.add_argument("--calib-chat-tokens", type=int, default=160, help="build: new tokens per chat calibration answer")
     p.add_argument("--seqlen", type=int, default=512)
     p.add_argument("--layers", type=int, help="build only the first N layers (timing runs)")
     p.add_argument("--reference", help="build: compare every group with this earlier build and emulate with its tensors")
@@ -699,7 +799,7 @@ def main():
     p.add_argument("--logits", help="score: directory with <stem>.logits.f32")
     p.add_argument("--json", help="score: write the result here")
     a = p.parse_args()
-    {"build": build, "ids": write_ids, "score": score}[a.cmd](a)
+    {"build": build, "ids": write_ids, "score": score, "chat-ids": write_chat_ids}[a.cmd](a)
 
 
 if __name__ == "__main__":
