@@ -59,6 +59,8 @@ pub enum QuantError {
     LinAlg(String),
     #[error("calibration range {0} is empty or not finite")]
     Range(String),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 pub trait WeightQuantizer: Send + Sync {

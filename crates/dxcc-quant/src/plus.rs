@@ -11,6 +11,12 @@
 //! searched, rounded rows), `Gptq` (probe alpha, GPTQ rows, bias correction), `Plus` (search,
 //! GPTQ, bias correction).
 //! Every choice follows our reference implementation; tests/fixtures/quant holds its outputs.
+//!
+//! [`GroupOptions`] adds two things the defaults leave off: the signed 6-, 4- or 2-bit grid of the
+//! DX-M1 packed widths, and an importance vector (the mean square input per channel, e.g. from a
+//! llama.cpp imatrix) that replaces the calibration Hessian's diagonal in the row-step search and
+//! rescales the GPTQ Hessian to that diagonal. The defaults (8 bits, no importance) take exactly
+//! the code path of [`quantize_group`].
 
 use crate::numerics::t15;
 use crate::{Matrix, QuantError};
@@ -30,9 +36,52 @@ pub enum Method {
     Plus,
 }
 
+/// The signed integer grid of a weight width, and the row-step search that goes with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grid {
+    pub lo: f32,
+    pub hi: f32,
+    /// smallest clip ratio of the row-step search
+    pub ratio_lo: f64,
+    /// ratios tried between 1 and `ratio_lo`
+    pub steps: usize,
+}
+
+impl Grid {
+    /// INT8 keeps [-127, 127] and the search over ratios 1 to 0.8 in 16 steps; the packed widths
+    /// use the full two's-complement range [-2^(b-1), 2^(b-1) - 1] with ratios down to 0.6 (6 bits)
+    /// or 0.45 (4 and 2 bits) in 32 steps, as tools/llm/wq.py does.
+    pub fn bits(bits: u8) -> Result<Grid, QuantError> {
+        Ok(match bits {
+            8 => Grid { lo: -127.0, hi: 127.0, ratio_lo: 0.80, steps: 16 },
+            6 => Grid { lo: -32.0, hi: 31.0, ratio_lo: 0.60, steps: 32 },
+            4 => Grid { lo: -8.0, hi: 7.0, ratio_lo: 0.45, steps: 32 },
+            2 => Grid { lo: -2.0, hi: 1.0, ratio_lo: 0.45, steps: 32 },
+            _ => return Err(QuantError::Invalid(format!("weight width {bits} (2, 4, 6 or 8)"))),
+        })
+    }
+}
+
+pub const INT8: Grid = Grid { lo: -127.0, hi: 127.0, ratio_lo: 0.80, steps: 16 };
+
+/// Options of [`quantize_group_with`]; the default is what [`quantize_group`] does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupOptions {
+    /// weight width: 8, 6, 4 or 2
+    pub bits: u8,
+    /// mean square of each input channel (unscaled inputs, length k), e.g. a llama.cpp imatrix
+    pub importance: Option<Vec<f32>>,
+}
+
+impl Default for GroupOptions {
+    fn default() -> Self {
+        GroupOptions { bits: 8, importance: None }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GroupResult {
-    /// [n x k] INT8 values in [-127, 127]
+    /// [n x k] integer values on the grid ([-127, 127] at 8 bits)
     pub q: Vec<i8>,
     /// one step per row, in normalized-input units
     pub s_w: Vec<f32>,
@@ -164,20 +213,35 @@ fn scale_cols(w: &Matrix, sm: &[f32]) -> Matrix {
 
 /// Rounded rows: step = absmax / 127 (at least 1e-12 / 127).
 pub fn rtn_rows(w: &Matrix) -> (Vec<f32>, Vec<f32>) {
-    let s: Vec<f32> = row_absmax(w).iter().map(|a| a.max(1e-12) / 127.0).collect();
+    rtn_rows_grid(w, &INT8)
+}
+
+/// Rounded rows on a grid: step = absmax / hi (at least 1e-12 / hi).
+pub fn rtn_rows_grid(w: &Matrix, g: &Grid) -> (Vec<f32>, Vec<f32>) {
+    let s: Vec<f32> = row_absmax(w).iter().map(|a| a.max(1e-12) / g.hi).collect();
+    (round_rows(w, &s, g), s)
+}
+
+/// Rows rounded with given steps, clamped to the grid.
+fn round_rows(w: &Matrix, s: &[f32], g: &Grid) -> Vec<f32> {
     let mut q = vec![0f32; w.data.len()];
-    q.par_chunks_mut(w.cols.max(1)).zip(w.data.par_chunks(w.cols.max(1))).zip(&s).for_each(|((qr, wr), &sr)| {
+    q.par_chunks_mut(w.cols.max(1)).zip(w.data.par_chunks(w.cols.max(1))).zip(s).for_each(|((qr, wr), &sr)| {
         for (q, &v) in qr.iter_mut().zip(wr) {
-            *q = (v / sr).round_ties_even().clamp(-127.0, 127.0);
+            *q = (v / sr).round_ties_even().clamp(g.lo, g.hi);
         }
     });
-    (q, s)
+    q
 }
 
 /// Per-row step minimizing sum_k h_kk (w - q(w))^2 over clip ratios 1 - 0.2 i / 16, i = 0..16
 /// (first minimum wins).
 pub fn mse_scale(w: &Matrix, hdiag: &[f32]) -> Vec<f32> {
-    let grid = 16;
+    mse_scale_grid(w, hdiag, &INT8)
+}
+
+/// [`mse_scale`] on a grid: ratios 1 - (1 - ratio_lo) i / steps, i = 0..steps.
+pub fn mse_scale_grid(w: &Matrix, hdiag: &[f32], g: &Grid) -> Vec<f32> {
+    let grid = g.steps;
     (0..w.rows)
         .into_par_iter()
         .map(|r| {
@@ -185,11 +249,11 @@ pub fn mse_scale(w: &Matrix, hdiag: &[f32]) -> Vec<f32> {
             let amax = row.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-12);
             let (mut best_s, mut best_e) = (0f32, f32::INFINITY);
             for i in 0..=grid {
-                let ratio = (1.0 - (1.0 - 0.80) * i as f64 / grid as f64) as f32;
-                let s = amax * ratio / 127.0;
+                let ratio = (1.0 - (1.0 - g.ratio_lo) * i as f64 / grid as f64) as f32;
+                let s = amax * ratio / g.hi;
                 let mut e = 0f64;
                 for (&v, &h) in row.iter().zip(hdiag) {
-                    let q = (v / s).round_ties_even().clamp(-127.0, 127.0);
+                    let q = (v / s).round_ties_even().clamp(g.lo, g.hi);
                     let d = v - q * s;
                     e += (d * d * h) as f64;
                 }
@@ -305,13 +369,18 @@ fn strided_rows(x: &Matrix, count: usize) -> Matrix {
 
 /// Alpha and clip minimizing the gain-weighted squared output error of the INT8 group.
 pub fn search_alpha_clip(x: &Matrix, w: &Matrix, inv: f32, off: f32) -> (f64, f64, Vec<f32>) {
+    search_alpha_clip_grid(x, w, inv, off, &INT8)
+}
+
+/// [`search_alpha_clip`] with the weights rounded on a grid.
+pub fn search_alpha_clip_grid(x: &Matrix, w: &Matrix, inv: f32, off: f32, g: &Grid) -> (f64, f64, Vec<f32>) {
     let sub = strided_rows(x, if w.rows > WIDE_GROUP { 1024 } else { 2048 });
     let y = matmul_t(&sub, w);
     let smoothing = Smoothing::new(x, w);
     let mut best: Option<(f64, f64, f64, Vec<f32>)> = None;
     for &a in &ALPHAS {
         let sm = smoothing.vector(a);
-        let (q, s) = rtn_rows(&scale_cols(w, &sm));
+        let (q, s) = rtn_rows_grid(&scale_cols(w, &sm), g);
         let mut wq = Matrix::new(w.rows, w.cols, q);
         wq.data.par_chunks_mut(w.cols.max(1)).zip(&s).for_each(|(row, &sr)| {
             for v in row.iter_mut() {
@@ -393,6 +462,12 @@ pub fn probe_alpha(x: &Matrix, w: &Matrix) -> (f64, Vec<f32>) {
 
 /// GPTQ with act-order, 0.01 mean-diagonal damping, block 128, fixed per-row steps; FP64 inside.
 pub fn gptq_rows(w: &Matrix, h: &[f64], s: &[f32]) -> Result<Vec<f32>, QuantError> {
+    gptq_rows_grid(w, h, s, &INT8)
+}
+
+/// [`gptq_rows`] on a grid.
+pub fn gptq_rows_grid(w: &Matrix, h: &[f64], s: &[f32], g: &Grid) -> Result<Vec<f32>, QuantError> {
+    let (glo, ghi) = (g.lo as f64, g.hi as f64);
     use faer::Mat;
     use faer::linalg::solvers::DenseSolveCore;
     let (n, k) = (w.rows, w.cols);
@@ -437,7 +512,7 @@ pub fn gptq_rows(w: &Matrix, h: &[f64], s: &[f32]) -> Result<Vec<f32>, QuantErro
                 let mut er = vec![0f64; bw];
                 for j in 0..bw {
                     let x = v[j];
-                    let q = (x / sd[r]).round_ties_even().clamp(-127.0, 127.0);
+                    let q = (x / sd[r]).round_ties_even().clamp(glo, ghi);
                     qr[j] = q;
                     let e = (x - q * sd[r]) / ublk[j * bw + j];
                     er[j] = e;
@@ -496,12 +571,40 @@ impl Phases {
 
 /// Quantize one group: x [t x k] FP32 calibration inputs (unscaled), w [n x k] FP32 weights.
 pub fn quantize_group(x: &Matrix, w: &Matrix, method: Method, inv: f32, off: f32) -> Result<GroupResult, QuantError> {
+    quantize_group_with(x, w, method, inv, off, &GroupOptions::default())
+}
+
+/// The importance of each channel as the NPU sees it: the input is divided by the smoothing
+/// factor, so its mean square is imp / sm^2; scaled to the mean of `like` (the scale does not
+/// change any argmin, only keeps the numbers near the calibration Hessian's).
+fn scaled_importance(imp: &[f32], sm: &[f32], like: &[f32]) -> Vec<f32> {
+    let d: Vec<f64> = imp.iter().zip(sm).map(|(&i, &s)| (i.max(0.0) as f64) / ((s as f64) * (s as f64))).collect();
+    let (dm, lm) = (d.iter().sum::<f64>() / d.len() as f64, like.iter().map(|&v| v as f64).sum::<f64>() / like.len() as f64);
+    let f = if dm > 0.0 && lm > 0.0 { lm / dm } else { 1.0 };
+    d.iter().map(|v| (v * f) as f32).collect()
+}
+
+/// [`quantize_group`] with a weight width and an optional importance vector ([`GroupOptions`]).
+pub fn quantize_group_with(
+    x: &Matrix,
+    w: &Matrix,
+    method: Method,
+    inv: f32,
+    off: f32,
+    opts: &GroupOptions,
+) -> Result<GroupResult, QuantError> {
     if x.cols != w.cols {
         return Err(QuantError::Shape { got: x.cols, want: w.cols });
     }
+    if let Some(imp) = &opts.importance
+        && imp.len() != w.cols
+    {
+        return Err(QuantError::Shape { got: imp.len(), want: w.cols });
+    }
+    let grid = Grid::bits(opts.bits)?;
     let mut ph = Phases::new();
     let (alpha, clip, sm) = match method {
-        Method::Plus | Method::Search => search_alpha_clip(x, w, inv, off),
+        Method::Plus | Method::Search => search_alpha_clip_grid(x, w, inv, off, &grid),
         Method::Rtn | Method::Gptq => {
             let (a, sm) = probe_alpha(x, w);
             (a, 1.0, sm)
@@ -512,7 +615,15 @@ pub fn quantize_group(x: &Matrix, w: &Matrix, method: Method, inv: f32, off: f32
     let wp = scale_cols(w, &sm);
     let (n, k) = (w.rows, w.cols);
     if matches!(method, Method::Rtn | Method::Search) {
-        let (q, s) = rtn_rows(&wp);
+        let (q, s) = match &opts.importance {
+            // importance-weighted row steps (llama.cpp's use of an imatrix), then rounding
+            Some(imp) => {
+                let d = scaled_importance(imp, &sm, &vec![1.0; k]);
+                let s = mse_scale_grid(&wp, &d, &grid);
+                (round_rows(&wp, &s, &grid), s)
+            }
+            None => rtn_rows_grid(&wp, &grid),
+        };
         return Ok(GroupResult {
             q: q.iter().map(|&v| v as i8).collect(),
             s_w: s,
@@ -562,10 +673,21 @@ pub fn quantize_group(x: &Matrix, w: &Matrix, method: Method, inv: f32, off: f32
     });
     drop(hm);
     ph.mark("hessian");
-    let hdiag: Vec<f32> = (0..k).map(|i| h[i * k + i] as f32).collect();
-    let s = mse_scale(&wp, &hdiag);
+    let mut hdiag: Vec<f32> = (0..k).map(|i| h[i * k + i] as f32).collect();
+    if let Some(imp) = &opts.importance {
+        // keep the calibration correlations, take the diagonal from the importance vector
+        let d = scaled_importance(imp, &sm, &hdiag);
+        let r: Vec<f64> = d.iter().zip(&hdiag).map(|(&di, &hi)| if hi > 0.0 { (di as f64 / hi as f64).sqrt() } else { 1.0 }).collect();
+        h.par_chunks_mut(k.max(1)).enumerate().for_each(|(i, row)| {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v *= r[i] * r[j];
+            }
+        });
+        hdiag = (0..k).map(|i| h[i * k + i] as f32).collect();
+    }
+    let s = mse_scale_grid(&wp, &hdiag, &grid);
     ph.mark("mse_scale");
-    let q = gptq_rows(&wp, &h, &s)?;
+    let q = gptq_rows_grid(&wp, &h, &s, &grid)?;
     ph.mark("gptq");
     let mut bias = vec![0f32; n];
     {

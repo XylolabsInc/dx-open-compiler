@@ -477,7 +477,24 @@ pub fn compile_graph_plus_with(
     shard: Option<usize>,
     linear: LinearOptions,
 ) -> Result<PlusCompiled, EmitError> {
-    use dxcc_quant::plus::{INV_UNIT, OFF_UNIT, quantize_group};
+    compile_graph_plus_opts(target, graph, samples, method, profile, shard, linear, &dxcc_quant::plus::GroupOptions::default())
+}
+
+/// [`compile_graph_plus_with`] with a weight width and an importance vector for the quantizer
+/// ([`dxcc_quant::plus::GroupOptions`]). The graphs hold the codes as INT8 tiles; store them
+/// packed with `dxcc::pack_file` for widths below 8.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_graph_plus_opts(
+    target: &dyn Target,
+    graph: &Graph,
+    samples: &Matrix,
+    method: dxcc_quant::plus::Method,
+    profile: &Profile,
+    shard: Option<usize>,
+    linear: LinearOptions,
+    opts: &dxcc_quant::plus::GroupOptions,
+) -> Result<PlusCompiled, EmitError> {
+    use dxcc_quant::plus::{INV_UNIT, OFF_UNIT, quantize_group_with};
     let mut g = linear.prepare(graph)?;
     if g.nodes.len() != 1 || g.inputs.len() != 1 || g.outputs.len() != 1 {
         return Err(EmitError::Graph(format!("phase 1 compiles one Linear with one input and one output; got {} nodes", g.nodes.len())));
@@ -494,7 +511,7 @@ pub fn compile_graph_plus_with(
     if samples.cols != k || samples.rows == 0 {
         return Err(EmitError::Graph(format!("calibration has {} x {} values, the input has {k} channels", samples.rows, samples.cols)));
     }
-    let r = quantize_group(samples, &Matrix::new(n, k, std::mem::take(weight)), method, INV_UNIT, OFF_UNIT)?;
+    let r = quantize_group_with(samples, &Matrix::new(n, k, std::mem::take(weight)), method, INV_UNIT, OFF_UNIT, opts)?;
     // the clip moves into the graph's input range; the host gain stays max|x * in_scale|
     let iq = InputQuant::from_range(-r.clip, r.clip)?;
     let (scale, bprefix) = r.prefix(k, iq.inv, iq.off);
