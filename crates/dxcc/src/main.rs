@@ -986,27 +986,27 @@ fn main() -> Result<()> {
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
         Cmd::Rmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
             let g = graphs::rmsnorm(d, eps, gamma.as_deref(), fast_rsqrt)?;
-            graphs::write_decoder("rmsnorm", &g, &output, &profile)?;
+            graphs::write_decoder("rmsnorm", g, &output, &profile)?;
         }
         Cmd::Mega { args, fuse_add_rms, no_final_norm, until } => {
             let g = graphs::mega(&args, fuse_add_rms, no_final_norm, &until)?;
-            graphs::write_decoder("mega", &g, &args.output, &args.profile)?;
+            graphs::write_decoder("mega", g, &args.output, &args.profile)?;
         }
         Cmd::ConvMega(args) => {
             let g = graphs::conv_mega(&args)?;
-            graphs::write_decoder("conv_mega", &g, &args.output, &args.profile)?;
+            graphs::write_decoder("conv_mega", g, &args.output, &args.profile)?;
         }
         Cmd::LfmChain { dir, output, fast_rsqrt, profile, down_k_split } => {
             let g = graphs::lfm_chain(&dir, down_k_split, fast_rsqrt)?;
-            graphs::write_decoder("lfm_chain", &g, &output, &profile)?;
+            graphs::write_decoder("lfm_chain", g, &output, &profile)?;
         }
         Cmd::Gemma4Mega { args, one_plane_ple } => {
             let g = graphs::gemma4_mega(&args, one_plane_ple)?;
-            graphs::write_decoder("gemma4_mega", &g, &args.output, &args.profile)?;
+            graphs::write_decoder("gemma4_mega", g, &args.output, &args.profile)?;
         }
         Cmd::Shortconv2 { dir, output, profile, one_plane_in, until } => {
             let g = graphs::shortconv2(&dir, one_plane_in, &until)?;
-            graphs::write_decoder("shortconv2", &g, &output, &profile)?;
+            graphs::write_decoder("shortconv2", g, &output, &profile)?;
         }
         Cmd::Ffn2 {
             dir,
@@ -1038,7 +1038,7 @@ fn main() -> Result<()> {
                 Some(s) => bail!("unknown stage {s}"),
             };
             let wbits = two_widths(bits.as_deref())?;
-            let (g, d, f) = if let Some(r) = rows {
+            let (commands, layers, bytes, d, f) = if let Some(r) = rows {
                 let rd = |n: &str| npy::read(dir.join(n));
                 let (q13, s13, q2, s2, silu) = (rd("q13.npy")?, rd("s13.npy")?, rd("q2.npy")?, rd("s2.npy")?, rd("silu.npy")?);
                 let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("ffn2.json"))?)?;
@@ -1103,7 +1103,7 @@ fn main() -> Result<()> {
                     })
                     .transpose()?;
                 write_graph_with_input(&g, "ffn2", &profile, &output, ffn_rows_shapes(d, r, io, out_ch), vla_input)?;
-                (g, d, f)
+                (g.commands, g.layers, g.weight.len(), d, f)
             } else {
                 let (g, d, f) = graphs::ffn2(
                     &dir,
@@ -1116,10 +1116,11 @@ fn main() -> Result<()> {
                     wbits,
                     compact_ops,
                 )?;
-                graphs::write("ffn2", &g, &output, &profile)?;
-                (g, d, f)
+                let stats = (g.commands, g.layers, g.weight.len(), d, f);
+                graphs::write("ffn2", g, &output, &profile)?;
+                stats
             };
-            println!("{}: d={d} f={f} commands={} layers={} weight_bytes={}", output.display(), g.commands, g.layers, g.weight.len());
+            println!("{}: d={d} f={f} commands={commands} layers={layers} weight_bytes={bytes}", output.display());
         }
         Cmd::Cnn {
             model,

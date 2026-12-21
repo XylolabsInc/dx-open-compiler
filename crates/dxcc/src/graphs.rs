@@ -14,7 +14,7 @@ use dxcc_target::m1a_graph::{
 use serde_json::Value;
 use std::path::Path;
 
-pub fn write(name: &str, g: &NpuGraph, output: &Path, profile: &str) -> Result<()> {
+pub fn write(name: &str, g: NpuGraph, output: &Path, profile: &str) -> Result<()> {
     let prof = Profile::by_name(profile).with_context(|| format!("unknown profile {profile}"))?;
     let logical = |t: &dxcc_target::TensorLayout| match (&t.transpose, t.shape_encoded.as_slice()) {
         (Some(_), [n, h, w, c]) => vec![*n, *c, *h, *w],
@@ -32,25 +32,21 @@ pub fn write(name: &str, g: &NpuGraph, output: &Path, profile: &str) -> Result<(
         calib_num: 0,
         calib_method: "minmax".into(),
     };
-    let mut dx = dxcc_emit::assemble(super::target("M1A")?.as_ref(), &meta, g, &prof);
+    let mut dx = dxcc_emit::assemble_owned(super::target("M1A")?.as_ref(), &meta, g, &prof);
     let issues = super::validate(&dx)?;
     ensure!(issues.is_empty(), "the graph fails validation:\n{}", issues.join("\n"));
     dx.write(output)?;
     Ok(())
 }
 
-pub fn write_decoder(name: &str, g: &NpuGraph, output: &Path, profile: &str) -> Result<()> {
-    write(name, g, output, profile)?;
+pub fn write_decoder(name: &str, g: NpuGraph, output: &Path, profile: &str) -> Result<()> {
     let arena = g.memory.iter().find(|r| r.name == "OUTPUT").context("missing OUTPUT")?.size;
+    let (input, output_len) = (g.input.size / 4, g.output.size / 4);
+    let (commands, layers, bytes) = (g.commands, g.layers, g.weight.len());
+    write(name, g, output, profile)?;
     println!(
-        "{}: input={} output={} commands={} layers={} weight_bytes={} arena_bytes={}",
-        output.display(),
-        g.input.size / 4,
-        g.output.size / 4,
-        g.commands,
-        g.layers,
-        g.weight.len(),
-        arena
+        "{}: input={input} output={output_len} commands={commands} layers={layers} weight_bytes={bytes} arena_bytes={arena}",
+        output.display()
     );
     Ok(())
 }

@@ -86,6 +86,11 @@ impl LinearLayer {
 
 /// Write the container for one compiled NPU graph.
 pub fn assemble(target: &dyn Target, layer: &LayerMeta, g: &NpuGraph, profile: &Profile) -> Dxnn {
+    assemble_owned(target, layer, g.clone(), profile)
+}
+
+/// Transfer the command stream and packed weights into the container.
+pub fn assemble_owned(target: &dyn Target, layer: &LayerMeta, g: NpuGraph, profile: &Profile) -> Dxnn {
     let hw = target.hw_config();
     let mut d = Dxnn::new(json!({"chip_version": hw.chip_version, "mac": hw.mac, "is_unsigned": hw.is_unsigned}));
     let npu = target.npu_name();
@@ -140,8 +145,8 @@ pub fn assemble(target: &dyn Target, layer: &LayerMeta, g: &NpuGraph, profile: &
         meta::compile_config(&[(&layer.input_name, &layer.input_shape)], layer.calib_num, &layer.calib_method, profile),
     );
     d.set_section(&["graph_info"], Kind::Str, meta::graph_info(&[&layer.input_name], &[&layer.output_name], GRAPH));
-    d.set_section(&["compiled_data", npu, GRAPH, "rmap"], Kind::Bytes, g.rmap.clone());
-    d.set_section(&["compiled_data", npu, GRAPH, "weight"], Kind::Bytes, g.weight.clone());
+    d.set_section(&["compiled_data", npu, GRAPH, "rmap"], Kind::Bytes, g.rmap);
+    d.set_section(&["compiled_data", npu, GRAPH, "weight"], Kind::Bytes, g.weight);
     d.set_section(&["compiled_data", npu, GRAPH, "rmap_info"], Kind::Str, info);
     d
 }
@@ -149,7 +154,7 @@ pub fn assemble(target: &dyn Target, layer: &LayerMeta, g: &NpuGraph, profile: &
 /// One linear layer from already-quantized tensors.
 pub fn emit_linear(target: &dyn Target, layer: &LinearLayer, data: &LinearData, profile: &Profile) -> Result<Dxnn, EmitError> {
     let g = target.compile_linear(layer.spec, data)?;
-    Ok(assemble(target, &layer.meta(), &g, profile))
+    Ok(assemble_owned(target, &layer.meta(), g, profile))
 }
 
 /// Independent of output sharding. Each shard gets one device graph.
@@ -224,7 +229,7 @@ impl LinearOptions {
             (Some(seq), 1) => dxcc_target::m1a::compile_linear_batched(spec, seq, data)?,
             _ => dxcc_target::m1a_graph::compile_projection(spec, self.prefill_seq, data, chunks)?,
         };
-        Ok(assemble(target, &meta, &graph, profile))
+        Ok(assemble_owned(target, &meta, graph, profile))
     }
 }
 
@@ -378,7 +383,7 @@ pub fn compile_graph_with(
 /// One convolution from already-quantized tensors.
 pub fn emit_conv(target: &dyn Target, spec: ConvSpec, meta: &LayerMeta, data: &ConvData, profile: &Profile) -> Result<Dxnn, EmitError> {
     let g = target.compile_conv(spec, data)?;
-    Ok(assemble(target, meta, &g, profile))
+    Ok(assemble_owned(target, meta, g, profile))
 }
 
 /// One convolution reading the graph input (after `prepare`).
@@ -421,7 +426,7 @@ fn compile_conv(
         calib_num: samples.len(),
         calib_method: opts.calib_method.clone(),
     };
-    let d = assemble(target, &meta, &graph, &opts.profile);
+    let d = assemble_owned(target, &meta, graph, &opts.profile);
     let lspec = LinearSpec { k: width, n: *n, flat_input: false };
     Ok((d, Quantized { spec: lspec, q: qw.q, step: qw.step, scale, bias: bprefix, iq, range }))
 }
