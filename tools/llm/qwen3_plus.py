@@ -11,10 +11,13 @@
           llama.cpp importance matrix (GGUF or legacy .dat) for the weight quantizer; either writes
           pack/quant.json and an xylo_ext quant section in every graph. --imatrix-out writes the
           calibration inputs' importance matrix (llama.cpp GGUF) as captured during the build.
-          --rotate (experimental) picks a rotation per group (block Walsh-Hadamard of 64 to 4096
-          channels with optional sign flips, or none) by the rounded output error, compiles the
-          rotated weights and records block and signs in pack/quant.json (version 2). The runtime
-          must rotate each group's input the same way; dx-open-runtime main refuses such packs.
+          --rotate fold rotates the residual stream offline (QuaRot style): one randomized block
+          Walsh-Hadamard R goes into the embeddings, every residual writer's rows and every reader's
+          columns (RMSNorm gammas folded in), and a 128 Hadamard into each V head and the matching
+          o_proj columns. The model computes the same function, the runtime runs the pack unchanged
+          with no extra work, and the quantized graphs see flatter inputs; the `down` input is not
+          rotated. --rotate search (experimental) picks a rotation per group instead and needs a
+          runtime that rotates each group's input (pack/quant.json version 2; main refuses it).
   ids     writes the same evaluation sequences as ids files for `dx_open_llm --trace`.
   score   KL and top-1 against FP32 for logits traced on a module (<stem>.logits.f32 files).
 
@@ -320,6 +323,33 @@ class Rotation:
         return {"block": self.block, "signs": signs}
 
 
+def fold_rotation(m, seed=3000):
+    """Rotate the residual stream of a Qwen3 model offline (out of place, m.hf untouched). Returns
+    the record for quant.json."""
+    d, hd = m.D, m.hd
+    block = d & (-d)
+    signs = np.random.default_rng(seed + d).integers(0, 2, d).astype(bool)
+    r = torch.block_diag(*([hadamard(block).double()] * (d // block)))
+    r = torch.from_numpy(np.where(signs, -1.0, 1.0))[:, None] * r
+    rh = hadamard(hd).double()
+    m.embed = (m.embed.double() @ r).float()
+    m.embed16 = m.embed.half().float()
+    for lay in m.layers:
+        g1, g2 = lay["in_norm"].double(), lay["post_norm"].double()
+        qkv = (lay["qkv"].double() * g1[None, :]) @ r
+        qw, kw = m.H * hd, m.KV * hd
+        v = qkv[qw + kw:]
+        v = torch.cat([rh.t() @ v[i * hd:(i + 1) * hd] for i in range(m.KV)])
+        lay["qkv"] = torch.cat([qkv[:qw + kw], v]).float()
+        lay["o"] = ((r.t() @ lay["o"].double()) @ torch.block_diag(*([rh] * m.H))).float()
+        lay["mlp_in"] = ((lay["mlp_in"].double() * g2[None, :]) @ r).float()
+        lay["mlp_out"] = (r.t() @ lay["mlp_out"].double()).float()
+        lay["in_norm"], lay["post_norm"] = torch.ones_like(lay["in_norm"]), torch.ones_like(lay["post_norm"])
+    m.head_w = ((m.head_w.double() * m.final_norm.double()[None, :]) @ r).float()
+    m.final_norm = torch.ones_like(m.final_norm)
+    return {"mode": "fold", "block": block, "signs": np.packbits(signs, bitorder="little").tobytes().hex(), "head_dim_block": hd}
+
+
 class Rotated:
     def __init__(self, npu, rot):
         self.npu, self.rot = npu, rot
@@ -382,10 +412,11 @@ def compile_group(a, name, w, x, split=None):
     js, prefix = scales / f"{name}.json", tensors / name
     first = graphs / (f"{name}00.dxnn" if split else f"{name}.dxnn")
     # a rerun reuses a group only if it was built with the same width, importance matrix and rotation
-    rot = a.rotations.get(name) if a.rotate else None
+    rot = a.rotations.get(name) if a.rotate == "search" else None
     key = None if (a.widths is None and a.im is None and not a.rotate) else json.dumps(
         {"bits": a.widths[name] if a.widths else 8, "imatrix": a.im.sha256 if a.im is not None else None,
-         **({"rotation": rot.to_json() if rot else None} if a.rotate else {})})
+         **({"rotation": rot.to_json() if rot else None} if a.rotate == "search" else {}),
+         **({"fold": a.fold["signs"][:16]} if a.rotate == "fold" else {})})
     stamp = scales / f"{name}.quant"
     stale = key is not None and (not stamp.exists() or stamp.read_text() != key)
     if stale or not (js.exists() and first.exists() and Path(f"{prefix}.B.f32").exists()):
@@ -417,7 +448,7 @@ def compile_group(a, name, w, x, split=None):
 
 def compile_rotated(a, name, w, x, split=None):
     """compile_group, after choosing and applying this group's rotation when --rotate is set."""
-    if not a.rotate:
+    if a.rotate != "search":
         return compile_group(a, name, w, x, split)
     bits = a.widths[name] if a.widths else 8
     rot = search_rotation(x, w, bits)
@@ -501,10 +532,12 @@ def write_quant_json(a, m, out):
           "weight_bytes": nbytes, "calibration": calibration_note(a)}
     if a.im is not None:
         js["imatrix"] = a.im.ref()
-    if a.rotate:
+    if a.rotate == "search":
         # version 2: a runtime that cannot rotate the inputs must refuse the pack
         js["version"] = 2
         js["rotations"] = {n: r.to_json() for n, r in a.rotations.items() if r is not None}
+    elif a.rotate == "fold":
+        js["rotation_fold"] = a.fold     # folded into the weights and host tables; nothing to do at run time
     (out / "quant.json").write_text(json.dumps(js, indent=1) + "\n")
 
 
@@ -519,6 +552,7 @@ def build(a):
     if a.rotate and a.im is not None:
         raise SystemExit("--rotate with --imatrix: the importance of rotated inputs is not a diagonal; use one of them")
     a.rotations = {}
+    a.fold = fold_rotation(m) if a.rotate == "fold" else None
     if a.imatrix_out:
         a.imx = a.imx or imatrix_module()
         a.collected = a.imx.Imatrix()
@@ -609,7 +643,8 @@ def main():
     p.add_argument("--bits-map", help="build: weight width per group (JSON file or glob=width list, e.g. '*=6,head=8')")
     p.add_argument("--imatrix", help="build: llama.cpp importance matrix (GGUF or legacy .dat) for the weight quantizer")
     p.add_argument("--imatrix-out", help="build: write the calibration inputs' importance matrix here (.gguf or .dat)")
-    p.add_argument("--rotate", action="store_true", help="build (experimental): searched block-Hadamard input rotation per group")
+    p.add_argument("--rotate", choices=["fold", "search"], help="build: fold = offline residual-stream rotation (no runtime "
+                   "change); search = per-group input rotation (experimental, needs host rotation)")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--ids", help="score: directory with the ids files")
     p.add_argument("--logits", help="score: directory with <stem>.logits.f32")
