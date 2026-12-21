@@ -250,9 +250,13 @@ impl TemplateCache {
         let template = match cached {
             Some(t) => t,
             None => {
-                let g = Arc::new(target.compile_linear(spec, data)?);
-                self.map.lock().unwrap().insert(key, g.clone());
-                return Ok((*g).clone());
+                let mut graph = target.compile_linear(spec, data)?;
+                // Each hit packs its own weights. Keep only the command stream and layout.
+                let weight = std::mem::take(&mut graph.weight);
+                let template = Arc::new(graph.clone());
+                graph.weight = weight;
+                self.map.lock().unwrap().insert(key, template);
+                return Ok(graph);
             }
         };
         let mut g = (*template).clone();
@@ -581,6 +585,23 @@ mod tests {
             let (q2, s2, b2) = t.unpack_linear(q.spec, back.section(&["compiled_data", "M1A_4K", GRAPH, "weight"]).unwrap()).unwrap();
             assert_eq!((q2, s2, b2), (q.q.clone(), q.scale.clone(), q.bias.clone()));
         }
+    }
+
+    #[test]
+    fn template_cache_releases_layer_weights() {
+        let t = dxcc_target::by_name("M1A").unwrap();
+        let cache = TemplateCache::default();
+        let spec = LinearSpec { k: 64, n: 64, flat_input: false };
+        let data = LinearData { q: &[3; 64 * 64], scale: &[0.25; 64], bias: &[1.0; 64], inv: 4.0, off: 0.0 };
+        let mut first = cache.compile(t.as_ref(), spec, &data).unwrap();
+        assert!(!first.weight.is_empty());
+        assert_eq!(cache.map.lock().unwrap()[&(t.name(), spec)].weight.capacity(), 0);
+        first.weight.fill(0);
+        first.rmap.fill(0);
+        let second = cache.compile(t.as_ref(), spec, &data).unwrap();
+        let direct = t.compile_linear(spec, &data).unwrap();
+        assert_eq!(second.rmap, direct.rmap);
+        assert_eq!(second.weight, direct.weight);
     }
 
     #[test]
