@@ -251,6 +251,26 @@ enum Cmd {
         #[arg(long)]
         compact_ops: bool,
     },
+    /// Pack same-shape experts into one table and write the one feed-forward graph that runs them all
+    ExpertTable {
+        /// ffn2 prep directories, one per expert, in table order
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// The shared graph (the first expert's weights in its own WEIGHT section)
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Table file: every expert's WEIGHT section at a fixed 64-byte-aligned stride
+        #[arg(long)]
+        table: PathBuf,
+        /// Index JSON: stride, per-expert offset, bytes and SHA-256
+        #[arg(long)]
+        index: PathBuf,
+        /// Weight widths of the gate/up and down projections (W or W1,W2)
+        #[arg(long)]
+        bits: Option<String>,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
     /// Normalize one FP32 vector in SRAM. Gamma defaults to all ones. (No per-graph parity record.)
     Rmsnorm {
         /// Channels, a multiple of 64 up to 32768
@@ -1121,6 +1141,36 @@ fn main() -> Result<()> {
                 stats
             };
             println!("{}: d={d} f={f} commands={commands} layers={layers} weight_bytes={bytes}", output.display());
+        }
+        Cmd::ExpertTable { dirs, output, table, index, bits, profile } => {
+            let wbits = two_widths(bits.as_deref())?;
+            let (g, sections) = graphs::expert_table(&dirs, wbits)?;
+            let bytes = sections[0].len();
+            let stride = bytes.next_multiple_of(64);
+            let mut blob = vec![0u8; stride * sections.len()];
+            let mut experts = Vec::with_capacity(sections.len());
+            for (i, (s, dir)) in sections.iter().zip(&dirs).enumerate() {
+                blob[i * stride..i * stride + bytes].copy_from_slice(s);
+                experts.push(serde_json::json!({
+                    "expert": i, "offset": i * stride, "bytes": bytes, "sha256": dxcc::sha256_hex(s),
+                    "source": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+                }));
+            }
+            std::fs::write(&table, &blob).with_context(|| format!("write {}", table.display()))?;
+            let commands = g.commands;
+            graphs::write("ffn2", g, &output, &profile)?;
+            let meta = serde_json::json!({
+                "version": 1, "kind": "expert-table", "graph": output.file_name().map(|n| n.to_string_lossy().into_owned()),
+                "bits": wbits, "count": sections.len(), "stride": stride, "weight_bytes": bytes,
+                "table_bytes": blob.len(), "commands": commands, "experts": experts,
+            });
+            std::fs::write(&index, serde_json::to_vec_pretty(&meta)?).with_context(|| format!("write {}", index.display()))?;
+            println!(
+                "{}: experts={} commands={commands} weight_bytes={bytes} stride={stride} table_bytes={}",
+                output.display(),
+                sections.len(),
+                blob.len()
+            );
         }
         Cmd::Cnn {
             model,

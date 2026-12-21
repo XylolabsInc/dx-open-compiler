@@ -247,6 +247,36 @@ pub fn ffn2(
     Ok((m1a_graph::two_plane_ffn_until(&m, stop)?, m.d, m.f))
 }
 
+/// One feed-forward graph for a set of same-shape experts, and the WEIGHT section of each.
+///
+/// Every directory is an `ffn2` prep directory (same `ffn2.json` k and inv_x, same SiLU table, same
+/// widths). The command streams must come out byte for byte equal, so that one graph runs any
+/// expert by pointing its WEIGHT base at that expert's section.
+pub fn expert_table(dirs: &[std::path::PathBuf], wbits: [u8; 2]) -> Result<(NpuGraph, Vec<Vec<u8>>)> {
+    ensure!(!dirs.is_empty(), "no expert directories");
+    let build = |dir: &Path| {
+        ffn2(dir, false, false, None, FfnStage::Out, None, false, wbits, false)
+            .map(|(g, _, _)| g)
+            .with_context(|| format!("expert {}", dir.display()))
+    };
+    let first = build(&dirs[0])?;
+    let mut sections = Vec::with_capacity(dirs.len());
+    for dir in &dirs[1..] {
+        let g = build(dir)?;
+        ensure!(
+            g.rmap == first.rmap && g.memory == first.memory && g.input == first.input && g.output == first.output,
+            "{} compiles to a different command stream or layout than {}: experts must share k, inv_x, the SiLU \
+             table, shape and widths",
+            dir.display(),
+            dirs[0].display()
+        );
+        ensure!(g.weight.len() == first.weight.len(), "{}: WEIGHT section size differs", dir.display());
+        sections.push(g.weight);
+    }
+    sections.insert(0, first.weight.clone());
+    Ok((first, sections))
+}
+
 pub fn mega(args: &LayerArgs, fuse_add_rms: bool, no_final_norm: bool, until: &str) -> Result<NpuGraph> {
     let stop = match until {
         "o" => MegaStage::O,
