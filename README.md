@@ -18,75 +18,129 @@
   <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-`dxcc` compiles ONNX graphs and LLM blocks to DXNN v9 for DEEPX DX-M1.
-It can simulate a linear layer and compare the result with the original FP32 model.
+`dxcc` compiles ONNX models and LLM blocks to DXNN v9 files for the DEEPX
+DX-M1. It also simulates compiled linear layers on the host, checks command
+streams before they reach a card, packs weights to 6, 4 or 2 bits, and builds
+`.dxpack` bundles for [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
-## Install and first run
+## Requirements
 
-On Linux x86-64, use Git, Bash, curl, tar and `sha256sum` or `shasum`. The
-installer checks the release archive and puts `dxcc` in `~/.local/bin` by default.
+- Release binary: Linux x86-64, plus Bash, Git, curl, tar and `sha256sum` or `shasum`.
+- Source build: Rust 1.98 or newer and a C compiler. It builds and runs on
+  Linux and macOS.
+- Compiling, simulating and validating need no card. Running the output needs
+  a DX-M1 with [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver)
+  and dx-open-runtime.
 
-```sh
-git clone --depth 1 https://github.com/XylolabsInc/dx-open-compiler.git && cd dx-open-compiler &&
-./scripts/install.sh --prebuilt &&
-DXCC="${PREFIX:-$HOME/.local}/bin/dxcc" ./scripts/quickstart.sh
-```
+## Install
 
-For the CLI examples below, run `export PATH="${PREFIX:-$HOME/.local}/bin:$PATH"`.
-
-## Quickstart for agents
-
-From the checkout, use Bash, Rust 1.98+ (Cargo), a C compiler and Make.
-Build and test the new binary in a fresh prefix.
+The release binary goes to `~/.local/bin`:
 
 ```sh
-prefix=$(mktemp -d "${TMPDIR:-/tmp}/dx-open-compiler.XXXXXX") &&
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$prefix/target}" ./scripts/install.sh --prefix "$prefix" &&
-DXCC="$prefix/bin/dxcc" ./scripts/quickstart.sh
+git clone --depth 1 https://github.com/XylolabsInc/dx-open-compiler.git
+cd dx-open-compiler
+./scripts/install.sh --prebuilt
+export PATH="$HOME/.local/bin:$PATH"
+./scripts/quickstart.sh
 ```
 
-Exit 0 and `dxcc quickstart PASS` mean compilation, command validation and
-the FP32 comparison finished. `dxcc check` prints cosine similarity and relative
-RMS error for four generated samples. It sets no accuracy threshold.
-Stop on any nonzero exit. The test always runs on the host, even if
-`test -c /dev/dxrt0` finds a Linux device node (0 present, 1 absent).
-See [AGENTS.md](AGENTS.md) for workspace tests.
+To build from source instead, run `./scripts/install.sh`. It builds in
+`target/` and installs to `~/.local/bin` (change with `--prefix`); `--check`
+also runs the workspace tests.
 
-## Compile a model
+`quickstart.sh` generates a one-layer ONNX model, compiles it, validates the
+command stream and compares the simulated output with FP32, then prints
+`dxcc quickstart PASS`.
 
-With a linear ONNX model and calibration and input arrays, run the same checks
-on your own data.
+## Compile and check a model
+
+`dxcc testgen` writes a random linear layer, a calibration set and four input
+frames, so you can try every step without your own model:
 
 ```sh
-dxcc compile model.onnx --calib calib.npy -o model.dxnn --weights gptq
-dxcc validate model.dxnn
-dxcc check model.onnx model.dxnn --input inputs.npy
+dxcc testgen --k 64 --n 64 -o probe
+cd probe
+dxcc compile model.onnx --calib calib.npy --weights gptq -o linear.dxnn
+dxcc validate linear.dxnn
+dxcc check model.onnx linear.dxnn --input inputs.npy
 ```
+
+`compile` takes calibration inputs as float32 `.npy` with samples on the first
+axis; `--weights` picks `minmax` (default), `mse`, `gptq` or `gptq-mse`.
+`validate` exits 1 on any bad checksum, SRAM word or DMA range. `check` runs
+the file through the host simulator and prints, per sample, cosine similarity
+and relative RMS error against the float model. It sets no pass threshold.
+
+```text
+sample 0: cos(sim, fp32) 0.999978 rel_rms 7.282e-3
+```
+
+## Run it on a DX-M1
+
+`testgen` also wrote `inputs/x_<frame>.bin`, the raw input files that
+`dx_open_rt` reads. On a host with the driver and runtime installed, run them
+on the card and compare. The `python3` line needs NumPy (`pip install numpy`,
+in a virtual environment on Debian and Ubuntu):
+
+```sh
+dx_open_rt --model linear.dxnn --inputs inputs --outputs outputs --frames 4
+python3 -c 'import numpy as np; np.save("device.npy", np.stack([np.fromfile(f"outputs/y_{i}.bin", np.float32) for i in range(4)]))'
+dxcc check model.onnx linear.dxnn --input inputs.npy --device device.npy
+```
+
+With `--device`, each line also shows the card's cosine similarity to FP32 and
+its largest difference from the simulator, relative to the simulator's peak.
+
+## Commands
+
+`dxcc --help` lists every command and `dxcc COMMAND --help` its options. The
+main ones:
+
+| Command | Use |
+| --- | --- |
+| `compile` | ONNX to DXNN. `--plus` selects per-group quantization, with `--bits 6/4/2` and `--importance` from a llama.cpp imatrix |
+| `cnn` | INT8 CNNs in one graph (`--rgb`, `--resident`, `--calib-method`, `--emulate`) |
+| `ffn2`, `sconv`, `mega`, `lfm-chain`, `gemma4-mega` | Fused LLM blocks built from prepared weight directories |
+| `pack` | Repack weights to 6, 4 or 2 bits (`--unpack` restores INT8) |
+| `inspect`, `sim`, `check`, `validate` | Read, host-simulate, compare and check DXNN files |
+| `bundle`, `convert-dir`, `inspect-bundle` | Build and inspect `.dxpack` bundles (`convert-dir` takes a `pack/` + `graphs/` directory) |
+| `ext-attach`, `ext-inspect` | Add or read the optional `xylo_ext` metadata section |
+| `rewrite` | ONNX rewrites (`pow2`, `div-const`, `softmax`, `rmsnorm`, `rotate-half`) |
+
+LLM packs come from the scripts in `tools/llm/`: `qwen3_plus.py build
+--bits-map` sets per-group weight widths and `bits_search.py` picks them for a
+size budget ([quantization guide](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/quantization-and-calibration.md)).
+Multi-input CNNs take extra calibration arrays through repeated
+`--calib-extra` ([CNN lowering](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/cnn-lowering.md)).
 
 Qwen3-0.6B compiled with `dxcc` decoded
 [46.43 tokens per second](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#open-compiler-dxcc-int8-llm-and-vlm-scoreboard-17-models-dxm1-open-322)
-on DX-M1 with INT8 weights, greedy decoding and 128 tokens each for input and output.
+on a DX-M1 with INT8 weights, a 128-token prompt and 128 greedy tokens.
+[BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) has the other models.
 
-## CLI commands
+## Quickstart for agents
 
-| Command | Action |
-| --- | --- |
-| `dxcc compile` | Compile ONNX (`minmax`/`mse`/`gptq`/`--plus`; with `--plus`, `--bits 6/4/2` and `--importance` from a llama.cpp imatrix) |
-| `dxcc ffn2` | Build a gated FFN with a two-plane down projection (`--rows N` for prefill, `--bits W` for weights) |
-| `dxcc sconv` | Build an LFM3 ShortConv graph (`--bits W` for both projections or `--bits W1,W2` for separate widths) |
-| `dxcc vla-row` | Re-emit a compiled VLA row projection for host-encoded INT8 rows (`--two-plane`) |
-| `dxcc pack` | Repack weights to 6/4/2-bit (`--compact-prefetch` relocates raw prefetches, `--unpack` restores INT8) |
-| `dxcc cnn` | Compile INT8 CNNs (`--rgb`, `--rgb-formatter`, `--no-resident`, `--calib-method`, `--outputs`/`--host-in`/`--host-out`, `--probe`, `--emulate`) |
-| `dxcc rewrite` | ONNX rewrites (`pow2`, `div-const`, `softmax`, `rmsnorm`, `rotate-half`) |
-| `dxcc inspect` / `sim` / `check` / `validate` | Inspect, host-simulate, compare, and validate DXNN command streams |
-| `dxcc ext-attach` / `ext-inspect` | Attach or inspect optional `xylo_ext` metadata in `.dxnn` v9 |
-| `dxcc bundle` / `convert-dir` / `inspect-bundle` | Build, convert (`pack/` + `graphs/`), and inspect `.dxpack` (`DXPK` v1) shared-weight bundles |
+From the checkout, with Rust 1.98 or newer and a C compiler, build into a
+fresh prefix and run the smoke test. No card is needed, and this also works on
+macOS.
 
-Per-group weight widths for LLM packs come from `tools/llm/qwen3_plus.py build --bits-map`, and `tools/llm/bits_search.py` picks them for a size budget ([quantization-and-calibration.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/quantization-and-calibration.md)).
+```sh
+prefix=$(mktemp -d "${TMPDIR:-/tmp}/dx-open-compiler.XXXXXX")
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$prefix/target}" ./scripts/install.sh --prefix "$prefix"
+DXCC="$prefix/bin/dxcc" ./scripts/quickstart.sh
+```
 
-[Benchmark results and compiler comparisons](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md)
+Each command exits 0 on success; stop at the first nonzero exit. The last line
+of a good run is `dxcc quickstart PASS`. The smoke test never opens a card,
+even when `/dev/dxrt0` exists. [AGENTS.md](AGENTS.md) lists the workspace test
+and lint commands.
 
-Multi-input CNNs pass extra calibration arrays via repeated `--calib-extra` (details in [docs/cnn-lowering.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/cnn-lowering.md)).
+## Documentation
+
+[docs/README.md](docs/README.md) covers the compiler pipeline, the DXNN format,
+the simulator, CNN and LLM lowering, quantization and validation.
+[FORMAT.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md) and [FORMAT_EXT.md](FORMAT_EXT.md) specify the file
+format and command stream word by word.
 
 ## License
 
