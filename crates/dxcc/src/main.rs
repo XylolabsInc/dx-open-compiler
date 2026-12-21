@@ -278,6 +278,14 @@ enum Cmd {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Research track: INT8 GEMVs for MAC-array attention (QK over a rebound K cache, PV over V transposed).
+    MacAttn {
+        /// KV capacity in positions (multiple of 64).
+        #[arg(long, default_value_t = 256)]
+        context: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Emit one silicon canary graph per SRAM vector form of the resident attention graph.
     ResidentCanaries {
         #[arg(short, long)]
@@ -1018,6 +1026,13 @@ fn main() -> Result<()> {
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
         Cmd::Resident { pack, context, draws, seed, output } => resident::emit(&pack, context, draws, seed, &output)?,
         Cmd::ResidentCanaries { output } => resident::canaries(&output)?,
+        Cmd::MacAttn { context, output } => {
+            std::fs::create_dir_all(&output)?;
+            for (name, n, k) in [(format!("qk-{context}"), context, 128), (format!("pv-{context}"), 128, context)] {
+                let g = dxcc_target::m1a_graph::resident::mac_gemv(n, k)?;
+                graphs::write_decoder(&name, g, &output.join(format!("{name}.dxnn")), "own")?;
+            }
+        }
         Cmd::NpuAttn { pack, context, output } => resident::npu_attn(&pack, context, &output)?,
         Cmd::Rmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
             let g = graphs::rmsnorm(d, eps, gamma.as_deref(), fast_rsqrt)?;

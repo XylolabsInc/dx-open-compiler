@@ -650,6 +650,23 @@ pub fn winner(vocab: usize) -> Result<NpuGraph> {
     finish(g)
 }
 
+/// MAC-array attention, research track. One INT8 GEMV whose WEIGHT is
+/// rebound at run time to a cache stored in the packed W8 layout
+/// (per-output scales, biases, then codes by 64-output group): QK with the
+/// K cache as weights (n = positions, k = 128), or PV with V transposed as
+/// weights (n = 128, k = positions). The FP32 input row is converted to
+/// INT8 with unit scale, so the host or a preceding graph prescales it.
+/// The compiled placeholder weights are zero.
+pub fn mac_gemv(n: usize, k: usize) -> Result<NpuGraph> {
+    width(n)?;
+    width(k)?;
+    let mut g = GraphBuilder::new(n);
+    let x = g.alloc_i8(k)?;
+    g.input_flat(k, 1., 0., x)?;
+    g.linear(x, 1, &vec![0; n * k], &vec![1.; n], &vec![0.; n], g.output())?;
+    finish(g)
+}
+
 /// Silicon canaries for the SRAM vector forms of `attention`, in run order.
 /// Each graph adds one form to forms already run on silicon or validated
 /// by an earlier canary, at the field values `attention` uses:
@@ -853,6 +870,16 @@ mod tests {
 
     fn single_len() -> usize {
         attention(256).unwrap().commands
+    }
+
+    // The rebound cache must have exactly the compiled W8 layout size.
+    #[test]
+    fn mac_gemv_weights_have_the_packed_cache_size() {
+        for (n, k) in [(256, 128), (128, 256), (2048, 128), (128, 2048)] {
+            let g = mac_gemv(n, k).unwrap();
+            assert_eq!(g.weight.len(), 8 * n + n * k, "{n}x{k}");
+            assert_eq!((g.input.size, g.output.size), (4 * k, 4 * n));
+        }
     }
 
     #[test]
