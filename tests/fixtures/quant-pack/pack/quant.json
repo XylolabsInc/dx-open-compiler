@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "method": "plus",
+ "bits": {"l00_qkv": 8, "l00_o": 6, "l00_mlp_out": 4, "l00_sconv": 6, "head": 6},
+ "imatrix": {"sha256": "80cc48fa167f70c9d32f0653a1dea038a40d1ebaa8f8b8dc58a7fffe406171d7", "format": "gguf",
+  "datasets": ["wiki-train-3m.txt"], "chunk_count": 256, "chunk_size": 512},
+ "calibration": "dxcc testgen calibration rows"
+}
