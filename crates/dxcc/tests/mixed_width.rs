@@ -175,4 +175,13 @@ fn quantizer_options_default_to_the_int8_path() {
             .is_err()
     );
     assert!(quantize_group_with(&xm, &wm, Method::Rtn, INV_UNIT, OFF_UNIT, &GroupOptions { bits: 5, importance: None }).is_err());
+    // a zero importance entry down-weights its channel; GPTQ must not treat the column as dead
+    let mut sparse = vec![1.0f32; k];
+    for c in (0..k).step_by(5) {
+        sparse[c] = 0.0;
+    }
+    let g = quantize_group_with(&xm, &wm, Method::Gptq, INV_UNIT, OFF_UNIT, &GroupOptions { bits: 6, importance: Some(sparse) }).unwrap();
+    for c in (0..k).step_by(5) {
+        assert!((0..n).any(|r| g.q[r * k + c] != 0), "column {c} was zeroed");
+    }
 }

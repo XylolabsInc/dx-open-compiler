@@ -578,7 +578,11 @@ pub fn quantize_group(x: &Matrix, w: &Matrix, method: Method, inv: f32, off: f32
 /// factor, so its mean square is imp / sm^2; scaled to the mean of `like` (the scale does not
 /// change any argmin, only keeps the numbers near the calibration Hessian's).
 fn scaled_importance(imp: &[f32], sm: &[f32], like: &[f32]) -> Vec<f32> {
-    let d: Vec<f64> = imp.iter().zip(sm).map(|(&i, &s)| (i.max(0.0) as f64) / ((s as f64) * (s as f64))).collect();
+    let mut d: Vec<f64> = imp.iter().zip(sm).map(|(&i, &s)| (i.max(0.0) as f64) / ((s as f64) * (s as f64))).collect();
+    // a channel the importance never saw is down-weighted, not removed: a zero would zero the
+    // channel's Hessian row and GPTQ would treat its weights as dead
+    let floor = 1e-6 * d.iter().sum::<f64>() / d.len() as f64;
+    d.iter_mut().for_each(|v| *v = v.max(floor));
     let (dm, lm) = (d.iter().sum::<f64>() / d.len() as f64, like.iter().map(|&v| v as f64).sum::<f64>() / like.len() as f64);
     let f = if dm > 0.0 && lm > 0.0 { lm / dm } else { 1.0 };
     d.iter().map(|v| (v * f) as f32).collect()

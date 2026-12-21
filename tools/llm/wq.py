@@ -94,6 +94,7 @@ def gptq(W, H, s, b, damp=0.01, block=128):
 def with_importance(H, imp):
     """H with its diagonal replaced by imp (scaled to H's mean diagonal), correlations kept."""
     d = torch.from_numpy(np.asarray(imp, np.float64)).clamp_min(0)
+    d = d.clamp_min(1e-6 * d.mean())    # down-weight unseen channels instead of removing them
     hd = torch.diag(H)
     d = d * (hd.mean() / d.mean().clamp_min(1e-30))
     r = torch.where(hd > 0, (d / hd.clamp_min(1e-30)).sqrt(), torch.ones_like(hd))
