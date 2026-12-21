@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-<h1 align="center">dx-open-compiler</h1>
+<h1 align="center">dx-open-compiler: ONNX and LLM compiler for the DEEPX DX-M1 NPU</h1>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
@@ -18,10 +18,10 @@
   <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-`dxcc` compiles ONNX models and LLM blocks to DXNN v9 files for the DEEPX
-DX-M1. It also simulates compiled linear layers on the host, checks command
-streams before they reach a card, packs weights to 6, 4 or 2 bits, and builds
-`.dxpack` bundles for [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
+`dxcc` compiles ONNX models and LLM blocks to DXNN v9 files for the
+DEEPX DX-M1. It also simulates compiled linear layers on the host, checks
+command streams before they reach a card, packs weights to 6, 4 or 2 bits,
+and builds `.dxpack` bundles for [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
 ## Requirements
 
