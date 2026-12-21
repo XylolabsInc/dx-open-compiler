@@ -73,6 +73,16 @@ fn sample_full_xylo_ext() -> XyloExt {
                 input_scales: vec![1.0, 0.8],
                 bias: vec![0.0, 0.1],
             }),
+            method: Some("plus".into()),
+            imatrix: Some(ImatrixRef {
+                sha256: "0".repeat(64),
+                format: "gguf".into(),
+                datasets: vec!["calibration.txt".into()],
+                chunk_count: Some(256),
+                chunk_size: Some(512),
+                entries: vec!["blk.0.ffn_gate.weight".into(), "blk.0.ffn_up.weight".into()],
+            }),
+            calibration: Some("wikitext-2 train 48 x 512".into()),
         }),
         io_hints: Some(IoHints {
             rgb_normalize: Some(RgbNormalizeHint {
@@ -484,5 +494,32 @@ fn all_fifteen_arch_families_roundtrip() {
         let json = serde_json::to_string(&spec).unwrap();
         let back: ArchSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(back, spec);
+    }
+}
+
+#[test]
+fn quant_provenance_fields_are_optional_and_checked() {
+    // a QuantExt written before method / imatrix / calibration existed reads back and writes the same JSON
+    let old =
+        r#"{"default_bits":"W6","two_plane_residual":false,"blocks":[{"name":"l00_qkv","weight_bits":"W6","two_plane_residual":false}]}"#;
+    let q: QuantExt = serde_json::from_str(old).unwrap();
+    assert!(q.method.is_none() && q.imatrix.is_none() && q.calibration.is_none());
+    assert_eq!(serde_json::to_string(&q).unwrap(), old);
+    // the new fields keep their names on the wire
+    let ext = sample_full_xylo_ext();
+    let v = serde_json::to_value(ext.quant.as_ref().unwrap()).unwrap();
+    assert_eq!(v["method"], "plus");
+    assert_eq!(v["imatrix"]["format"], "gguf");
+    assert_eq!(v["imatrix"]["chunk_size"], 512);
+    assert_eq!(v["imatrix"]["entries"][1], "blk.0.ffn_up.weight");
+    assert_eq!(v["calibration"], "wikitext-2 train 48 x 512");
+    validate_xylo_ext(&ext).unwrap();
+    // a bad hash or format is refused
+    for (sha, fmt) in [("ABCD".repeat(16), "gguf"), ("0".repeat(63), "gguf"), ("0".repeat(64), "bin")] {
+        let mut bad = ext.clone();
+        let im = bad.quant.as_mut().unwrap().imatrix.as_mut().unwrap();
+        im.sha256 = sha.clone();
+        im.format = fmt.into();
+        assert!(validate_xylo_ext(&bad).is_err(), "{sha} {fmt}");
     }
 }

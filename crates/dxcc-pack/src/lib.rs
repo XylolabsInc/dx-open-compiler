@@ -21,9 +21,9 @@ pub use pool::{DEFAULT_CHUNK_SIZE, SharedWeightPool, WEIGHT_ALIGN, reconstruct_w
 pub use schema::{
     ActivationKind, ArchFamily, ArchSpec, AsyncPipelineSpec, AudioMelHint, BufferAlias, BundledGraphDesc, ChainStep, ClassificationHint,
     CoreSchedule, DXPACK_MANIFEST_VERSION, DagNode, DagOp, DagTensorSpec, DxPackManifest, EncoderLink, ExecChainSpec, GraphRole,
-    GraphTensorDesc, GroupQuantSpec, HostDType, HostTensorEntry, HostTensorRole, HybridDag, IoHints, LayerKind, LetterboxHint, NormKind,
-    OutlierChannelSpec, QuantBlock, QuantExt, RgbNormalizeHint, RopeScaling, TensorLayout, WeightBits, WeightPoolDesc, WeightSliceRef,
-    XYLO_EXT_VERSION, XyloExt, YoloHint,
+    GraphTensorDesc, GroupQuantSpec, HostDType, HostTensorEntry, HostTensorRole, HybridDag, ImatrixRef, IoHints, LayerKind, LetterboxHint,
+    NormKind, OutlierChannelSpec, QuantBlock, QuantExt, RgbNormalizeHint, RopeScaling, TensorLayout, WeightBits, WeightPoolDesc,
+    WeightSliceRef, XYLO_EXT_VERSION, XyloExt, YoloHint,
 };
 pub use xylo_ext::{
     XYLO_EXT_SECTION, attach_xylo_ext, attach_xylo_ext_bytes, read_xylo_ext, read_xylo_ext_from_bytes, strip_xylo_ext, validate_exec_chain,

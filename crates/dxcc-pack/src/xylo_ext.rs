@@ -143,6 +143,14 @@ fn validate_quant(q: &QuantExt) -> Result<()> {
             return Err(Error::Invalid(format!("outlier '{}': zero_points length mismatch", o.tensor)));
         }
     }
+    if let Some(im) = &q.imatrix {
+        if im.sha256.len() != 64 || !im.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(Error::Invalid(format!("imatrix sha256 '{}' is not 64 lowercase hex digits", im.sha256)));
+        }
+        if im.format != "gguf" && im.format != "dat" {
+            return Err(Error::Invalid(format!("imatrix format '{}' (gguf or dat)", im.format)));
+        }
+    }
     if let Some(pg) = &q.per_group {
         if pg.group_size == 0 {
             return Err(Error::Invalid("per_group.group_size must be > 0".into()));

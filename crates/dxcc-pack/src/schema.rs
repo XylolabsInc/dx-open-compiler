@@ -81,6 +81,34 @@ pub struct QuantExt {
     pub outliers: Vec<OutlierChannelSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_group: Option<GroupQuantSpec>,
+    /// Weight quantizer that produced the codes (for example `plus`, `gptq`, `rtn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Importance matrix the weight quantizer used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imatrix: Option<ImatrixRef>,
+    /// Calibration data behind the activation ranges and Hessians (free text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<String>,
+}
+
+/// An importance matrix (llama.cpp `imatrix`, GGUF or legacy `.dat`) by content hash.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImatrixRef {
+    /// SHA-256 of the file bytes, 64 lowercase hex digits.
+    pub sha256: String,
+    /// `gguf` or `dat`.
+    pub format: String,
+    /// `imatrix.datasets` of a GGUF file, or the dataset name a legacy file ends with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datasets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_size: Option<u32>,
+    /// Tensor entries read for this graph (for example `blk.0.attn_q.weight`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<String>,
 }
 
 /// Quantization specification for a single block, layer, or tile range.
