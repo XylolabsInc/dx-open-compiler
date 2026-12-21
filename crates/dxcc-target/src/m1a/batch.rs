@@ -249,6 +249,51 @@ mod tests {
     }
 
     #[test]
+    fn a_single_channel_tile_never_asks_for_a_scale_reload() {
+        // pe0_ctrl and pe1_ctrl of DX-COM 2.5.1's S=128 compiles of the same shapes, one entry per pixel chunk.
+        for (k, n, ctrl) in [
+            (1024usize, 1024usize, &[0x41u32][..]),
+            (1024, 192, &[0x41]),
+            (192, 1024, &[0x41]),
+            (256, 1536, &[0x41]),
+            (1536, 1024, &[0x41, 0x1]),
+            (1024, 1536, &[0x41, 0x1, 0x1, 0x1]),
+            (2048, 1024, &[0x45, 0x45]),
+            (1536, 1536, &[0x41, 0x5, 0x41, 0x5]),
+        ] {
+            let (_, cmds) = stream(k, n, 128);
+            let linear: Vec<_> = cmds.iter().filter(|c| c.get(0) == CLS_LINEAR).collect();
+            for word in [125, 210] {
+                assert_eq!(linear.iter().map(|c| c.get(word)).collect::<Vec<_>>(), ctrl, "{k}x{n} word {word}");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_inputs_batch_pixels() {
+        // Word 1 of DX-COM 2.5.1's compiles of the same K, N and S.
+        for (k, n, seq, mode) in [
+            (64, 2048, 32, 0x2080_2800),
+            (64, 2048, 128, 0x2080_2800),
+            (128, 2048, 32, 0x2040_2800),
+            (128, 2048, 128, 0x2040_2800),
+            (192, 1024, 2, 0x2000_0800),
+            (192, 1024, 128, 0x2040_2800),
+            (192, 1536, 40, 0x2040_2800),
+            (192, 1536, 128, 0x2040_2800),
+            (256, 1536, 4, 0x2000_0800),
+            (256, 1536, 128, 0x2000_0800),
+            (320, 1024, 128, 0x2000_0800),
+            (2048, 2048, 128, 0x2000_0800),
+        ] {
+            let (_, cmds) = stream(k, n, seq);
+            for c in cmds.iter().filter(|c| c.get(0) == CLS_LINEAR) {
+                assert_eq!(c.get(1), mode, "{k}x{n} S={seq}");
+            }
+        }
+    }
+
+    #[test]
     fn full_sequence_range_and_edge_shapes() {
         for seq in 1..=128 {
             stream(7680, 2048, seq);
