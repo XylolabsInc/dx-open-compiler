@@ -473,6 +473,7 @@ class DownRotation:
     def __init__(self, chunks):
         self.chunks = chunks            # [(start, RotationGraph)]
         g = chunks[0][1]
+        self.block = g.block
         self.k = torch.tensor(g.inv, dtype=torch.float32) / torch.tensor(127.0, dtype=torch.float32)
 
     def __call__(self, x, chunk=4096):
