@@ -8,6 +8,7 @@
 //! `fields` names the words we understand.
 
 pub mod fields;
+pub mod slots;
 
 pub const WORDS: usize = 240;
 pub const CHECKSUM_WORD: usize = 237;
@@ -19,6 +20,8 @@ pub enum Error {
     Length(usize),
     #[error("word {word}: {what}")]
     Range { word: usize, what: String },
+    #[error("{0}")]
+    Layout(String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
