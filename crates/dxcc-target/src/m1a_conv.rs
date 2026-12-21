@@ -1343,28 +1343,28 @@ fn store_output(p: &ConvPlan) -> Command {
 /// each PE writes its channels of every pixel (px segments, rows of the layer's lanes apart).
 fn store_f32_words(x: &mut Command, p: &ConvPlan, out_at: u32) {
     let n = p.lanes() as u32;
-    if p.chan_split {
-        let px = (p.ho * p.wo) as u32;
-        for pe in 0..2 {
-            let o = 85 * pe;
-            let ch = p.pe_lanes(pe) as u32;
-            x.set(139 + o, ((0x4000 | px) << 16) | (ch / 16));
-            x.set(140 + o, n / 16);
-            x.set(141 + o, out_at + p.ch0[pe] as u32 / 16);
-            x.set(142 + o, ch / 16);
-            x.set(143 + o, sram(p.out_bank[pe]));
-        }
-        return;
-    }
     let pes = if p.single() { 1 } else { 2 };
     for pe in 0..pes {
         let o = 85 * pe;
-        let size = (p.pixels(pe) as u32) * n / 16;
-        x.set(139 + o, 0x4001_0000 | size);
-        x.set(140 + o, size);
-        x.set(141 + o, out_at + (p.out_rows[pe].0 * p.wo) as u32 * n / 16);
-        x.set(142 + o, size);
-        x.set(143 + o, sram(p.out_bank[pe]));
+        let ch = p.pe_lanes(pe) as u32;
+        let px = p.pixels(pe) as u32;
+        let row_off = (p.out_rows[pe].0 * p.wo) as u32 * (n / 16);
+        if p.chan_split || ch < n {
+            // a channel split or an output-channel tile writes its channels of each pixel,
+            // rows of the layer's lanes apart
+            x.set(139 + o, ((0x4000 | px) << 16) | (ch / 16));
+            x.set(140 + o, n / 16);
+            x.set(141 + o, out_at + row_off + p.ch0[pe] as u32 / 16);
+            x.set(142 + o, ch / 16);
+            x.set(143 + o, sram(p.out_bank[pe]));
+        } else {
+            let size = px * (n / 16);
+            x.set(139 + o, 0x4001_0000 | size);
+            x.set(140 + o, size);
+            x.set(141 + o, out_at + row_off);
+            x.set(142 + o, size);
+            x.set(143 + o, sram(p.out_bank[pe]));
+        }
     }
 }
 

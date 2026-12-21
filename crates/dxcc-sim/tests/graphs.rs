@@ -653,3 +653,43 @@ fn compact_prefetch_relocates_shared_pe1_prefix_block_bit_exact() {
         assert_eq!((back_w, on_cmds), (inter_w.clone(), inter_cmds.clone()));
     }
 }
+
+#[test]
+fn fp32_output_channel_tiles_store_each_tile_at_its_channels() {
+    use dxcc_target::m1a_cnn::{Conv, Image, Op};
+    use dxcc_target::m1a_conv::{ConvAct, conv_steps};
+    // FP32 layers too large for one command that split into output-channel tiles over the two
+    // row halves: each tile stores its own channels of every pixel, strided by the layer's lanes.
+    for (c, n, h, w, k, s) in [(512, 512, 14, 14, 3, 1), (1024, 1024, 4, 7, 3, 1), (2048, 512, 4, 7, 1, 1), (768, 768, 16, 1, 3, 1)] {
+        let spec = ConvSpec { c, n, h, w, k, s, depthwise: false };
+        let steps = conv_steps(spec, false, false).unwrap();
+        assert!(steps.len() >= 2, "{spec:?}");
+        assert!(steps.iter().all(|p| !p.chan_split && !p.single() && p.chans[0] < n), "{spec:?}");
+        assert!(steps.iter().any(|p| p.ch0[0] > 0), "{spec:?}");
+        let (ho, wo) = ((h + 2 * (k / 2) - k) / s + 1, (w + 2 * (k / 2) - k) / s + 1);
+        let q: Vec<i8> = (0..n * c * k * k).map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) % 19) as i8 - 9).collect();
+        let sc = 1.0 / (16.0 * c as f32 * k as f32);
+        let images = vec![
+            Image { c, h, w, scale: 0.125, zp: 0.0, ..Image::default() },
+            Image { c, h, w, scale: 0.125, zp: 0.0, ..Image::default() },
+            Image { c: n, h: ho, w: wo, scale: 0.125, zp: 0.0, fp32: true, ..Image::default() },
+        ];
+        let ops = vec![
+            Op::Conv(Box::new(projection(0, 1, &images[1], true))),
+            Op::Conv(Box::new(Conv {
+                x: 1,
+                y: 2,
+                spec,
+                q,
+                scale: (0..n).map(|i| sc * (1.0 + 0.01 * (i % 17) as f32)).collect(),
+                bias: (0..n).map(|i| (((i * 29) % 23) as f32 - 11.0) * 0.25).collect(),
+                act: ConvAct::None,
+                residual: None,
+                post_add: false,
+                int8_out: false,
+                gap: false,
+            })),
+        ];
+        compare_cnn(images, ops);
+    }
+}
