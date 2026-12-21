@@ -11,6 +11,7 @@ section; the host combines the outputs with the router weights.
 
     moe_experts.py prep  --ckpt DIR --layer L --out DIR [--bits 4] [--gptq] [--dxcc BIN]
     moe_experts.py check --ckpt DIR --layer L --dir DIR --sim BIN [--json FILE]
+    moe_experts.py slots --ckpt DIR --layer L --dir DIR --dxcc BIN --slots-check BIN [--slots 3] [--random N]
 
 The router follows the checkpoint's own code for sigmoid-scored, group-limited top-k routing
 (Ling 3.0 / bailing_hybrid): sigmoid scores, the expert bias added for selection only, the best
@@ -21,11 +22,18 @@ Inputs are token embeddings through the layer's post-attention RMSNorm: a calibr
 prep and a different test text in check. check reports the simulated layer output against FP32
 math on the checkpoint weights, against FP32 math on the same quantized weights, and against the
 Python model of the graph (ffn2.emulate).
+
+slots runs every test token's experts (its top-k, then the shared expert) as calls of one
+`dxcc expert-slots` graph of `--slots` slots, the last call of a token padded with the shared
+expert, plus `--random` calls of random table entries. `expert_slots_check` (an example of the
+dxcc crate) patches each call's entries into the slots and compares every slot with the table's
+own graph rebound to that entry, bit for bit.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -208,9 +216,47 @@ def cmd_check(a):
         Path(a.json).write_text(json.dumps(res, indent=1))
 
 
+def cmd_slots(a):
+    ck = Ckpt(a.ckpt, a.embed)
+    cfg = ck.cfg
+    d = Path(a.dir)
+    meta = json.loads((d / "moe.json").read_text())
+    _, x = ck.layer_input(a.layer, a.text)
+    p = f"model.layers.{a.layer}.mlp.gate"
+    idx, _ = route(x, ck.get(f"{p}.weight"), ck.get(f"{p}.expert_bias"), cfg)
+    shared = len(names(cfg)) - 1
+    P = ffn2.load_dir(d / "shared")  # every expert of the table has the same inv_x and k
+    tmp = Path(tempfile.mkdtemp())
+    ffn2.split_host(x, P["inv_x"], P["k"]).astype("<f4").tofile(tmp / "x")
+    calls = []
+    for i, row in enumerate(idx):
+        ids = [int(e) for e in row] + [shared]
+        ids += [shared] * (-len(ids) % a.slots)
+        calls += [{"frame": i, "kind": "routed", "experts": ids[j:j + a.slots]} for j in range(0, len(ids), a.slots)]
+    rng = np.random.default_rng(0)
+    calls += [{"frame": int(rng.integers(len(x))), "kind": "random", "experts": rng.integers(0, shared + 1, a.slots).tolist()}
+              for _ in range(a.random)]
+    (tmp / "calls.json").write_text(json.dumps(calls))
+    graph = tmp / "slots.dxnn"
+    built = subprocess.run([a.dxcc, "expert-slots", str(d / names(cfg)[0]), "--index", str(d / "index.json"), "--table",
+                            str(d / "table.bin"), "--experts", ",".join(map(str, calls[0]["experts"])), "-o", str(graph),
+                            "--bits", str(meta["bits"])], check=True, capture_output=True, text=True).stdout.strip()
+    print(built)
+    out = subprocess.run([a.slots_check, str(graph), str(d / "index.json"), str(d / "table.bin"), str(tmp / "x"),
+                          str(tmp / "calls.json")], capture_output=True, text=True)
+    shutil.rmtree(tmp)
+    sys.stderr.write(out.stderr)
+    res = {"layer": a.layer, "bits": meta["bits"], "tokens": int(len(x)), "routed_calls": len(calls) - a.random,
+           "random_calls": a.random, "build": built, **(json.loads(out.stdout) if out.stdout.strip() else {})}
+    print(json.dumps(res, indent=1))
+    if a.json:
+        Path(a.json).write_text(json.dumps({**res, "call_experts": calls}, indent=1))
+    sys.exit(out.returncode)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["prep", "check"])
+    ap.add_argument("cmd", choices=["prep", "check", "slots"])
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--layer", type=int, required=True)
     ap.add_argument("--out")
@@ -223,9 +269,12 @@ def main():
     ap.add_argument("--sim", help="dxcc-sim binary")
     ap.add_argument("--text", default=TEST_TEXT, help="check: the test text")
     ap.add_argument("--embed", default="model.word_embeddings.weight", help="token vectors for the inputs")
+    ap.add_argument("--slots", type=int, default=3, help="slots: experts per call")
+    ap.add_argument("--random", type=int, default=0, help="slots: calls of random table entries")
+    ap.add_argument("--slots-check", help="slots: the expert_slots_check binary")
     ap.add_argument("--json")
     a = ap.parse_args()
-    cmd_prep(a) if a.cmd == "prep" else cmd_check(a)
+    {"prep": cmd_prep, "check": cmd_check, "slots": cmd_slots}[a.cmd](a)
 
 
 if __name__ == "__main__":
