@@ -7,6 +7,9 @@ feed-forward blocks and the LM head, and the host tensors around them.
                               [--layers N] [--slots S] [--wiki-train FILE] [--ncal N] [--seqlen T]
   check   ling3_plus.py check --out DIR --sim BIN     every graph in dxcc-sim against the build's
                                                       own emulation of it (inputs saved by build)
+  export  ling3_plus.py export --ckpt DIR --out DIR   ling3.json for dx-open-runtime's ling3::device,
+                                                      hf/ (its host tensors), slot specs and patches,
+                                                      check/<graph>.x.f32 and .y_emu.f32 pairs
   selftest ling3_plus.py selftest --ckpt DIR          FP64: absorbed MLA = explicit MLA; the fold
                                                       leaves a KDA mixer and the router unchanged
 
@@ -19,9 +22,12 @@ Graphs per layer (graphs/):
   KDA  lNN_qkv  q|k|v|f|g|b projections, 1536 -> 10256      lNN_o     o_proj, 2048 -> 1536
   MLA  lNN_qa   q_a|kv_a|g, 1536 -> 848                     lNN_qb    q_b with W_UK folded in,
        lNN_o    dense, 2048 -> 1536                                   256 -> 16 x (512 + 64)
-  FFN  l00_mlp  the layer-0 SwiGLU (ffn2 graph)             lNN_sh    the shared expert (ffn2)
-       lNN_experts/  the 128 routed experts: one ffn2 graph, table.bin and index.json
-                     (dxcc expert-table); with --slots S also slots.dxnn (dxcc expert-slots)
+  FFN  l00_mlp  the layer-0 SwiGLU (ffn2 graph)
+       lNN_experts/  the 128 routed experts and the shared expert (the last entry, "shared"): one
+                     ffn2 graph, table.bin and index.json (dxcc expert-table); with --slots S also
+                     slots.dxnn (dxcc expert-slots)
+  Packed weights need whole groups of 64 outputs, so the 16 b rows of lNN_qkv and the 16 g rows
+  of lNN_qa are a separate W8 shard (lNN_qkv_tail, lNN_qa_tail) after the packed rows.
   head00 .. head19  the LM head in shards of 8192 rows
 Projection groups are single-plane graphs of `dxcc compile --plus` (host per-token gain);
 feed-forward blocks are two-plane `dxcc ffn2` graphs (hi + lo / 256 planes on one input step per
@@ -36,7 +42,7 @@ Walsh-Hadamard) and folds every RMSNorm gain into the rows that read it, the rou
 the model computes the same function in FP32. Weights: GPTQ with an MSE clip on the Hessian
 diagonal (`dxcc compile --plus` for projections, the same per-row GPTQ for the feed-forward
 blocks, each expert on the calibration rows routed to it), routed experts W4, the head W4, the
-rest W6. --bits-map overrides per graph ("*_experts=4,head=4,*=6" style globs, first match wins,
+rest W6 (the shared expert shares its table's width). --bits-map overrides per graph ("*_experts=4,head=4,*=6" style globs, first match wins,
 or a JSON {"default": W, "groups": {...}}). Widths: 2, 4, 6 and 8; a W5 entry is refused (this
 compiler packs no 5-bit weights).
 
@@ -231,7 +237,7 @@ def group_names(cfg, layers):
     names = []
     for i in range(layers):
         names += [f"l{i:02}_qa", f"l{i:02}_qb", f"l{i:02}_o"] if is_mla(i, cfg) else [f"l{i:02}_qkv", f"l{i:02}_o"]
-        names += ["l00_mlp"] if i < cfg["first_k_dense_replace"] else [f"l{i:02}_sh", f"l{i:02}_experts"]
+        names += ["l00_mlp"] if i < cfg["first_k_dense_replace"] else [f"l{i:02}_experts"]
     return names + ["head"]
 
 
@@ -366,16 +372,10 @@ class Builder:
         self.manifest["graphs"][name] = {"files": files, "bits": bits, "shape": shape, "file_bytes": size,
                                          "sha256": [hashlib.sha256((self.out / f).read_bytes()).hexdigest() for f in files]}
 
-    def projection(self, name, w, x, split=None, importance=None):
-        """A single-plane projection graph (dxcc compile --plus); returns its emulation."""
-        a, bits = self.a, self.a.widths[name]
+    def compile_plus(self, name, w, x, bits, split=None, importance=None):
+        """One dxcc compile --plus call; returns (graph files, emulation)."""
+        a = self.a
         tmp, prefix, js = self.out / "tmp", self.out / "tensors" / name, self.out / "scales" / f"{name}.json"
-        n = w.shape[0]
-        tail = n % 64
-        if tail:
-            # packed weights need whole groups of 64 outputs: repeat the last partial group's rows
-            # (the host drops the extra outputs)
-            w = torch.cat([w, w[n - tail + torch.arange((-n) % 64) % tail]])
         conv_model(tmp / f"{name}.onnx", w)
         np.save(tmp / f"{name}.npy", x.numpy())
         meta = {"calibration": a.calibration}
@@ -390,17 +390,31 @@ class Builder:
             meta["imatrix"] = a.im.ref()
         (tmp / f"{name}.meta.json").write_text(json.dumps(meta))
         cmd += ["--quant-meta", str(tmp / f"{name}.meta.json")]
-        t0 = time.time()
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
         for f in tmp.glob(f"{name}.*"):
             f.unlink()
         files = sorted(f"graphs/{g.name}" for g in (self.out / "graphs").glob(f"{name}[0-9][0-9].dxnn" if split else f"{name}.dxnn"))
+        return files, Npu(str(prefix), json.loads(js.read_text()))
+
+    def projection(self, name, w, x, split=None, importance=None):
+        """A single-plane projection (dxcc compile --plus): packed weights need whole groups of 64
+        outputs, so a partial last group (the 16 b or g rows) becomes its own W8 shard. Returns the
+        emulation of the shards' outputs in order."""
+        bits, n = self.a.widths[name], w.shape[0]
+        t0 = time.time()
+        main = n - n % 64 if bits < 8 else n
+        shards = [(name, slice(0, main), bits)] + ([(f"{name}_tail", slice(main, n), 8)] if main < n else [])
+        files, npus, rec = [], [], []
+        for sname, rows, b in shards:
+            f, npu = self.compile_plus(sname, w[rows], x, b, split if sname == name else None, importance)
+            files += f
+            npus.append(npu)
+            rec += [{"graph": g, "scales": f"scales/{sname}.json", "bits": b, "rows": None, "tensors": f"tensors/{sname}"} for g in f]
         self.record(name, files, bits, [n, int(w.shape[1])])
-        self.manifest["graphs"][name]["padded_outputs"] = int(w.shape[0])
-        self.keep_check(name, "projection", x, {"split": split, "shards": len(files)})
-        print(f"{name}: W{bits} {n} x {w.shape[1]} {time.time() - t0:.1f}s", flush=True)
-        npu = Npu(str(prefix), json.loads(js.read_text()))
-        return lambda v: npu(v)[:, :n]
+        self.manifest["graphs"][name]["shards"] = rec
+        self.keep_check(name, "projection", x)
+        print(f"{name}: W{bits} {n} x {w.shape[1]}{' + W8 tail' if main < n else ''} {time.time() - t0:.1f}s", flush=True)
+        return lambda v: torch.cat([npu(v) for npu in npus], 1)
 
     def prep_ffn(self, dirs, w13s, w2s, xs, inv_x, bits, imps=None):
         """Two-plane ffn2 prep directories: per-row GPTQ of each W13 on its rows x, then of W2 on the
@@ -440,11 +454,13 @@ class Builder:
         subprocess.run([self.a.dxcc, "ffn2", str(self.out / "ffn" / name), "-o", str(dst), "--bits", str(bits)], check=True,
                        stdout=subprocess.DEVNULL)
         self.record(name, [f"graphs/{name}.dxnn"], bits, [int(w13.shape[0] // 2), int(w13.shape[1])])
+        self.manifest["graphs"][name].update(inv_x=inv_x, k=K_PLANES)
         self.keep_check(name, "ffn2", x, {"prep": f"ffn/{name}"})
         return lambda v: torch.from_numpy(ffn2.emulate(v.numpy(), P).astype(np.float32))
 
-    def experts(self, name, i, x, ids, w, ck, imp=None):
-        """The routed experts of layer i: per-expert GPTQ on their routed rows, one expert-table graph."""
+    def experts(self, name, i, x, ids, w, ck, shared, imp=None, imp_sh=None):
+        """The routed experts of layer i and its shared expert (w13, w2): per-expert GPTQ on the rows
+        routed to it (the shared expert on every row), one expert-table graph."""
         bits, E = self.a.widths[name], self.cfg["num_experts"]
         inv_x = input_step(x)
         root = self.out / "ffn" / name
@@ -457,11 +473,16 @@ class Builder:
             w13, w2 = self.fold_expert(*ck.experts(i, e))
             w13s.append(w13.numpy())
             w2s.append(w2.numpy())
-        imps = None if imp is None else [(imp[0][e], imp[1][e]) for e in range(E)]
+        # the shared expert is the table's last entry ("shared"), called like a routed one on every row
+        w13s.append(shared[0].numpy())
+        w2s.append(shared[1].numpy())
+        xs.append(x.numpy())
+        imps = None if imp is None else [(imp[0][e], imp[1][e]) for e in range(E)] + [imp_sh]
+        names = [f"e{e:03}" for e in range(E)] + ["shared"]
         t0 = time.time()
-        P = self.prep_ffn([root / f"e{e:03}" for e in range(E)], w13s, w2s, xs, inv_x, bits, imps)
-        print(f"{name}: {E} experts quantized in {time.time() - t0:.0f}s", flush=True)
-        dirs = [str(root / f"e{e:03}") for e in range(E)]
+        P = self.prep_ffn([root / n for n in names], w13s, w2s, xs, inv_x, bits, imps)
+        print(f"{name}: {E} experts and the shared expert quantized in {time.time() - t0:.0f}s", flush=True)
+        dirs = [str(root / n) for n in names]
         dst = self.out / "graphs" / name
         dst.mkdir(exist_ok=True)
         subprocess.run([self.a.dxcc, "expert-table", *dirs, "-o", str(dst / "experts.dxnn"), "--table", str(dst / "table.bin"),
@@ -472,14 +493,15 @@ class Builder:
             subprocess.run([self.a.dxcc, "expert-slots", dirs[0], "--index", str(dst / "index.json"), "--table", str(dst / "table.bin"),
                             "--experts", ids0, "-o", str(dst / "slots.dxnn"), "--bits", str(bits)], check=True, stdout=subprocess.DEVNULL)
             files.append(f"graphs/{name}/slots.dxnn")
-        self.record(name, files, bits, [E, self.cfg["moe_intermediate_size"], self.cfg["hidden_size"]])
+        self.record(name, files, bits, [E + 1, self.cfg["moe_intermediate_size"], self.cfg["hidden_size"]])
+        self.manifest["graphs"][name].update(inv_x=inv_x, k=K_PLANES)
         self.manifest["graphs"][name]["routed_rows"] = {"min": min(counts), "max": max(counts), "below_16": sum(c < 16 for c in counts)}
         busy = int(np.argmax(counts))
         rows = (ids == busy).any(1).nonzero().flatten()
         self.keep_check(name, "experts", x[rows], {"expert": busy, "prep": f"ffn/{name}/e{busy:03}"})
 
         def run(v, ids, w):
-            out = torch.zeros_like(v)
+            out = torch.from_numpy(ffn2.emulate(v.numpy(), P[E]).astype(np.float32))  # the shared expert
             for e in ids.unique().tolist():
                 r, slot = (ids == e).nonzero(as_tuple=True)
                 y = torch.from_numpy(ffn2.emulate(v[r].numpy(), P[e]).astype(np.float32))
@@ -527,7 +549,8 @@ def build(a):
     table, err = ffn2.fit_silu()
     bld.silu = table
     pack = bld.out / "pack"
-    emb = (ck.get("model.word_embeddings.weight").double() @ R).float()
+    # the runtime keeps the (rotated) embedding in BF16; the build reads the same rounded rows
+    emb = (ck.get("model.word_embeddings.weight").double() @ R).to(torch.bfloat16).float()
     h = emb[cal.reshape(-1)]
     t0 = time.time()
     for i in range(L):
@@ -580,11 +603,10 @@ def build(a):
             ids, w = route(x, gw, gb, cfg)
             gw.numpy().astype("<f4").tofile(lp / "gate.f32")
             gb.numpy().astype("<f4").tofile(lp / "expert_bias.f32")
-            run_experts = bld.experts(f"l{i:02}_experts", i, x, ids, w, ck, a.im.experts(i) if a.im else None)
             w13 = torch.cat([p["mlp.shared_experts.gate_proj.weight"], p["mlp.shared_experts.up_proj.weight"]])
-            imp = (a.im.group(i, "sh13"), a.im.group(i, "sh2")) if a.im else None
-            shared = bld.ffn_graph(f"l{i:02}_sh", w13, p["mlp.shared_experts.down_proj.weight"], x, imp)
-            h = h + run_experts(x, ids, w) + shared(x)
+            run_experts = bld.experts(f"l{i:02}_experts", i, x, ids, w, ck, (w13, p["mlp.shared_experts.down_proj.weight"]),
+                                      a.im.experts(i) if a.im else None, (a.im.group(i, "sh13"), a.im.group(i, "sh2")) if a.im else None)
+            h = h + run_experts(x, ids, w)
         print(f"layer {i} done at {time.time() - t0:.0f}s", flush=True)
     if L == cfg["num_hidden_layers"]:
         nw = ck.get("model.norm.weight")
@@ -618,7 +640,7 @@ def device_budget(cfg, widths_of, qb_absorbed=True):
             parts["layer0_mlp"] = ffn(F0, widths_of("mlp"))
         else:
             parts["experts"] = parts.get("experts", 0) + E * ffn(I, widths_of("experts"))
-            parts["shared"] = parts.get("shared", 0) + ffn(S, widths_of("sh"))
+            parts["shared"] = parts.get("shared", 0) + ffn(S, widths_of("experts"))  # the table's last entry
     parts["head"] = by(cfg["vocab_size"], H, widths_of("head"))
     return parts
 
@@ -687,15 +709,16 @@ def check(a):
         meta = json.loads((out / "check" / f"{name}.json").read_text())
         x = np.load(out / "check" / f"{name}.x.npy")
         if meta["kind"] == "projection":
-            npu = Npu(str(out / "tensors" / name), json.loads((out / "scales" / f"{name}.json").read_text()))
-            xn, ref = projection_device(npu, torch.from_numpy(x))
-            ys, col = [], 0
-            for f in g["files"]:
-                y = sim(a.sim, out / f, xn.numpy(), len(x))
-                ys.append(y)
-                col += y.shape[1]
-            y = np.concatenate(ys, 1)[:, :ref.shape[1]]
-            res[name] = compare(y, ref.numpy())
+            parts = []
+            for prefix in dict.fromkeys(sh["tensors"] for sh in g["shards"]):   # one compile each, in order
+                group = [sh for sh in g["shards"] if sh["tensors"] == prefix]
+                npu = Npu(str(out / prefix), json.loads((out / group[0]["scales"]).read_text()))
+                xn, ref = projection_device(npu, torch.from_numpy(x))
+                y = np.concatenate([sim(a.sim, out / sh["graph"], xn.numpy(), len(x)) for sh in group], 1)
+                parts.append(compare(y, ref.numpy()))
+            # shards see the same rows: values add up, a row counts as exact only as far as every shard says so
+            res[name] = {k: (max if k.startswith("max") else (min if k in ("rows", "bit_exact_rows") else sum))(p[k] for p in parts)
+                         for k in parts[0]}
         else:
             P = ffn2.load_dir(out / meta["prep"])
             ref = ffn2.emulate(x, P)
@@ -740,11 +763,170 @@ def formula_bytes(g):
     if len(shape) == 3:                       # experts [E, I, H]
         e, f, h = shape
         return e * (by(2 * f, h, b) + by(h, f, b))
-    if "padded_outputs" not in g:             # a feed-forward graph [F, H]
+    if "shards" not in g:                     # a feed-forward graph [F, H]
         f, h = shape
         return by(2 * f, h, b) + by(h, f, b)
     n, k = shape
     return by(n, k, b)
+
+
+# ------------------------------------------------------------------------------- export
+SOURCES = ((130, (132,)), (215, (217,)), (144, (146, 148)), (150, (152, 154)))  # WEIGHT-relative words
+
+
+def rmap(path):
+    """The command records of a DXNN v9 file's one M1A_4K graph, as uint32 words [commands, 240]."""
+    raw = Path(path).read_bytes()
+    if raw[:4] != b"DXNN":
+        raise SystemExit(f"{path}: not a DXNN file")
+    n = int.from_bytes(raw[8:16], "little")
+    head = json.loads(raw[32:32 + n])
+    graphs = head["data"]["compiled_data"]["M1A_4K"]
+    sec = graphs[next(iter(graphs))]["rmap"]
+    body = raw[32 + n + sec["offset"]:32 + n + sec["offset"] + sec["size"]]
+    return np.frombuffer(body, "<u4").reshape(-1, 240).copy()
+
+
+def patch_slot(words, per_slot, slot, expert, stride_units):
+    """dxcc_command::slots::patch_slot on uint32 records: move slot `slot`'s WEIGHT sources to table
+    section `expert` and reseal word 237. Returns the record numbers it rewrites."""
+    rows = range(slot * per_slot, (slot + 1) * per_slot)
+    live = [(r, w) for r in rows for d, ws in SOURCES if words[r, d] for w in ws]
+    current = {int(words[r, w]) // stride_units for r, w in live}
+    if len(current) != 1:
+        raise SystemExit(f"slot {slot} reads table sections {sorted(current)}")
+    delta = (expert - current.pop()) * stride_units
+    for r, w in live:
+        words[r, w] = int(words[r, w]) + delta
+    records = sorted({r for r, _ in live})
+    for r in records:
+        words[r, 237] = np.bitwise_xor.reduce(words[r, :237])
+    return records
+
+
+def host_folder(a, out, ck, q):
+    """hf/: config, tokenizer and one safetensors file with the host tensors in the checkpoint's
+    names, as dx-open-runtime's ling3 host reads them: the rotated BF16 embedding, unit RMSNorm
+    gains where the build folded them, the folded router, and the mixers' small tensors as stored."""
+    from safetensors.torch import save_file
+    cfg = ck.cfg
+    H = cfg["hidden_size"]
+    R = rotation(H) if q["rotation_fold"] else torch.eye(H, dtype=torch.float64)
+    hf = out / "hf"
+    hf.mkdir(exist_ok=True)
+    for f in ("config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "generation_config.json",
+              "chat_template.jinja"):
+        if (ck.path / f).exists():
+            shutil.copy(ck.path / f, hf / f)
+    emb = np.fromfile(out / "pack" / "embed.f32", "<f4").reshape(-1, H)
+    t = {"model.word_embeddings.weight": torch.from_numpy(emb).to(torch.bfloat16), "model.norm.weight": torch.ones(H)}
+    for i in range(cfg["num_hidden_layers"]):
+        pre = f"model.layers.{i}."
+        t[pre + "input_layernorm.weight"] = torch.ones(H)
+        t[pre + "post_attention_layernorm.weight"] = torch.ones(H)
+        if i >= cfg["first_k_dense_replace"]:
+            g2 = ck.get(pre + "post_attention_layernorm.weight")
+            t[pre + "mlp.gate.weight"] = ((ck.get(pre + "mlp.gate.weight").double() * g2.double()[None, :]) @ R).float()
+            t[pre + "mlp.gate.expert_bias"] = ck.get(pre + "mlp.gate.expert_bias")
+        keep = (["q_a_layernorm.weight", "kv_a_layernorm.weight", "kv_b_proj.weight"] if is_mla(i, cfg) else
+                ["q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight", "A_log", "dt_bias", "o_norm.weight"])
+        for k in keep:
+            t[pre + "attention." + k] = ck.get(pre + "attention." + k)
+    save_file({k: v.contiguous() for k, v in t.items()}, str(hf / "model.safetensors"))
+
+
+def emulation_pairs(out, man):
+    """check/<graph>.x.f32 (host input rows) and check/<graph>.y_emu.f32 (the build's emulated
+    host output of those rows) for every graph."""
+    for name, g in man["graphs"].items():
+        meta = json.loads((out / "check" / f"{name}.json").read_text())
+        x = np.load(out / "check" / f"{name}.x.npy")
+        if meta["kind"] == "projection":
+            ys = []
+            for prefix in dict.fromkeys(sh["tensors"] for sh in g["shards"]):
+                sh = next(s for s in g["shards"] if s["tensors"] == prefix)
+                ys.append(Npu(str(out / prefix), json.loads((out / sh["scales"]).read_text()))(torch.from_numpy(x)).numpy())
+            y = np.concatenate(ys, 1)
+        else:
+            y = ffn2.emulate(x, ffn2.load_dir(out / meta["prep"]))
+        x.astype("<f4").tofile(out / "check" / f"{name}.x.f32")
+        np.asarray(y, "<f4").tofile(out / "check" / f"{name}.y_emu.f32")
+        meta.update(rows=int(x.shape[0]), x_width=int(x.shape[1]), y_width=int(y.shape[1]))
+        (out / "check" / f"{name}.json").write_text(json.dumps(meta))
+
+
+def slot_files(a, out, name, g):
+    """lNN_slots.json, .cmd and lNN_slot_patches.bin for a layer's slot graph (see ling3::device)."""
+    d = out / "graphs" / name
+    idx = json.loads((d / "index.json").read_text())
+    stride, entries, per = idx["stride"], idx["count"], idx["commands"]
+    words = rmap(d / "slots.dxnn")
+    slots = len(words) // per
+    base = words.copy()
+    records, patches = [], []
+    for s_ in range(slots):
+        rec = None
+        for e in range(entries):
+            w = base.copy()
+            r = patch_slot(w, per, s_, e, stride // 64)
+            rec = rec or r
+            if r != rec:
+                raise SystemExit(f"{name}: slot {s_} patches records {r}, not {rec}")
+            patches.append(w[r].astype("<u4").tobytes())
+        records.append(rec)
+    stem = name.split("_")[0]
+    (out / f"{stem}_slots.cmd").write_bytes(base.astype("<u4").tobytes())
+    (out / f"{stem}_slot_patches.bin").write_bytes(b"".join(patches))
+    # the Python patch against dxcc's own: graphs built for two other expert choices
+    rng = np.random.default_rng(1)
+    for _ in range(2):
+        pick = [int(v) for v in rng.integers(0, entries, slots)]
+        w = base.copy()
+        for s_, e in enumerate(pick):
+            patch_slot(w, per, s_, e, stride // 64)
+        ref = d / ".pick.dxnn"
+        subprocess.run([a.dxcc, "expert-slots", str(out / "ffn" / name / "e000"), "--index", str(d / "index.json"), "--table",
+                        str(d / "table.bin"), "--experts", ",".join(map(str, pick)), "-o", str(ref), "--bits", str(g["bits"])],
+                       check=True, stdout=subprocess.DEVNULL)
+        same = np.array_equal(rmap(ref), w)
+        ref.unlink()
+        if not same:
+            raise SystemExit(f"{name}: the Python patch for {pick} differs from dxcc expert-slots")
+    spec = {"slots": slots, "commands": int(len(words)), "record_bytes": 960, "stride": stride, "entries": entries,
+            "list": f"{stem}_slots.cmd", "patches": f"{stem}_slot_patches.bin", "records": records}
+    (out / f"{stem}_slots.json").write_text(json.dumps(spec, indent=1) + "\n")
+    return {"graph": f"graphs/{name}/slots.dxnn", "spec": f"{stem}_slots.json"}
+
+
+@torch.no_grad()
+def export(a):
+    """ling3.json for dx-open-runtime's ling3::device, its host folder, slot specs and emulation pairs."""
+    out = Path(a.out)
+    man = json.loads((out / "manifest.json").read_text())
+    q = json.loads((out / "pack" / "quant.json").read_text())
+    ck = Ckpt(a.ckpt)
+    cfg = ck.cfg
+    shards = lambda n: [{k: sh[k] for k in ("graph", "scales", "bits")} for sh in man["graphs"][n]["shards"]]
+    layers = []
+    for i in range(man["layers_built"]):
+        lay = {"mla_a": shards(f"l{i:02}_qa"), "mla_q": shards(f"l{i:02}_qb")} if is_mla(i, cfg) else {"kda_in": shards(f"l{i:02}_qkv")}
+        lay["out"] = shards(f"l{i:02}_o")
+        if i < cfg["first_k_dense_replace"]:
+            g = man["graphs"][f"l{i:02}_mlp"]
+            lay["dense"] = {"graph": g["files"][0], "inv_x": g["inv_x"], "k": g["k"], "bits": g["bits"]}
+        else:
+            name = f"l{i:02}_experts"
+            g = man["graphs"][name]
+            lay["experts"] = {"graph": f"graphs/{name}/experts.dxnn", "table": f"graphs/{name}/table.bin",
+                              "index": f"graphs/{name}/index.json", "inv_x": g["inv_x"], "k": g["k"], "bits": g["bits"]}
+            if (out / "graphs" / name / "slots.dxnn").exists():
+                lay["experts"]["slots"] = slot_files(a, out, name, g)
+        layers.append(lay)
+    head = shards("head") if "head" in man["graphs"] else []
+    (out / "ling3.json").write_text(json.dumps({"version": 1, "checkpoint": "hf", "layers": layers, "head": head}, indent=1) + "\n")
+    host_folder(a, out, ck, q)
+    emulation_pairs(out, man)
+    print(json.dumps({"layers": len(layers), "head_shards": len(head), "ling3": str(out / "ling3.json")}))
 
 
 @torch.no_grad()
@@ -805,7 +987,7 @@ def selftest(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["build", "check", "selftest"])
+    ap.add_argument("cmd", choices=["build", "check", "export", "selftest"])
     ap.add_argument("--ckpt")
     ap.add_argument("--out")
     ap.add_argument("--dxcc", default="dxcc")
@@ -820,11 +1002,11 @@ def main():
     ap.add_argument("--seqlen", type=int, default=512)
     ap.add_argument("--threads", type=int, default=16)
     a = ap.parse_args()
-    if a.cmd in ("build", "selftest") and not a.ckpt:
+    if a.cmd in ("build", "export", "selftest") and not a.ckpt:
         ap.error(f"{a.cmd} needs --ckpt")
-    if a.cmd in ("build", "check") and not a.out:
+    if a.cmd in ("build", "check", "export") and not a.out:
         ap.error(f"{a.cmd} needs --out")
-    {"build": build, "check": check, "selftest": selftest}[a.cmd](a)
+    {"build": build, "check": check, "export": export, "selftest": selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
