@@ -41,14 +41,15 @@ Recipe (defaults): --rotate fold rotates the residual stream by blockdiag(3 x H5
 Walsh-Hadamard) and folds every RMSNorm gain into the rows that read it, the router included;
 the model computes the same function in FP32. Weights: GPTQ with an MSE clip on the Hessian
 diagonal (`dxcc compile --plus` for projections, the same per-row GPTQ for the feed-forward
-blocks, each expert on the calibration rows routed to it), routed experts W4, the head W4, the
-rest W6 (the shared expert shares its table's width). --bits-map overrides per graph ("*_experts=4,head=4,*=6" style globs, first match wins,
+blocks, each expert on the calibration rows routed to it, with a down-projection smoothing folded
+into the up rows and a per-row bias correction), routed experts W4, the rest W6 (the shared expert shares its table's width). --bits-map overrides per graph ("*_experts=4,head=4,*=6" style globs, first match wins,
 or a JSON {"default": W, "groups": {...}}). Widths: 2, 4, 6 and 8; a W5 entry is refused (this
 compiler packs no 5-bit weights).
 
 Calibration: --ncal sequences of --seqlen tokens of --wiki-train (a text file) or WikiText-2
 train from `datasets`. Every graph is quantized on its inputs with all earlier graphs already
-running in their emulated device arithmetic. --layers N builds the first N layers (no head).
+running in their emulated device arithmetic. --layers N builds the first N layers (no head;
+--head adds one on layer N's output to check its form).
 """
 import argparse
 import fnmatch
@@ -242,9 +243,9 @@ def group_names(cfg, layers):
 
 
 def bits_map(spec, names):
-    """Width per graph: defaults (experts 4, head 4, the rest 6), then the map (glob=width list, first
+    """Width per graph: defaults (experts 4, the rest 6), then the map (glob=width list, first
     match wins, or a JSON file {"default": W, "groups": {glob: W}})."""
-    rules = [("*_experts", 4), ("head", 4), ("*", 6)]
+    rules = [("*_experts", 4), ("*", 6)]
     if spec:
         if Path(spec).is_file():
             js = json.loads(Path(spec).read_text())
@@ -417,10 +418,24 @@ class Builder:
         return lambda v: torch.cat([npu(v) for npu in npus], 1)
 
     def prep_ffn(self, dirs, w13s, w2s, xs, inv_x, bits, imps=None):
-        """Two-plane ffn2 prep directories: per-row GPTQ of each W13 on its rows x, then of W2 on the
-        product of the quantized gate/up rows; one input step inv_x for all of them."""
-        imps = imps or [None] * len(dirs)
-        q13 = quant_many(w13s, xs, bits, [i if i is None else i[0] for i in imps])
+        """Two-plane ffn2 prep directories on one input step inv_x (every block reads the same input
+        grid, so the gate/up input gets no smoothing): per block a SmoothQuant vector for the down
+        projection, folded into the up rows (exact: up / s_d, down * s_d); per-row GPTQ of W13 on
+        its rows x, then of W2 on the product of the quantized gate/up rows; and a per-row bias
+        correction for both layers (the mean output error over the rows; both planes add the stored
+        bias, so it holds the correction times k / (k + 1))."""
+        n = len(dirs)
+        imps = imps or [None] * n
+        kk = K_PLANES / (K_PLANES + 1.0)
+        w13s, w2s, imp2s = [np.array(w, np.float32) for w in w13s], [np.array(w, np.float32) for w in w2s], []
+        for j in range(n):
+            f = w13s[j].shape[0] // 2
+            gu0 = np.asarray(xs[j], np.float64) @ w13s[j].T.astype(np.float64)
+            s_d, _ = wq.smooth_search(w2s[j], ffn2.silu(gu0[:, :f]) * gu0[:, f:], bits, wq.ALPHAS)
+            w13s[j][f:] /= s_d[:, None]
+            w2s[j] *= s_d[None, :]
+            imp2s.append(None if imps[j] is None else imps[j][1] / s_d.astype(np.float64) ** 2)
+        q13 = quant_many(w13s, xs, bits, [None if i is None else i[0] for i in imps])
         prods, inv_ps = [], []
         for (q, sw), x, w13 in zip(q13, xs, w13s):
             f = w13.shape[0] // 2
@@ -428,20 +443,25 @@ class Builder:
             prod = ffn2.silu(gu[:, :f]) * gu[:, f:]
             prods.append(prod)
             inv_ps.append(float(ffn2.r15(np.float32(127.0 / max(float(np.abs(prod).max()) * HR, 1e-6)))[0]))
-        q2 = quant_many(w2s, prods, bits, [i if i is None else i[1] for i in imps])
+        q2 = quant_many(w2s, prods, bits, imp2s)
         Ps = []
-        for d, w13, (q, sw13), (qd, sw2), inv_p in zip(dirs, w13s, q13, q2, inv_ps):
+        for d, w13, w2, x, prod, (q, sw13), (qd, sw2), inv_p in zip(dirs, w13s, w2s, xs, prods, q13, q2, inv_ps):
             f = w13.shape[0] // 2
             s13 = sw13 / inv_x
             s13[f:] *= inv_p
+            e13 = (np.asarray(x, np.float64) @ (w13.astype(np.float64) - q.astype(np.float64) * sw13[:, None]).T).mean(0)
+            e13[f:] *= inv_p
+            e2 = (prod @ (w2.astype(np.float64) - qd.astype(np.float64) * sw2[:, None]).T).mean(0)
             d.mkdir(parents=True, exist_ok=True)
             np.save(d / "q13.npy", q.astype(np.float32))
             np.save(d / "s13.npy", s13.astype(np.float32))
+            np.save(d / "b13.npy", (e13 * kk).astype(np.float32))
             np.save(d / "q2.npy", qd.astype(np.float32))
             np.save(d / "s2.npy", (sw2 / inv_p).astype(np.float32))
+            np.save(d / "b2.npy", (e2 * kk).astype(np.float32))
             np.save(d / "silu.npy", self.silu)
             (d / "ffn2.json").write_text(json.dumps({"k": K_PLANES, "inv_x": inv_x, "inv_p": inv_p, "d": int(w13.shape[1]),
-                                                     "f": int(f), "wbits": [bits, bits]}))
+                                                     "f": int(f), "wbits": [bits, bits], "smooth_down": True, "bias": True}))
             Ps.append(ffn2.load_dir(d))
         return Ps
 
@@ -608,7 +628,7 @@ def build(a):
                                       a.im.experts(i) if a.im else None, (a.im.group(i, "sh13"), a.im.group(i, "sh2")) if a.im else None)
             h = h + run_experts(x, ids, w)
         print(f"layer {i} done at {time.time() - t0:.0f}s", flush=True)
-    if L == cfg["num_hidden_layers"]:
+    if L == cfg["num_hidden_layers"] or a.head:
         nw = ck.get("model.norm.weight")
         hw = ((ck.get("lm_head.weight").double() * nw.double()[None, :]) @ R).float()
         x = rms(h)
@@ -996,9 +1016,10 @@ def main():
     ap.add_argument("--bits-map")
     ap.add_argument("--imatrix")
     ap.add_argument("--layers", type=int)
+    ap.add_argument("--head", action="store_true", help="with --layers: also build the head on the last layer's output (a form check)")
     ap.add_argument("--slots", type=int, default=0, help="also write an expert-slots graph of S slots per MoE layer")
     ap.add_argument("--wiki-train")
-    ap.add_argument("--ncal", type=int, default=16)
+    ap.add_argument("--ncal", type=int, default=128)
     ap.add_argument("--seqlen", type=int, default=512)
     ap.add_argument("--threads", type=int, default=16)
     a = ap.parse_args()
