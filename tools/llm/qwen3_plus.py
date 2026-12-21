@@ -544,6 +544,29 @@ def write_quant_json(a, m, out):
     (out / "quant.json").write_text(json.dumps(js, indent=1) + "\n")
 
 
+def build_layer(a, m, i, hidden, seqs, n):
+    """Compile layer i's groups in order and return the layer's output. Each group calibrates on its input
+    with the groups before it already in the device arithmetic, and each group runs once (the same values
+    m.layer_parts computes)."""
+    lay = m.layers[i]
+
+    def group(g, x):
+        name = f"l{i:02}_{g}"
+        collect_importance(a, name, x)
+        m.npu[name] = compile_rotated(a, name, lay[g], x)
+        return m.npu[name](x)
+
+    qkv = group("qkv", m.rms(hidden, lay["in_norm"]))
+    att = torch.cat([m.attention(i, qkv[s * n:(s + 1) * n], n) for s in range(seqs)])
+    del qkv
+    hidden = hidden + group("o", att)
+    del att
+    gu = group("mlp_in", m.rms(hidden, lay["post_norm"]))
+    prod = F.silu(gu[:, :m.F]) * gu[:, m.F:]
+    del gu
+    return hidden + group("mlp_out", prod)
+
+
 @torch.no_grad()
 def build(a):
     torch.set_num_threads(a.threads)
@@ -565,13 +588,7 @@ def build(a):
     t0 = time.time()
     layers = range(m.L) if a.layers is None else range(a.layers)
     for i in layers:
-        lay = m.layers[i]
-        for g in ("qkv", "o", "mlp_in", "mlp_out"):
-            x = m.layer_parts(i, hidden, seqs, n, until=g)
-            collect_importance(a, f"l{i:02}_{g}", x)
-            m.npu[f"l{i:02}_{g}"] = compile_rotated(a, f"l{i:02}_{g}", lay[g], x)
-            del x
-        hidden = m.layer_parts(i, hidden, seqs, n)
+        hidden = build_layer(a, m, i, hidden, seqs, n)
         print(f"layer {i} done at {time.time() - t0:.0f}s", flush=True)
     if a.layers is not None:
         return
