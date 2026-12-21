@@ -23,6 +23,7 @@
 
 `build --device cuda` runs the emulated model on a GPU (FP64 integer products, FP32 without TF32);
 dxcc and the FP32 references stay on the CPU.
+GPU and CPU builds are not byte-identical: FP32 rounding differs, so the calibration inputs do too.
 
 The emulation is the runtime's host arithmetic (per-token gain, FP32 attention, f16 embeddings)
 around the device's input conversion and INT8 product as measured on silicon.
@@ -594,6 +595,8 @@ def build(a):
     torch.set_num_threads(a.threads)
     DEV = torch.device(a.device)
     if DEV.type == "cuda":
+        if not torch.cuda.is_available() or (DEV.index or 0) >= torch.cuda.device_count():
+            raise SystemExit(f"--device {a.device}: no such CUDA device")
         torch.backends.cuda.matmul.fp32_precision = "ieee"
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model, local_files_only=True)
