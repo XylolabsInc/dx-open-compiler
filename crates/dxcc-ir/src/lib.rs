@@ -15,6 +15,7 @@ pub mod shape;
 
 pub use lower::{FoldAddBias, FoldMulScale, LowerConv, LowerLinear};
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,9 +71,12 @@ impl Tensor {
     }
     /// Float values (integers converted); None for other element types.
     pub fn to_f32(&self) -> Option<Vec<f32>> {
+        self.f32_values().map(Cow::into_owned)
+    }
+    fn f32_values(&self) -> Option<Cow<'_, [f32]>> {
         match &self.data {
-            Data::F32(v) => Some(v.clone()),
-            Data::I64(v) => Some(v.iter().map(|&x| x as f32).collect()),
+            Data::F32(v) => Some(Cow::Borrowed(v)),
+            Data::I64(v) => Some(Cow::Owned(v.iter().map(|&x| x as f32).collect())),
             Data::Raw { .. } => None,
         }
     }

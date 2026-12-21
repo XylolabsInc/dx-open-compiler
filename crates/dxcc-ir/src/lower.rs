@@ -14,7 +14,6 @@ fn linear_of(g: &Graph, i: usize) -> Option<Op> {
         return None;
     }
     let w = g.konst(node.inputs.get(1)?)?;
-    let wd = w.to_f32()?;
     let bias_at = |j: usize, n: usize| -> Option<Option<Vec<f32>>> {
         match node.inputs.get(j).filter(|s| !s.is_empty()) {
             None => Some(None),
@@ -35,7 +34,7 @@ fn linear_of(g: &Graph, i: usize) -> Option<Op> {
                 return None;
             }
             let n = w.shape[0];
-            Some(Op::Linear { n, k: w.shape[1], weight: wd, bias: bias_at(2, n)? })
+            Some(Op::Linear { n, k: w.shape[1], weight: w.to_f32()?, bias: bias_at(2, n)? })
         }
         "MatMul" | "Gemm" => {
             if w.shape.len() != 2 {
@@ -52,8 +51,9 @@ fn linear_of(g: &Graph, i: usize) -> Option<Op> {
             let trans_b = gemm && node.int("transB").unwrap_or(0) != 0;
             let (k, n) = if trans_b { (w.shape[1], w.shape[0]) } else { (w.shape[0], w.shape[1]) };
             let weight = if trans_b {
-                wd
+                w.to_f32()?
             } else {
+                let wd = w.f32_values()?;
                 let mut t = vec![0f32; k * n];
                 for r in 0..k {
                     for c in 0..n {
@@ -95,7 +95,6 @@ fn conv_of(g: &Graph, i: usize) -> Option<Op> {
         return None;
     }
     let w = g.konst(node.inputs.get(1)?)?;
-    let wd = w.to_f32()?;
     let group = node.int("group").unwrap_or(1) as usize;
     if w.shape.len() != 4 || w.shape[2] != w.shape[3] {
         return None;
@@ -106,9 +105,9 @@ fn conv_of(g: &Graph, i: usize) -> Option<Op> {
         return None;
     }
     let c = if depthwise { n } else { cg };
-    let s = node.ints("strides").map(|v| v.to_vec()).unwrap_or(vec![1, 1]);
-    let pads = node.ints("pads").map(|v| v.to_vec()).unwrap_or(vec![0; 4]);
-    let dil = node.ints("dilations").map(|v| v.to_vec()).unwrap_or(vec![1, 1]);
+    let s = node.ints("strides").unwrap_or(&[1, 1]);
+    let pads = node.ints("pads").unwrap_or(&[0; 4]);
+    let dil = node.ints("dilations").unwrap_or(&[1, 1]);
     let p = (k / 2) as i64;
     if s.len() != 2 || s[0] != s[1] || s[0] < 1 || pads.iter().any(|&v| v != p) || dil.iter().any(|&v| v != 1) || k % 2 == 0 {
         return None;
@@ -120,6 +119,7 @@ fn conv_of(g: &Graph, i: usize) -> Option<Op> {
         None => None,
         Some(b) => Some(g.konst(b)?.to_f32().filter(|v| v.len() == n)?),
     };
+    let wd = w.f32_values()?;
     let mut weight = vec![0f32; n * cg * k * k];
     for o in 0..n {
         for ch in 0..cg {
@@ -159,6 +159,7 @@ pub struct FoldMulScale;
 
 fn fold_elementwise(g: &mut Graph, op_type: &str, apply: impl Fn(&mut Op, &[f32])) -> bool {
     let mut changed = false;
+    let consts = &g.consts;
     let mut i = 0;
     while i < g.nodes.len() {
         let hit = (|| {
@@ -166,12 +167,12 @@ fn fold_elementwise(g: &mut Graph, op_type: &str, apply: impl Fn(&mut Op, &[f32]
             if !node.is(op_type) || node.inputs.len() != 2 {
                 return None;
             }
-            let ci = node.inputs.iter().position(|s| g.konst(s).is_some())?;
+            let ci = node.inputs.iter().position(|s| consts.contains_key(s))?;
             let other = &node.inputs[1 - ci];
-            if g.konst(other).is_some() {
+            if consts.contains_key(other) {
                 return None;
             }
-            let c = g.konst(&node.inputs[ci])?.to_f32()?;
+            let c = consts.get(&node.inputs[ci])?.f32_values()?;
             let p = g.producer(other)?;
             let fits = matches!(&g.nodes[p].op, Op::Linear { n, .. } if *n == c.len() || c.len() == 1);
             (fits && g.only_used_by(other, &[i])).then_some((p, c))
@@ -231,6 +232,24 @@ mod tests {
     use crate::{Graph, Node, Op, Tensor, Value, run_passes};
 
     use super::*;
+
+    #[test]
+    fn lowering_borrows_float_constants_and_preserves_transposed_bits() {
+        let mut g = Graph::default();
+        g.nodes.push(Node::new("fc", "MatMul", &["x", "w"], &["y"]));
+        let a = f32::from_bits(0x7fc0_1234);
+        let w = Tensor::f32(vec![2, 3], vec![a, -0.0, 2.0, 3.0, 4.0, 5.0]);
+        assert!(matches!(w.f32_values(), Some(std::borrow::Cow::Borrowed(_))));
+        g.consts.insert("w".into(), w);
+        let Op::Linear { weight, .. } = linear_of(&g, 0).unwrap() else { unreachable!() };
+        assert_eq!(weight.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [a, 3.0, -0.0, 4.0, 2.0, 5.0].map(f32::to_bits));
+
+        g.consts.insert("w".into(), Tensor::i64(vec![2, 2], vec![1, -2, 3, 4]));
+        let Op::Linear { weight, .. } = linear_of(&g, 0).unwrap() else { unreachable!() };
+        assert_eq!(weight, [1.0, 3.0, -2.0, 4.0]);
+        g.consts.get_mut("w").unwrap().data = crate::Data::Raw { elem_type: 2, bytes: vec![1, 2, 3, 4] };
+        assert!(linear_of(&g, 0).is_none());
+    }
 
     #[test]
     fn lowers_and_folds() {
