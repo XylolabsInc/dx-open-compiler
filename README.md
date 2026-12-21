@@ -35,16 +35,16 @@ df -Pk . | awk 'NR==2 {print ($4 >= 4194304) ? "disk-ok" : "need 4 GiB"}'   # di
 dx_open_rt --info          # needs the device: prints the firmware version and device memory
 ```
 
-Install from `main` (the `v0.1.0` tag has no `scripts/`). `--locked` builds
-the dependency versions in `Cargo.lock`:
+Install the `v0.1.1` release. `--locked` builds the dependency versions in
+`Cargo.lock`:
 
 ```sh
-git clone https://github.com/XylolabsInc/dx-open-compiler.git
+git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/dx-open-compiler.git
 cd dx-open-compiler
 prefix="$HOME/.local"                                        # any writable directory
 cargo install --locked --path crates/dxcc --root "$prefix"
 export PATH="$prefix/bin:$PATH"
-dxcc --version                                               # dxcc 0.1.0
+dxcc --version                                               # dxcc 0.1.1
 ```
 
 Smoke test, no card. It generates a one-layer ONNX model, compiles it,
