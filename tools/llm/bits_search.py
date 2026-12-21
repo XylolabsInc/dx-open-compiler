@@ -36,7 +36,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qwen3_plus as Q  # noqa: E402
 
 WIDTHS = (8, 6, 4)
-GRID = {8: (-127, 127, 0.80, 16), 6: (-32, 31, 0.60, 32), 4: (-8, 7, 0.45, 32), 2: (-2, 1, 0.45, 32)}
+# Every width the packer writes; W7 and W5 decode on silicon but are opt-in (--widths / --allowed).
+ALL_WIDTHS = (8, 7, 6, 5, 4, 2)
+GRID = {8: (-127, 127, 0.80, 16), 7: (-64, 63, 0.70, 32), 6: (-32, 31, 0.60, 32), 5: (-16, 15, 0.50, 32),
+        4: (-8, 7, 0.45, 32), 2: (-2, 1, 0.45, 32)}
 
 
 def group_weights(m):
@@ -262,7 +265,7 @@ def main():
         s.add_argument("--imatrix")
         s.add_argument("--ncal", type=int, default=48)
         s.add_argument("--seqlen", type=int, default=512)
-        s.add_argument("--widths", type=int, nargs="+", default=list(WIDTHS))
+        s.add_argument("--widths", type=int, nargs="+", default=list(WIDTHS), choices=ALL_WIDTHS)
         s.add_argument("--threads", type=int, default=16)
         if name == "sens":
             s.add_argument("--dxcc", default="dxcc")
@@ -275,7 +278,7 @@ def main():
     s.add_argument("--bpw", type=float)
     s.add_argument("--bytes", type=int)
     s.add_argument("--gib", type=float)
-    s.add_argument("--allowed", type=int, nargs="+", default=list(WIDTHS))
+    s.add_argument("--allowed", type=int, nargs="+", default=list(WIDTHS), choices=ALL_WIDTHS)
     s.add_argument("--head-bits", type=int, default=0)
     a = p.parse_args()
     {"sens": sens, "proxy": proxy, "solve": cmd_solve}[a.cmd](a)

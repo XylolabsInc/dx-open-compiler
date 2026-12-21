@@ -140,7 +140,7 @@ main ones:
 
 | Command | Use |
 | --- | --- |
-| `compile` | ONNX to DXNN. `--plus` selects per-group quantization, with `--bits 6/4/2` and `--importance` from a llama.cpp imatrix |
+| `compile` | ONNX to DXNN. `--plus` selects per-group quantization, with `--bits 7/6/5/4/2` and `--importance` from a llama.cpp imatrix |
 | `cnn` | INT8 CNNs in one graph (`--rgb`, `--resident`, `--calib-method`, `--emulate`) |
 | `ffn2`, `sconv`, `mega`, `lfm-chain`, `gemma4-mega` | Fused LLM blocks built from prepared weight directories |
 | `pack` | Repack weights to 6, 4 or 2 bits (`--unpack` restores INT8) |

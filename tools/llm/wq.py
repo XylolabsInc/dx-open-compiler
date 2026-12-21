@@ -48,9 +48,9 @@ def grid(b):
 
 
 def mse_scale(W, hd, b, steps=32):
-    """Per-row step minimizing sum_k H_kk (w - q)^2 over clipping ratios down to 0.8, 0.6 or 0.45."""
+    """Per-row step minimizing sum_k H_kk (w - q)^2 over clipping ratios down to 0.8, 0.7, 0.6, 0.5 or 0.45."""
     lo_q, hi_q = grid(b)
-    lo = 0.80 if b == 8 else (0.60 if b == 6 else 0.45)
+    lo = {8: 0.80, 7: 0.70, 6: 0.60, 5: 0.50}.get(b, 0.45)
     amax = W.abs().amax(1).clamp_min(1e-12)
     best_s, best_e = amax / hi_q, None
     for i in range(steps + 1):
@@ -143,8 +143,8 @@ def smooth_search(W, X, b, alphas, ntok=1024):
 
 def bits_of(a):
     b = [int(v) for v in a.bits.split(",")]
-    if not b or len(b) > 2 or any(v not in (2, 4, 6, 8) for v in b):
-        raise SystemExit(f"--bits takes one or two of 2, 4, 6, 8: {a.bits}")
+    if not b or len(b) > 2 or any(v not in (2, 4, 5, 6, 7, 8) for v in b):
+        raise SystemExit(f"--bits takes one or two of 2, 4, 5, 6, 7, 8: {a.bits}")
     return b[0], b[-1]
 
 

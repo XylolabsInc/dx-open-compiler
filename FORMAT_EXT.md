@@ -38,7 +38,7 @@ Payload holds UTF-8 JSON alongside `graph_info`, `compile_config`, `rmap`, `weig
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `default_bits` | `"W2" \| "W4" \| "W6" \| "W8"` | Graph-wide default weight bitwidth |
+| `default_bits` | `"W2" \| "W4" \| "W5" \| "W6" \| "W7" \| "W8"` | Graph-wide default weight bitwidth |
 | `two_plane_residual` | `bool` | Two-plane INT8 residual activations (`dxcc ffn2` / `sconv`) |
 | `blocks` | `QuantBlock[]` | Per-block overrides: `name`, `cmd_range` (`[start, end]`), `tile_indices`, `weight_bits`, `act_bits`, `two_plane_residual`, `group_size`, `scales`, `zero_points` |
 | `outliers` | `OutlierChannelSpec[]` | `tensor`, `channel_indices`, `scales`, `zero_points`, optional `host_tensor_ref` in `.dxpack` |

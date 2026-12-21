@@ -7,7 +7,7 @@
           `dxcc compile --plus` -> graphs/ (l00_qkv.dxnn ... head18.dxnn) and pack/ (the runtime's
           host files, "zoo" layout: per-channel input scales, per-token gains, head scales).
           Then scores the emulated pack against FP32 on WikiText-2 (8 x 512) and the chat prompts.
-          --bits-map gives each group a weight width (8, 6, 4 or 2; packed below 8), --imatrix a
+          --bits-map gives each group a weight width (8, 7, 6, 5, 4 or 2; packed below 8), --imatrix a
           llama.cpp importance matrix (GGUF or legacy .dat) for the weight quantizer; either writes
           pack/quant.json and an xylo_ext quant section in every graph. --imatrix-out writes the
           calibration inputs' importance matrix (llama.cpp GGUF) as captured during the build.
@@ -284,15 +284,15 @@ def bits_map(spec, layers):
                 raise SystemExit(f"--bits-map: {item!r} names no group or no width")
             for n in hit:
                 out[n] = int(b)
-    bad = {n: b for n, b in out.items() if b not in (2, 4, 6, 8)}
+    bad = {n: b for n, b in out.items() if b not in (2, 4, 5, 6, 7, 8)}
     if bad:
-        raise SystemExit(f"--bits-map: widths must be 2, 4, 6 or 8: {bad}")
+        raise SystemExit(f"--bits-map: widths must be 2, 4, 5, 6, 7 or 8: {bad}")
     return out
 
 
 # ------------------------------------------------------------------------------- rotation (experimental)
 INV_UNIT, OFF_UNIT = 127.498046875, -0.5019378662109375
-GRIDS = {8: (-127, 127), 6: (-32, 31), 4: (-8, 7), 2: (-2, 1)}
+GRIDS = {8: (-127, 127), 7: (-64, 63), 6: (-32, 31), 5: (-16, 15), 4: (-8, 7), 2: (-2, 1)}
 
 
 def hadamard(n):

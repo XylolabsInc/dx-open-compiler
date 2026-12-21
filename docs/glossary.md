@@ -14,7 +14,7 @@
 | FP24 | Measured rounding rule with 15 stored mantissa bits |
 | Pass / tile | Row/pixel or channel split fitting SRAM |
 | Prefix | Weight-section block of per-output-channel scale and bias |
-| W6, W4, W2 | Signed packed weights (6, 4, 2 bits); activations stay INT8 |
+| W7, W6, W5, W4, W2 | Signed packed weights (7, 6, 5, 4, 2 bits); activations stay INT8 |
 | Two-plane input | Quantized activation + scaled quantization residual sharing weights |
 | FFN / LM head | Per-layer feed-forward block and final vocabulary projection |
 | Prefill / decode | Batched prompt pass vs single-token autoregressive decode |

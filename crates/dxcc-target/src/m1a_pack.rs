@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-//! Packed weights on M1A: 2, 4 or 6 bits per weight instead of 8.
+//! Packed weights on M1A: 2, 4, 5, 6 or 7 bits per weight instead of 8.
 //!
-//! Bits 4-7 of the control words 125 (PE0) and 210 (PE1) of a command that fetches weights hold
-//! the weight width divided by two: 4 for INT8 (what DEEPX's compiler and ours write), 3, 2 and 1
-//! for 6-, 4- and 2-bit weights. A packed tile keeps the order of an INT8 tile (groups of 64 output
-//! channels, one row per input row) but stores each row of 64 lanes in 8 x width bytes, lane l at
-//! bits [l w, (l + 1) w), least significant bit first, signed two's complement. The weight fetch
-//! (words 131 and 216, both halves) shrinks to width / 8 of the INT8 length. Scales, biases and the
-//! input conversion do not change, and on a DX-M1 a packed graph's outputs equal those of the same
-//! values stored as INT8 (FORMAT.md section 3a).
+//! Bits 10:3 of the control words 125 (PE0) and 210 (PE1) of a command that fetches weights hold
+//! the weight width in bits: 8 for INT8 (what DEEPX's compiler and ours write), 7, 6, 5, 4 and 2
+//! for packed weights. For even widths this is the same as width / 2 in bits 4-7. A packed tile
+//! keeps the order of an INT8 tile (groups of 64 output channels, one row per input row) but
+//! stores each row of 64 lanes in 8 x width bytes, lane l at bits [l w, (l + 1) w), least
+//! significant bit first, signed two's complement. The weight fetch (words 131 and 216, both
+//! halves) shrinks to width / 8 of the INT8 length. Scales, biases and the input conversion do not
+//! change, and on a DX-M1 a packed graph's outputs equal those of the same values stored as INT8
+//! (FORMAT.md section 3a). Widths 7 and 5 decode bit-exact on silicon in the same layout; widths 3
+//! and 1 do not (wrong outputs), so they are refused.
 //!
 //! [`pack`] rewrites a command stream and its weight section, [`unpack`] restores the INT8 form.
 //! Both reproduce our earlier Python packer, whose outputs are kept in `tests/fixtures/pack`.
@@ -43,23 +45,29 @@ const SLOTS: [Slot; 2] =
 pub const WIDTH_WORDS: [usize; 2] = [125, 210];
 
 /// Weight widths the device decodes.
-pub const WIDTHS: [u8; 4] = [2, 4, 6, 8];
+pub const WIDTHS: [u8; 6] = [2, 4, 5, 6, 7, 8];
 
-/// The width field (bits 4-7) of a control word.
+/// Widths [`Width::Auto`] picks from: the even widths, so automatic packing gives the same graphs
+/// as before odd widths were supported. Name 5 or 7 explicitly to get them.
+pub const AUTO_WIDTHS: [u8; 4] = [2, 4, 6, 8];
+
+/// Bits of the width field (10:3) in a control word.
+const WIDTH_MASK: u32 = 0xFF << 3;
+
+/// The width field (bits 10:3) of a control word: the weight width in bits, 0 on a command that
+/// fetches no weights.
 pub fn width_field(ctrl: u32) -> u32 {
-    (ctrl >> 4) & 0xF
+    (ctrl & WIDTH_MASK) >> 3
 }
 
-/// The weight width a control word declares: fields 1 to 4 are 2, 4, 6 and 8 bits.
+/// The weight width a control word declares, if the device decodes it.
 pub fn width(ctrl: u32) -> Option<u8> {
-    match width_field(ctrl) {
-        f @ 1..=4 => Some(2 * f as u8),
-        _ => None,
-    }
+    let f = width_field(ctrl);
+    WIDTHS.into_iter().find(|&b| u32::from(b) == f)
 }
 
 fn with_width(ctrl: u32, bits: u8) -> u32 {
-    (ctrl & !0xF0) | (u32::from(bits / 2) << 4)
+    (ctrl & !WIDTH_MASK) | (u32::from(bits) << 3)
 }
 
 /// The signed grid of a width: [-2^(w-1), 2^(w-1) - 1].
@@ -74,22 +82,32 @@ pub fn bits_needed(v: &[i8]) -> u8 {
 
 fn required_bits(values: impl Iterator<Item = i8>) -> u8 {
     let (lo, hi) = values.fold((0i8, 0i8), |(lo, hi), x| (lo.min(x), hi.max(x)));
-    [2, 4, 6].into_iter().find(|&b| lo >= grid(b).0 && hi <= grid(b).1).unwrap_or(8)
+    [2, 4, 5, 6, 7].into_iter().find(|&b| lo >= grid(b).0 && hi <= grid(b).1).unwrap_or(8)
 }
 
 fn check_width(bits: u8) -> Result<(), TargetError> {
-    if WIDTHS.contains(&bits) { Ok(()) } else { Err(TargetError::Invalid(format!("weight width {bits} (2, 4, 6 or 8)"))) }
+    if WIDTHS.contains(&bits) { Ok(()) } else { Err(TargetError::Invalid(format!("weight width {bits} (2, 4, 5, 6, 7 or 8)"))) }
 }
 
 /// Rows of 64 INT8 lanes as packed rows of 8 x `bits` bytes, lane l at bits [l w, (l + 1) w),
 /// least significant bit first. Values outside the width's grid keep only their low bits.
 pub fn pack_rows(rows: &[i8], bits: u8) -> Vec<u8> {
-    assert!(matches!(bits, 2 | 4 | 6) && rows.len().is_multiple_of(LANES), "pack_rows: {} values at {bits} bits", rows.len());
+    assert!(matches!(bits, 2 | 4 | 5 | 6 | 7) && rows.len().is_multiple_of(LANES), "pack_rows: {} values at {bits} bits", rows.len());
     pack_codes(rows, bits, |v| v as u8)
 }
 
-// Four lanes always end on a byte boundary, including the W6 triplet.
+// Four lanes always end on a byte boundary at even widths, including the W6 triplet; at odd
+// widths eight lanes fill `bits` bytes.
 fn pack_codes<T: Copy>(rows: &[T], bits: u8, byte: impl Fn(T) -> u8) -> Vec<u8> {
+    if bits % 2 == 1 {
+        let mask = (1u64 << bits) - 1;
+        let mut out = Vec::with_capacity(rows.len() * usize::from(bits) / 8);
+        for group in rows.as_chunks::<8>().0 {
+            let word = group.iter().enumerate().fold(0u64, |acc, (l, &v)| acc | ((u64::from(byte(v)) & mask) << (l * usize::from(bits))));
+            out.extend_from_slice(&word.to_le_bytes()[..usize::from(bits)]);
+        }
+        return out;
+    }
     let groups = rows.as_chunks::<4>().0;
     let mut out = vec![0; groups.len() * usize::from(bits / 2)];
     match bits {
@@ -118,7 +136,7 @@ fn pack_codes<T: Copy>(rows: &[T], bits: u8, byte: impl Fn(T) -> u8) -> Vec<u8> 
 
 /// Inverse of [`pack_rows`]: signed values from packed rows.
 pub fn unpack_rows(packed: &[u8], bits: u8) -> Vec<i8> {
-    assert!(matches!(bits, 2 | 4 | 6), "unpack_rows: {bits} bits");
+    assert!(matches!(bits, 2 | 4 | 5 | 6 | 7), "unpack_rows: {bits} bits");
     let (mask, sign) = ((1u32 << bits) - 1, 1u32 << (bits - 1));
     let mut out = Vec::with_capacity(packed.len() * 8 / bits as usize);
     let (mut acc, mut have) = (0u32, 0u32);
@@ -426,7 +444,7 @@ pub fn pack_with_prefetch(
         // a packed tile must stay whole 64-byte units
         let fits = |b: u8| b == 8 || idx.iter().all(|&i| (ts[i].len / UNIT * b as usize).is_multiple_of(8));
         let b = match want {
-            Width::Auto => WIDTHS.into_iter().filter(|&b| b >= need).find(|&b| fits(b)).unwrap_or(8),
+            Width::Auto => AUTO_WIDTHS.into_iter().filter(|&b| b >= need).find(|&b| fits(b)).unwrap_or(8),
             Width::Bits(b) if b < need => return invalid(format!("command {c}: the weights need {need} bits, asked for {b}")),
             Width::Bits(b) if !fits(b) => return invalid(format!("command {c}: a {b}-bit tile would not fill whole 64-byte units")),
             Width::Bits(b) => b,
@@ -454,7 +472,7 @@ pub fn pack_with_prefetch(
             continue;
         }
         for w in WIDTH_WORDS {
-            if width_field(cmds[c].get(w)) == 4 {
+            if width(cmds[c].get(w)) == Some(8) {
                 let v = with_width(cmds[c].get(w), b);
                 cmds[c].set(w, v);
             }
@@ -506,7 +524,7 @@ pub fn unpack(cmds: &mut [Command], weight: &[u8]) -> Result<(Vec<u8>, usize), T
     done.dedup();
     for &c in &done {
         for w in WIDTH_WORDS {
-            if matches!(width_field(cmds[c].get(w)), 1..=3) {
+            if width(cmds[c].get(w)).is_some_and(|b| b != 8) {
                 let v = with_width(cmds[c].get(w), 8);
                 cmds[c].set(w, v);
             }
@@ -541,7 +559,7 @@ mod tests {
     #[test]
     fn pack_all_byte_values_in_each_lane() {
         let codes: Vec<i8> = (0..256).flat_map(|i| [i as i8, !(i as i8), (i + 17) as i8, (i + 65) as i8]).collect();
-        for bits in [2, 4, 6] {
+        for bits in [2, 4, 5, 6, 7] {
             let mut expected = vec![0u8; codes.len() * bits / 8];
             for (i, &v) in codes.iter().enumerate() {
                 for bit in 0..bits {
@@ -555,7 +573,7 @@ mod tests {
 
     #[test]
     fn rows_round_trip_and_lane_order() {
-        for b in [2u8, 4, 6] {
+        for b in [2u8, 4, 5, 6, 7] {
             let v = values(64 * 7, b, u64::from(b));
             let p = pack_rows(&v, b);
             assert_eq!(p.len(), 7 * 8 * b as usize);
@@ -577,7 +595,31 @@ mod tests {
         let mut row = [0i8; 64];
         row[..4].copy_from_slice(&[1, -1, -2, 0]);
         assert_eq!(pack_rows(&row, 2)[0], 0b00_10_11_01);
-        assert_eq!((bits_needed(&[1, -2]), bits_needed(&[7, -8]), bits_needed(&[31, -32]), bits_needed(&[-33])), (2, 4, 6, 8));
+        assert_eq!((bits_needed(&[1, -2]), bits_needed(&[7, -8]), bits_needed(&[31, -32]), bits_needed(&[-65])), (2, 4, 6, 8));
+        assert_eq!((bits_needed(&[15, -16]), bits_needed(&[-33]), bits_needed(&[63, -64]), bits_needed(&[64])), (5, 7, 7, 8));
+        // 5 bits: lane 1 spans bytes 0 and 1; 7 bits: lane 7 fills the top of byte 6
+        let mut row = [0i8; 64];
+        row[1] = -16;
+        let p = pack_rows(&row, 5);
+        assert_eq!((p[0], p[1]), (0x00, 0x02));
+        let mut row = [0i8; 64];
+        row[7] = -1;
+        let p = pack_rows(&row, 7);
+        assert_eq!((p[5], p[6], p[7]), (0x00, 0xFE, 0x00));
+    }
+
+    #[test]
+    fn width_field_is_bits_10_to_3() {
+        // the control words DX-COM and the w7-width kit wrote: INT8 0x41, W7 0x39, W6 0x31, W5 0x29, W4 0x21, W2 0x11
+        for (ctrl, bits) in [(0x41, 8), (0x39, 7), (0x31, 6), (0x29, 5), (0x21, 4), (0x11, 2)] {
+            assert_eq!(width(ctrl), Some(bits), "{ctrl:#x}");
+            assert_eq!(with_width(0x41, bits), ctrl);
+            assert_eq!(with_width(0x1845, bits), ctrl | 0x1804);
+        }
+        // 3 and 1 bits decode wrongly on silicon; 0 is a command without a fetch
+        for ctrl in [0x19, 0x09, 0x01, 0x81, 0x441] {
+            assert_eq!(width(ctrl), None, "{ctrl:#x}");
+        }
     }
 
     /// A linear layer of `n` outputs over `k` inputs built by the graph builder, its weights on
@@ -661,7 +703,7 @@ mod tests {
         assert_eq!(rep.commands.len(), fetching.iter().collect::<std::collections::BTreeSet<_>>().len() - 1);
         // too narrow a width is refused, as is an unknown one
         assert!(pack(&mut cmds.clone(), &weight, &Widths::all(Width::Bits(2)), true).is_err());
-        assert!(pack(&mut cmds.clone(), &weight, &Widths::all(Width::Bits(5)), true).is_err());
+        assert!(pack(&mut cmds.clone(), &weight, &Widths::all(Width::Bits(3)), true).is_err());
         // packing twice is refused
         let mut c = cmds.clone();
         let (out, _) = pack(&mut c, &weight, &Widths::all(Width::Auto), true).unwrap();

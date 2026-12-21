@@ -67,7 +67,8 @@ fn widths_from_json() {
     assert_eq!(w.default, Some(Width::Auto));
     assert_eq!(w.layers.get(&3), Some(&Width::Bits(6)));
     assert_eq!(w.commands.get(&12), Some(&Width::Bits(8)));
-    assert!(dxcc::widths_from_json(&serde_json::json!({"default": 5})).is_err());
+    assert!(dxcc::widths_from_json(&serde_json::json!({"default": 3})).is_err());
+    assert_eq!(dxcc::widths_from_json(&serde_json::json!({"default": 5})).unwrap(), Widths::all(Width::Bits(5)));
     assert!(dxcc::widths_from_json(&serde_json::json!({"bits": 4})).is_err());
     assert_eq!(dxcc::parse_widths("4").unwrap(), Widths::all(Width::Bits(4)));
     assert_eq!(dxcc::parse_widths("auto").unwrap(), Widths::all(Width::Auto));

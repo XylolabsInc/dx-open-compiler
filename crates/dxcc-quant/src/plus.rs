@@ -49,15 +49,17 @@ pub struct Grid {
 
 impl Grid {
     /// INT8 keeps [-127, 127] and the search over ratios 1 to 0.8 in 16 steps; the packed widths
-    /// use the full two's-complement range [-2^(b-1), 2^(b-1) - 1] with ratios down to 0.6 (6 bits)
-    /// or 0.45 (4 and 2 bits) in 32 steps, as tools/llm/wq.py does.
+    /// use the full two's-complement range [-2^(b-1), 2^(b-1) - 1] with ratios down to 0.7 (7 bits),
+    /// 0.6 (6 bits), 0.5 (5 bits) or 0.45 (4 and 2 bits) in 32 steps, as tools/llm/wq.py does.
     pub fn bits(bits: u8) -> Result<Grid, QuantError> {
         Ok(match bits {
             8 => Grid { lo: -127.0, hi: 127.0, ratio_lo: 0.80, steps: 16 },
+            7 => Grid { lo: -64.0, hi: 63.0, ratio_lo: 0.70, steps: 32 },
             6 => Grid { lo: -32.0, hi: 31.0, ratio_lo: 0.60, steps: 32 },
+            5 => Grid { lo: -16.0, hi: 15.0, ratio_lo: 0.50, steps: 32 },
             4 => Grid { lo: -8.0, hi: 7.0, ratio_lo: 0.45, steps: 32 },
             2 => Grid { lo: -2.0, hi: 1.0, ratio_lo: 0.45, steps: 32 },
-            _ => return Err(QuantError::Invalid(format!("weight width {bits} (2, 4, 6 or 8)"))),
+            _ => return Err(QuantError::Invalid(format!("weight width {bits} (2, 4, 5, 6, 7 or 8)"))),
         })
     }
 }
@@ -67,7 +69,7 @@ pub const INT8: Grid = Grid { lo: -127.0, hi: 127.0, ratio_lo: 0.80, steps: 16 }
 /// Options of [`quantize_group_with`]; the default is what [`quantize_group`] does.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupOptions {
-    /// weight width: 8, 6, 4 or 2
+    /// weight width: 8, 7, 6, 5, 4 or 2
     pub bits: u8,
     /// mean square of each input channel (unscaled inputs, length k), e.g. a llama.cpp imatrix
     pub importance: Option<Vec<f32>>,

@@ -281,11 +281,11 @@ impl GraphBuilder {
         self.fuse_add_rms = fuse;
     }
 
-    /// Weight width of the linear layers added from now on: 8 stores INT8, 6, 4 and 2 store
+    /// Weight width of the linear layers added from now on: 8 stores INT8, 7, 6, 5, 4 and 2 store
     /// packed weights (see [`m1a_pack`]), whose values must lie on that width's grid.
     pub fn weight_bits(&mut self, bits: u8) -> Result<(), TargetError> {
         if !m1a_pack::WIDTHS.contains(&bits) {
-            return Err(TargetError::Invalid(format!("weight width {bits} (2, 4, 6 or 8)")));
+            return Err(TargetError::Invalid(format!("weight width {bits} (2, 4, 5, 6, 7 or 8)")));
         }
         self.bits = bits;
         Ok(())

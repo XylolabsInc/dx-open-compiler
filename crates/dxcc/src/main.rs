@@ -99,9 +99,9 @@ enum Cmd {
         /// Compile S positions of one linear projection as [1,C,1,S] (1 to 128).
         #[arg(long, value_name = "S", value_parser = clap::value_parser!(u8).range(1..=128))]
         prefill_seq: Option<u8>,
-        /// With --plus: weight width 8, 6, 4 or 2. Below 8 the graphs are stored packed. Either
+        /// With --plus: weight width 8, 7, 6, 5, 4 or 2. Below 8 the graphs are stored packed. Either
         /// this, --importance or --quant-meta records the width in an xylo_ext quant section
-        #[arg(long, value_parser = ["8", "6", "4", "2"])]
+        #[arg(long, value_parser = ["8", "7", "6", "5", "4", "2"])]
         bits: Option<String>,
         /// With --plus: mean square input per channel (FP32 .npy, K values, e.g. from a llama.cpp
         /// imatrix via tools/llm/imatrix.py); weights the row-step search and the GPTQ Hessian
@@ -229,7 +229,7 @@ enum Cmd {
         /// With --rows: FFN channels per chunk (the scratch holds one chunk's rows)
         #[arg(long, default_value_t = 512)]
         chunk: usize,
-        /// Weight widths of the gate/up and down projections: W or W1,W2 with 8 (INT8) or 6, 4, 2
+        /// Weight widths of the gate/up and down projections: W or W1,W2 with 8 (INT8) or 7, 6, 5, 4, 2
         /// (packed; q13 and q2 must lie on that width's grid)
         #[arg(long)]
         bits: Option<String>,
@@ -412,18 +412,18 @@ enum Cmd {
         /// Stop after a stage and output it (in-proj, combined, conv, product, planes)
         #[arg(long)]
         until: Option<String>,
-        /// Weight widths of in_proj and out_proj: W or W1,W2 with 8 (INT8) or 6, 4, 2 (packed)
+        /// Weight widths of in_proj and out_proj: W or W1,W2 with 8 (INT8) or 7, 6, 5, 4, 2 (packed)
         #[arg(long)]
         bits: Option<String>,
         /// Opt in to Wave 1-3 compact input plane split (-2 cmds). Default false preserves main byte-for-byte.
         #[arg(long)]
         compact_ops: bool,
     },
-    /// Store a file's weights packed at 2, 4 or 6 bits (DX-M1), or with --unpack as INT8 again
+    /// Store a file's weights packed at 2, 4, 5, 6 or 7 bits (DX-M1), or with --unpack as INT8 again
     Pack {
         input: PathBuf,
         output: PathBuf,
-        /// auto (per command the narrowest width that holds its values), one width (2, 4, 6, 8)
+        /// auto (per command the narrowest even width that holds its values), one width (2, 4, 5, 6, 7, 8)
         /// for every command, or a JSON file {"default": W, "layers": {"<layer>": W},
         /// "commands": {"<index>": W}} (W a width or "auto"; unnamed commands stay INT8 without
         /// "default")

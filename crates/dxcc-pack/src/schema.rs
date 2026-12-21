@@ -16,7 +16,9 @@ pub const DXPACK_MANIFEST_VERSION: u32 = 1;
 pub enum WeightBits {
     W2,
     W4,
+    W5,
     W6,
+    W7,
     W8,
 }
 
@@ -25,7 +27,9 @@ impl WeightBits {
         match self {
             WeightBits::W2 => 2,
             WeightBits::W4 => 4,
+            WeightBits::W5 => 5,
             WeightBits::W6 => 6,
+            WeightBits::W7 => 7,
             WeightBits::W8 => 8,
         }
     }
@@ -34,7 +38,9 @@ impl WeightBits {
         match bits {
             2 => Some(WeightBits::W2),
             4 => Some(WeightBits::W4),
+            5 => Some(WeightBits::W5),
             6 => Some(WeightBits::W6),
+            7 => Some(WeightBits::W7),
             8 => Some(WeightBits::W8),
             _ => None,
         }
