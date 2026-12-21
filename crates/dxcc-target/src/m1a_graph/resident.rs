@@ -177,6 +177,14 @@ fn repeat_mul(g: &mut GraphBuilder, x: Tensor, row: Tensor, out: Tensor) {
 // Replicate a lane permutation by applying 16 one-hot rows and reducing.
 // No dependence on a maximum-mode encoding or a particular sum tree.
 fn permute(g: &mut GraphBuilder, x: Tensor, bit: usize, out: Tensor) {
+    let l = permute_load(g, x, bit);
+    times(g, l, 4, 1, 256, 16, false);
+    reduce(g, l, 6, 1, 16, 16);
+    g.store_after(&out, l, false);
+}
+
+// One 16-float row into bank 1 and the 16 one-hot rows into bank 4.
+fn permute_load(g: &mut GraphBuilder, x: Tensor, bit: usize) -> u32 {
     let l = prefetch(g, x, None);
     let mask: Vec<f32> = (0..256).map(|i| if (i / 16) ^ bit == i % 16 { 1. } else { 0. }).collect();
     let at = g.constant(&mask);
@@ -186,9 +194,7 @@ fn permute(g: &mut GraphBuilder, x: Tensor, bit: usize, out: Tensor) {
     c.set_halves(131, 16, 16);
     c.set(132, at);
     c.set(133, sram(4));
-    times(g, l, 4, 1, 256, 16, false);
-    reduce(g, l, 6, 1, 16, 16);
-    g.store_after(&out, l, false);
+    l
 }
 
 // The segment taken by an input exactly on a breakpoint is not measured on
@@ -263,6 +269,11 @@ fn maximum(g: &mut GraphBuilder, mut x: Tensor) -> Result<Tensor> {
 fn inverse(g: &mut GraphBuilder, x: Tensor) -> Result<Tensor> {
     let tmp = g.alloc_f32(64)?;
     let inv = part(tmp, 0, 16);
+    inverse_into(g, x, inv);
+    Ok(inv)
+}
+
+fn inverse_into(g: &mut GraphBuilder, x: Tensor, inv: Tensor) {
     let l = prefetch(g, x, None);
     g.push(GraphBuilder::sram_op(0x80, 1, 1, NO_EVENT, 2), l);
     rsqrt::emit(g, l);
@@ -274,7 +285,6 @@ fn inverse(g: &mut GraphBuilder, x: Tensor) -> Result<Tensor> {
     step.set_f32(18, 2.);
     g.push(step, l);
     g.store_after(&inv, l, false);
-    Ok(inv)
 }
 
 fn magnitude() -> Pwl {
@@ -576,9 +586,208 @@ pub fn winner(vocab: usize) -> Result<NpuGraph> {
     finish(g)
 }
 
+/// Silicon canaries for the SRAM vector forms of `attention`, in run order.
+/// Each graph adds one form to forms already run on silicon or validated
+/// by an earlier canary, at the field values `attention` uses:
+/// f6 bank-6 store, f9 main-only prefetch, f2 dual load, f3 cyclic repeat,
+/// f4 period broadcast, f5 multi-row reduce, f7 reduce from bank 1 into
+/// bank 6, f8 reciprocal chain, e16k elementwise add over 16,384 floats.
+pub const CANARIES: [&str; 9] = ["f6", "f9", "f2", "f3", "f4", "f5", "f7", "f8", "e16k"];
+
+const HEAD: usize = 128;
+const TILE: usize = HEAD * 16;
+
+// Copy `len` input channels into scratch with a validated elementwise
+// command. Rows shorter than 64 channels use the start of a 64-wide copy.
+fn take(g: &mut GraphBuilder, x: Tensor, from: usize, len: usize) -> Result<Tensor> {
+    let n = len.next_multiple_of(64);
+    let t = g.alloc_f32(n)?;
+    g.scale(x.slice(from, n), 1., t)?;
+    Ok(part(t, 0, len))
+}
+
+// Square bank 1 into bank 6, as the RMSNorm graphs do.
+fn square(g: &mut GraphBuilder, layer: u32, x: Tensor) {
+    g.push(GraphBuilder::sram_op(0xa0, x.units(), 1, NO_EVENT, 6), layer);
+}
+
+pub fn canary(form: &str) -> Result<NpuGraph> {
+    match form {
+        // [x 2048] -> [x^2, x^2[..256], x^2[..16], x[16..64]]
+        "f6" => {
+            let mut g = GraphBuilder::new(TILE + 320);
+            let x = g.input_f32(TILE)?;
+            let y = g.output();
+            g.scale(x.slice(0, 64), 1., y.slice(TILE + 256, 64))?;
+            let t = take(&mut g, x, 0, TILE)?;
+            let l = g.prefetch_vec(t, &[1.; TILE], t, 1)?;
+            square(&mut g, l, t);
+            save(&mut g, l, 6, y.slice(0, TILE));
+            save(&mut g, l, 6, y.slice(TILE, 256));
+            save(&mut g, l, 6, part(y, TILE + 256, 16));
+            finish(g)
+        }
+        // [s 256, r 64] -> [s^2, r[..16]^2, r[16..64]]
+        "f9" => {
+            let mut g = GraphBuilder::new(320);
+            let x = g.input_f32(320)?;
+            let y = g.output();
+            g.scale(x.slice(256, 64), 1., y.slice(256, 64))?;
+            let s = take(&mut g, x, 0, 256)?;
+            let r = take(&mut g, x, 256, 16)?;
+            for (a, at) in [(s, 0), (r, 256)] {
+                let l = prefetch(&mut g, a, None);
+                square(&mut g, l, a);
+                save(&mut g, l, 6, part(y, at, a.ch));
+            }
+            finish(g)
+        }
+        // [K 2048, V 2048, q 128, p 64, z 256, s 64] ->
+        // [K^2, K^2[..128] q, V^2, V^2[..16] p, z^2, z^2[..16] s], gaps keep input rows
+        "f2" => {
+            let mut g = GraphBuilder::new(4608);
+            let x = g.input_f32(4608)?;
+            let y = g.output();
+            g.scale(x.slice(4096 + 128, 64), 1., y.slice(TILE + 128 + TILE, 64))?;
+            g.scale(x.slice(4096 + 128 + 64 + 256, 64), 1., y.slice(4608 - 64, 64))?;
+            let q = take(&mut g, x, 4096, HEAD)?;
+            let p = take(&mut g, x, 4096 + 128, 16)?;
+            let z = take(&mut g, x, 4096 + 192, 256)?;
+            let s = take(&mut g, x, 4096 + 448, 16)?;
+            let cases = [(x.slice(0, TILE), q, 0), (x.slice(TILE, TILE), p, TILE + 128), (z, s, 2 * TILE + 192)];
+            for (a, b, at) in cases {
+                let l = prefetch(&mut g, a, Some(b));
+                square(&mut g, l, a);
+                save(&mut g, l, 6, part(y, at, a.ch));
+                g.mul_prefetched(part(y, at + a.ch, b.ch), l);
+            }
+            finish(g)
+        }
+        // [K 2048, q 128, x 64, ones 256, peak 64] ->
+        // [K q (q repeated per row), one-hot(bit 1) * x repeated, ones * peak repeated]
+        "f3" => {
+            let mut g = GraphBuilder::new(TILE + 512);
+            let x = g.input_f32(TILE + 512)?;
+            let y = g.output();
+            let q = take(&mut g, x, TILE, HEAD)?;
+            let r = take(&mut g, x, TILE + 128, 16)?;
+            let ones = take(&mut g, x, TILE + 192, 256)?;
+            let peak = take(&mut g, x, TILE + 448, 16)?;
+            let l = prefetch(&mut g, x.slice(0, TILE), Some(q));
+            times(&mut g, l, 1, 4, TILE, HEAD, false);
+            save(&mut g, l, 6, y.slice(0, TILE));
+            let l = permute_load(&mut g, r, 1);
+            times(&mut g, l, 4, 1, 256, 16, false);
+            save(&mut g, l, 6, y.slice(TILE, 256));
+            repeat_mul(&mut g, ones, peak, y.slice(TILE + 256, 256));
+            finish(g)
+        }
+        // [V 2048, p 64, s 256, inv 64] -> [V row i * p[i], s * inv]
+        "f4" => {
+            let mut g = GraphBuilder::new(TILE + 256);
+            let x = g.input_f32(TILE + 384)?;
+            let y = g.output();
+            let p = take(&mut g, x, TILE, 16)?;
+            let s = take(&mut g, x, TILE + 64, 256)?;
+            let inv = take(&mut g, x, TILE + 320, 16)?;
+            let l = prefetch(&mut g, x.slice(0, TILE), Some(p));
+            times(&mut g, l, 1, 4, TILE, HEAD, true);
+            save(&mut g, l, 6, y.slice(0, TILE));
+            let l = prefetch(&mut g, s, Some(inv));
+            times(&mut g, l, 1, 4, 256, 256, true);
+            save(&mut g, l, 6, y.slice(TILE, 256));
+            finish(g)
+        }
+        // [K 2048, q 128, x 64] -> [K q (16 dot products), x permuted by bits 1, 2, 4, 8, x[16..64]]
+        "f5" => {
+            let mut g = GraphBuilder::new(128);
+            let x = g.input_f32(TILE + 192)?;
+            let y = g.output();
+            g.scale(x.slice(TILE + 128, 64), 1., y.slice(64, 64))?;
+            let q = take(&mut g, x, TILE, HEAD)?;
+            let r = take(&mut g, x, TILE + 128, 16)?;
+            let l = prefetch(&mut g, x.slice(0, TILE), Some(q));
+            times(&mut g, l, 1, 4, TILE, HEAD, false);
+            reduce(&mut g, l, 6, 1, HEAD, 16);
+            g.store_after(&part(y, 0, 16), l, false);
+            for (i, bit) in [1, 2, 4, 8].into_iter().enumerate() {
+                permute(&mut g, r, bit, part(y, 16 * (i + 1), 16));
+            }
+            finish(g)
+        }
+        // [s 256] -> [sum(s), s[16..64]]
+        "f7" => {
+            let mut g = GraphBuilder::new(64);
+            let x = g.input_f32(256)?;
+            let y = g.output();
+            g.scale(x.slice(0, 64), 1., y)?;
+            let s = take(&mut g, x, 0, 256)?;
+            let l = prefetch(&mut g, s, None);
+            reduce(&mut g, l, 1, 6, 256, 1);
+            save(&mut g, l, 6, part(y, 0, 16));
+            finish(g)
+        }
+        // [x 64] -> [1/x[..16], x[16..64]], x[..16] positive
+        "f8" => {
+            let mut g = GraphBuilder::new(64);
+            let x = g.input_f32(64)?;
+            let y = g.output();
+            g.scale(x, 1., y)?;
+            let r = take(&mut g, x, 0, 16)?;
+            inverse_into(&mut g, r, part(y, 0, 16));
+            finish(g)
+        }
+        // [a 16384, b 16384] -> a + b, both operands in scratch as in the PV tree
+        "e16k" => {
+            const N: usize = 16384;
+            let mut g = GraphBuilder::new(N);
+            let x = g.input_f32(2 * N)?;
+            let a = take(&mut g, x, 0, N)?;
+            let b = take(&mut g, x, N, N)?;
+            let y = g.output();
+            g.binary(Add, a, b, y)?;
+            finish(g)
+        }
+        _ => unsupported(format!("resident canary {form}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Every attention command other than a DRAM-loading elementwise command
+    // or a bank-1 store (forms with silicon precedent) must occur in a canary
+    // with the same words, apart from DRAM addresses, the index and checksum.
+    #[test]
+    fn canaries_cover_every_attention_vector_form() {
+        let key = |c: &Command| {
+            let mut w = c.words;
+            for i in [2, 128, 132, 136, 141, 221, dxcc_command::CHECKSUM_WORD] {
+                w[i] = 0;
+            }
+            w
+        };
+        let mut seen = std::collections::HashSet::new();
+        for form in CANARIES {
+            for c in dxcc_command::decode(&canary(form).unwrap().rmap).unwrap() {
+                seen.insert(key(&c));
+            }
+        }
+        for ctx in [256] {
+            let cmds = dxcc_command::decode(&attention(ctx).unwrap().rmap).unwrap();
+            let mut checked = 0;
+            for (i, c) in cmds.iter().enumerate() {
+                let elementwise = c.get(0) == CLS_ELEMENTWISE && c.get(134) != 0;
+                let plain_store = c.get(0) == CLS_STORE && c.get(143) == sram(1);
+                if !elementwise && !plain_store {
+                    assert!(seen.contains(&key(c)), "attention command {i} has no canary: {c:?}");
+                    checked += 1;
+                }
+            }
+            assert!(checked > 100, "{checked}");
+        }
+    }
 
     #[test]
     fn zero_difference_stays_nonnegative_under_either_boundary_rule() {

@@ -68,3 +68,14 @@ pub fn emit(pack: &Path, ctx: usize, draws: usize, seed: u64, out: &Path) -> Res
     fs::write(out.join("resident.txt"), format!("QWEN3-R1 {ctx} {dims}"))?;
     Ok(())
 }
+
+/// One `canary-<form>.dxnn` per entry of `CANARIES`, in run order (ORDER.txt).
+pub fn canaries(out: &Path) -> Result<()> {
+    fs::create_dir_all(out)?;
+    for form in r::CANARIES {
+        let name = format!("canary-{form}");
+        super::graphs::write_decoder(&name, r::canary(form)?, &out.join(format!("{name}.dxnn")), "own").with_context(|| name.clone())?;
+    }
+    fs::write(out.join("ORDER.txt"), r::CANARIES.map(|f| format!("canary-{f}\n")).concat())?;
+    Ok(())
+}

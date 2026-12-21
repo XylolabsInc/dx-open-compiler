@@ -268,6 +268,11 @@ enum Cmd {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Emit one silicon canary graph per SRAM vector form of the resident attention graph.
+    ResidentCanaries {
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Normalize one FP32 vector in SRAM. Gamma defaults to all ones. (No per-graph parity record.)
     Rmsnorm {
         /// Channels, a multiple of 64 up to 32768
@@ -1002,6 +1007,7 @@ fn main() -> Result<()> {
         }
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
         Cmd::Resident { pack, context, draws, seed, output } => resident::emit(&pack, context, draws, seed, &output)?,
+        Cmd::ResidentCanaries { output } => resident::canaries(&output)?,
         Cmd::Rmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
             let g = graphs::rmsnorm(d, eps, gamma.as_deref(), fast_rsqrt)?;
             graphs::write_decoder("rmsnorm", g, &output, &profile)?;
