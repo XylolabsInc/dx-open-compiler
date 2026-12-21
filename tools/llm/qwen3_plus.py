@@ -11,6 +11,10 @@
           llama.cpp importance matrix (GGUF or legacy .dat) for the weight quantizer; either writes
           pack/quant.json and an xylo_ext quant section in every graph. --imatrix-out writes the
           calibration inputs' importance matrix (llama.cpp GGUF) as captured during the build.
+          --rotate (experimental) picks a rotation per group (block Walsh-Hadamard of 64 to 4096
+          channels with optional sign flips, or none) by the rounded output error, compiles the
+          rotated weights and records block and signs in pack/quant.json (version 2). The runtime
+          must rotate each group's input the same way; dx-open-runtime main refuses such packs.
   ids     writes the same evaluation sequences as ids files for `dx_open_llm --trace`.
   score   KL and top-1 against FP32 for logits traced on a module (<stem>.logits.f32 files).
 
@@ -283,6 +287,77 @@ def bits_map(spec, layers):
     return out
 
 
+# ------------------------------------------------------------------------------- rotation (experimental)
+INV_UNIT, OFF_UNIT = 127.498046875, -0.5019378662109375
+GRIDS = {8: (-127, 127), 6: (-32, 31), 4: (-8, 7), 2: (-2, 1)}
+
+
+def hadamard(n):
+    h = torch.ones(1, 1, dtype=torch.float64)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return (h / math.sqrt(n)).float()
+
+
+class Rotation:
+    """x -> blockdiag(H_b)(x * signs): orthonormal Walsh-Hadamard blocks in Sylvester order."""
+
+    def __init__(self, k, block, signs=None):
+        self.k, self.block = k, block
+        self.signs = None if signs is None else np.asarray(signs, bool)
+        self.h = hadamard(block)
+        self.flip = None if signs is None else torch.from_numpy(np.where(self.signs, -1.0, 1.0).astype(np.float32))
+
+    def __call__(self, x):
+        shp = x.shape
+        x = x.reshape(-1, self.k).float()
+        if self.flip is not None:
+            x = x * self.flip
+        return (x.reshape(-1, self.k // self.block, self.block) @ self.h).reshape(shp)
+
+    def to_json(self):
+        signs = None if self.signs is None else np.packbits(self.signs, bitorder="little").tobytes().hex()
+        return {"block": self.block, "signs": signs}
+
+
+class Rotated:
+    def __init__(self, npu, rot):
+        self.npu, self.rot = npu, rot
+
+    def __call__(self, x):
+        return self.npu(self.rot(x))
+
+
+def rotation_error(x, w, y, bits):
+    """Squared output error of per-row absmax rounding on the width's grid, inputs through the device conversion."""
+    lo, hi = GRIDS[bits]
+    gain = x.abs().amax(1, keepdim=True).clamp_min(1e-8)
+    q = torch.clamp(torch.round(r15(r15(t15((x / gain).contiguous()) * INV_UNIT) + OFF_UNIT)), -128, 127)
+    xq = (q - OFF_UNIT) / INV_UNIT
+    s = w.abs().amax(1).clamp_min(1e-12) / hi
+    wq = torch.clamp(torch.round(w / s[:, None]), lo, hi) * s[:, None]
+    return (((xq @ wq.t()) * gain - y) ** 2).sum().item()
+
+
+def search_rotation(x, w, bits, seeds=3, tokens=2048, rows=8192):
+    """The rotation (or None) with the least rounded output error over block sizes and sign draws."""
+    k = w.shape[1]
+    xs = x[torch.linspace(0, x.shape[0] - 1, min(tokens, x.shape[0])).long()].float()
+    ws = w[torch.linspace(0, w.shape[0] - 1, min(rows, w.shape[0])).long()].float() if w.shape[0] > rows else w.float()
+    y = xs @ ws.t()
+    best = (rotation_error(xs, ws, y, bits), None)
+    top = k & (-k)
+    blocks = [b for b in (64, 128, 256, 512, 1024, 2048, 4096) if b <= top and k % b == 0]
+    for b in blocks:
+        for seed in [None] + list(range(seeds)):
+            signs = None if seed is None else np.random.default_rng(1000 + seed).integers(0, 2, k).astype(bool)
+            r = Rotation(k, b, signs)
+            e = rotation_error(r(xs), r(ws), y, bits)
+            if e < best[0]:
+                best = (e, r)
+    return best[1]
+
+
 def imatrix_module():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import imatrix
@@ -306,9 +381,11 @@ def compile_group(a, name, w, x, split=None):
         d.mkdir(parents=True, exist_ok=True)
     js, prefix = scales / f"{name}.json", tensors / name
     first = graphs / (f"{name}00.dxnn" if split else f"{name}.dxnn")
-    # a rerun reuses a group only if it was built with the same width and importance matrix
-    key = None if (a.widths is None and a.im is None) else json.dumps(
-        {"bits": a.widths[name] if a.widths else 8, "imatrix": a.im.sha256 if a.im is not None else None})
+    # a rerun reuses a group only if it was built with the same width, importance matrix and rotation
+    rot = a.rotations.get(name) if a.rotate else None
+    key = None if (a.widths is None and a.im is None and not a.rotate) else json.dumps(
+        {"bits": a.widths[name] if a.widths else 8, "imatrix": a.im.sha256 if a.im is not None else None,
+         **({"rotation": rot.to_json() if rot else None} if a.rotate else {})})
     stamp = scales / f"{name}.quant"
     stale = key is not None and (not stamp.exists() or stamp.read_text() != key)
     if stale or not (js.exists() and first.exists() and Path(f"{prefix}.B.f32").exists()):
@@ -338,9 +415,21 @@ def compile_group(a, name, w, x, split=None):
     return Npu(str(prefix), json.loads(js.read_text()))
 
 
+def compile_rotated(a, name, w, x, split=None):
+    """compile_group, after choosing and applying this group's rotation when --rotate is set."""
+    if not a.rotate:
+        return compile_group(a, name, w, x, split)
+    bits = a.widths[name] if a.widths else 8
+    rot = search_rotation(x, w, bits)
+    a.rotations[name] = rot
+    if rot is None:
+        return compile_group(a, name, w, x, split)
+    return Rotated(compile_group(a, name, rot(w), rot(x), split), rot)
+
+
 def quant_args(a, name, k, tmp):
     """--bits / --importance / --quant-meta for one group; none for a default build."""
-    if a.widths is None and a.im is None:
+    if a.widths is None and a.im is None and not a.rotate:
         return []
     args = ["--bits", str(a.widths[name] if a.widths else 8)]
     meta = {"calibration": calibration_note(a)}
@@ -394,7 +483,7 @@ def write_pack(a, m):
     np.asarray(sc("head"), "<f4").tofile(out / "head_scale.f32")
     m.embed.half().numpy().tofile(out / "embed_head.f16")
     torch.cat([m.cos, m.sin], 1).numpy().astype("<f4").tofile(out / "rotary.f32")
-    if a.widths is not None or a.im is not None:
+    if a.widths is not None or a.im is not None or a.rotate:
         write_quant_json(a, m, out)
 
 
@@ -412,6 +501,10 @@ def write_quant_json(a, m, out):
           "weight_bytes": nbytes, "calibration": calibration_note(a)}
     if a.im is not None:
         js["imatrix"] = a.im.ref()
+    if a.rotate:
+        # version 2: a runtime that cannot rotate the inputs must refuse the pack
+        js["version"] = 2
+        js["rotations"] = {n: r.to_json() for n, r in a.rotations.items() if r is not None}
     (out / "quant.json").write_text(json.dumps(js, indent=1) + "\n")
 
 
@@ -423,6 +516,9 @@ def build(a):
     m = Qwen3(a.model)
     a.widths = bits_map(a.bits_map, m.L)
     a.imx, a.im = load_imatrix(a.imatrix) if a.imatrix else (None, None)
+    if a.rotate and a.im is not None:
+        raise SystemExit("--rotate with --imatrix: the importance of rotated inputs is not a diagonal; use one of them")
+    a.rotations = {}
     if a.imatrix_out:
         a.imx = a.imx or imatrix_module()
         a.collected = a.imx.Imatrix()
@@ -436,7 +532,7 @@ def build(a):
         for g in ("qkv", "o", "mlp_in", "mlp_out"):
             x = m.layer_parts(i, hidden, seqs, n, until=g)
             collect_importance(a, f"l{i:02}_{g}", x)
-            m.npu[f"l{i:02}_{g}"] = compile_group(a, f"l{i:02}_{g}", lay[g], x)
+            m.npu[f"l{i:02}_{g}"] = compile_rotated(a, f"l{i:02}_{g}", lay[g], x)
             del x
         hidden = m.layer_parts(i, hidden, seqs, n)
         print(f"layer {i} done at {time.time() - t0:.0f}s", flush=True)
@@ -444,7 +540,7 @@ def build(a):
         return
     xf = m.rms(hidden, m.final_norm)
     collect_importance(a, "head", xf)
-    m.npu["head"] = compile_group(a, "head", m.head_w, xf, split=SHARD)
+    m.npu["head"] = compile_rotated(a, "head", m.head_w, xf, split=SHARD)
     write_pack(a, m)
     if a.imatrix_out:
         a.collected.datasets = [Path(a.wiki_train).name]
@@ -513,6 +609,7 @@ def main():
     p.add_argument("--bits-map", help="build: weight width per group (JSON file or glob=width list, e.g. '*=6,head=8')")
     p.add_argument("--imatrix", help="build: llama.cpp importance matrix (GGUF or legacy .dat) for the weight quantizer")
     p.add_argument("--imatrix-out", help="build: write the calibration inputs' importance matrix here (.gguf or .dat)")
+    p.add_argument("--rotate", action="store_true", help="build (experimental): searched block-Hadamard input rotation per group")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--ids", help="score: directory with the ids files")
     p.add_argument("--logits", help="score: directory with <stem>.logits.f32")
