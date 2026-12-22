@@ -1173,6 +1173,17 @@ fn refuses_vector_forms_without_a_recording() {
     assert!(refused(&norm, &sram(0xa0), 17, two).contains("a square takes no factors"));
     assert!(refused(&norm, &sram(0x1080), 71, 0).contains("expected 0x1"));
 
+    // A broadcast over 4,096 values, whose length in units overflows its field.
+    let mut commands = dxcc_command::decode(norm.section(RMAP).unwrap()).unwrap();
+    let broadcast = commands.iter_mut().find(|c| c.get(75) != 0).unwrap();
+    for (word, value) in [(116, 256), (85, 256 << 16), (75, 0x100_1000)] {
+        broadcast.set(word, value);
+    }
+    let mut file = norm.clone();
+    file.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut commands, true));
+    let error = Graph::from_dxnn(&file).err().expect("the overflowed broadcast is accepted");
+    assert!(matches!(&error, Error::Command { word: 75, reason, .. } if reason == "invalid broadcast"), "{error}");
+
     let wide = norm_graph(&[1.0; 2624]);
     assert!(Graph::from_dxnn(&wide).err().unwrap().to_string().contains("no recording covers a sum"));
 

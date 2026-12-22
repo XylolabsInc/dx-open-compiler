@@ -297,7 +297,7 @@ enum Cmd {
     },
     /// Normalize one FP32 vector in SRAM. Gamma defaults to all ones. (No per-graph parity record.)
     Rmsnorm {
-        /// Channels, a multiple of 64 up to 32768
+        /// Channels, a multiple of 64 up to 4032
         #[arg(long)]
         d: usize,
         #[arg(long, default_value_t = 1e-6)]

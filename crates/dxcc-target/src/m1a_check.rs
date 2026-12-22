@@ -105,7 +105,8 @@ fn sram_alu(c: &Command, pe: usize) -> bool {
         return false;
     }
     if c.get(1) == 0x4080_2000 {
-        let width = w(121) & 0xfff;
+        // The row length in units has 8 bits, so a row has at most 255 x 16 values.
+        let width = w(121) & 0xff;
         let rows = w(122) & 0xffff;
         return c.get(13) == 0
             && w(92) == 0x8001_000a
@@ -127,7 +128,10 @@ fn sram_alu(c: &Command, pe: usize) -> bool {
     let rhs_shape = match (c.get(75), w(87)) {
         (0, 0) => w(88) == 0 && w(89) == 0,
         (0, 1) => w(88) & 0xffff == 0 && w(89) & 0xffff == 0 && (w(88) >> 16) * (w(89) >> 16) == u,
-        (_, 0) => broadcast > 0 && u.is_multiple_of(broadcast) && c.get(75) == (1 << 24) | (broadcast << 16) | (broadcast * 16),
+        // Like the length in word 121, this one has 8 bits.
+        (_, 0) => {
+            (1..=0xff).contains(&broadcast) && u.is_multiple_of(broadcast) && c.get(75) == (1 << 24) | (broadcast << 16) | (broadcast * 16)
+        }
         _ => false,
     };
     if !rhs_shape {

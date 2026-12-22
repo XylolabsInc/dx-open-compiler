@@ -788,7 +788,8 @@ impl Words<'_> {
                     row = self.low(75);
                     self.ensure(
                         75,
-                        row != 0 && row.is_multiple_of(16) && count.is_multiple_of(row) && count / row <= 16,
+                        // The length in units has 8 bits.
+                        (1..=0xff).contains(&(row / 16)) && row.is_multiple_of(16) && count.is_multiple_of(row) && count / row <= 16,
                         "invalid broadcast",
                     )?;
                     self.expect(75, (1 << 24) | ((row / 16) << 16) | row)?;
@@ -1577,7 +1578,7 @@ pub(crate) fn decode(index: usize, cmd: &Command, limits: Limits) -> Result<Step
             step.stores.extend(w.store(139 + b, output_kind)?);
         }
         // Whether the card reads a store's source before the same command overwrites it is not recorded.
-        // No recorded or published graph does that.
+        // No recording does that, and no published command that the simulator accepts.
         let written = [step.writes(), rgb_areas(&step.compute)].concat();
         for store in &step.stores {
             let apart = written.iter().all(|&(at, len)| store.sram + store.total() <= at || at + len <= store.sram);

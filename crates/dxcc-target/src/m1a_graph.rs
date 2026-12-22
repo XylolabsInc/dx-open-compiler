@@ -236,6 +236,8 @@ pub const ELEMENTWISE_CHUNK: usize = m1a::BANK_UNITS as usize * m1a::UNIT / 4;
 /// Values one quantizer or dequantizer takes: these commands carry the channel count in 16-bit
 /// halves, and a count of 32768 gave wrong results on a DX-M1.
 pub const QUANT_CHUNK: usize = ELEMENTWISE_CHUNK / 2;
+/// Longest row of 64-channel blocks whose length in 16-value units fits the 8-bit field of a row sum.
+pub const MAX_SUM_WIDTH: usize = 4032;
 
 /// Ranges (start, length) of at most `step` values covering `total`.
 fn chunks_of(total: usize, step: usize) -> impl Iterator<Item = (usize, usize)> {
@@ -1046,9 +1048,18 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// The commands that sum a row and broadcast its result hold the row length in 8-bit fields.
+    fn check_sum_width(channels: usize) -> Result<(), TargetError> {
+        if channels > MAX_SUM_WIDTH {
+            return unsupported(format!("RMSNorm over {channels} values, at most {MAX_SUM_WIDTH} fit in one command"));
+        }
+        Ok(())
+    }
+
     /// One-row RMSNorm. Bank 1 retains x and bank 4 retains gamma until
     /// the mean square and reciprocal square root are complete.
     pub fn rmsnorm(&mut self, x: Tensor, gamma: &[f32], eps: f32, out: Tensor) -> Result<(), TargetError> {
+        Self::check_sum_width(x.ch)?;
         if !eps.is_finite() || eps <= 0. {
             return Err(TargetError::Invalid("RMSNorm epsilon must be finite and positive".into()));
         }
@@ -1104,6 +1115,7 @@ impl GraphBuilder {
         inv: f32,
         q_out: Tensor,
     ) -> Result<(), TargetError> {
+        Self::check_sum_width(gamma.len())?;
         if !eps.is_finite() || eps <= 0. || !inv.is_finite() || inv <= 0. {
             return Err(TargetError::Invalid("RMSNorm epsilon and inv must be finite and positive".into()));
         }
@@ -1186,6 +1198,7 @@ impl GraphBuilder {
 
     /// One-row RMSNorm fused directly into INT8 quantization (no intermediate FP32 DRAM store).
     pub fn rmsnorm_quant(&mut self, x: Tensor, gamma: &[f32], eps: f32, inv: f32, out: Tensor) -> Result<(), TargetError> {
+        Self::check_sum_width(x.ch)?;
         if !eps.is_finite() || eps <= 0. || !inv.is_finite() || inv <= 0. {
             return Err(TargetError::Invalid("RMSNorm epsilon and inv must be finite and positive".into()));
         }
@@ -4482,6 +4495,42 @@ mod tests {
             check_planes(&g_a, 2 * d, f + d, &[1, 1]);
             check_planes(&g_b, f + d, 192 + d, &[if one_down { 1 } else { 2 }, 1]);
         }
+    }
+
+    #[test]
+    fn rmsnorm_refuses_rows_whose_length_does_not_fit_its_field() {
+        assert!(rmsnorm(&[1.0; MAX_SUM_WIDTH], 1e-6).is_ok());
+        for width in [4096, 8192] {
+            let error = rmsnorm(&vec![1.0; width], 1e-6).unwrap_err().to_string();
+            assert!(error.contains("at most 4032 fit"), "{error}");
+        }
+
+        // The checker reads the field with its real width, so a graph from another source is refused too.
+        let good = dxcc_command::decode(&rmsnorm(&[1.0; MAX_SUM_WIDTH], 1e-6).unwrap().rmap).unwrap();
+        let regions = crate::m1a_check::Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+        assert!(crate::m1a_check::check(&good, &regions).is_empty());
+        let mut wide = good.clone();
+        let sum = wide.iter_mut().find(|c| c.get(0) == 0x2020 && c.get(1) == 0x4080_2000).unwrap();
+        sum.set(121, 4 << 24 | 256 << 12 | 256);
+        sum.set(122, 256 << 16 | 1);
+        sum.seal();
+        assert!(crate::m1a_check::check(&wide, &regions).iter().any(|issue| issue.contains("reduction")));
+
+        let mut wide = good.clone();
+        let broadcast = wide.iter_mut().find(|c| c.get(75) != 0).unwrap();
+        for (word, value) in [(116, 256), (85, 256 << 16), (75, 0x100_1000)] {
+            broadcast.set(word, value);
+        }
+        broadcast.seal();
+        assert!(!crate::m1a_check::check(&wide, &regions).is_empty());
+
+        // The norms that quantize have the same limit.
+        let wide = vec![1.0; 4096];
+        let mut g = GraphBuilder::new(4096);
+        let (x, q) = (g.output(), g.alloc_i8(4096).unwrap());
+        g.input_scaled(4096, 1.0, x).unwrap();
+        assert!(g.rmsnorm_quant(x, &wide, 1e-6, 1.0, q).unwrap_err().to_string().contains("at most 4032 fit"));
+        assert!(g.add_rmsnorm_quant(x, false, x, x, &wide, 1e-6, 1.0, q).unwrap_err().to_string().contains("at most 4032 fit"));
     }
 
     #[test]

@@ -58,7 +58,8 @@ fn vector(path: &Path, len: usize) -> Result<Vec<f32>> {
 }
 
 pub fn rmsnorm(d: usize, eps: f32, gamma: Option<&Path>, fast_rsqrt: bool) -> Result<NpuGraph> {
-    ensure!((64..=32768).contains(&d) && d.is_multiple_of(64), "--d must be a multiple of 64 in 64..=32768");
+    let max = m1a_graph::MAX_SUM_WIDTH;
+    ensure!((64..=max).contains(&d) && d.is_multiple_of(64), "--d must be a multiple of 64 in 64..={max}");
     let gamma = match gamma {
         Some(path) => vector(path, d)?,
         None => vec![1.; d],
