@@ -36,6 +36,11 @@ enum Act {
     Gelu {
         tanh: bool,
     },
+    /// max(Gelu(x) - above, 0): the upper part of a Gelu split over two images with their own steps
+    GeluAbove {
+        tanh: bool,
+        above: f32,
+    },
 }
 
 /// Error function, within 1.5e-7 (Abramowitz and Stegun 7.1.26). An 8-bit output step is far coarser.
@@ -68,6 +73,7 @@ impl Act {
                 let u = (2.0 * std::f64::consts::FRAC_1_PI).sqrt() * (x + 0.044715 * x * x * x);
                 0.5 * x * (1.0 + u.tanh())
             }
+            Act::GeluAbove { tanh, above } => (Act::Gelu { tanh }.f(x) - f64::from(above)).max(0.0),
         }
     }
     fn table(self) -> bool {
@@ -252,6 +258,30 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
             _ => None,
         };
         match a {
+            Some(Act::Gelu { tanh }) => {
+                done[i] = true;
+                let v = &n.outputs[0];
+                // Gelu, Sub(constant), Relu
+                let cut_at = |v: &String| cut.outputs.contains(v) || cut.host_in.contains(v);
+                if let Some(j) = single_user(v)
+                    && !done[j]
+                    && !cut_at(v)
+                    && !cut_at(&g.nodes[j].outputs[0])
+                    && g.nodes[j].is("Sub")
+                    && g.nodes[j].inputs[0] == *v
+                    && let Some(above) = g.konst(&g.nodes[j].inputs[1]).and_then(|t| t.scalar_f32())
+                    && above.is_finite()
+                    && above >= 0.0
+                    && let Some(k) = single_user(&g.nodes[j].outputs[0])
+                    && !done[k]
+                    && g.nodes[k].is("Relu")
+                {
+                    done[j] = true;
+                    done[k] = true;
+                    return Ok((Act::GeluAbove { tanh, above }, g.nodes[k].outputs[0].clone()));
+                }
+                Ok((Act::Gelu { tanh }, v.clone()))
+            }
             Some(a) => {
                 done[i] = true;
                 Ok((a, n.outputs[0].clone()))
@@ -2132,5 +2162,65 @@ mod gelu_tests {
         assert_eq!(graph(Some("none")).unwrap(), Act::Gelu { tanh: false });
         assert_eq!(graph(Some("tanh")).unwrap(), Act::Gelu { tanh: true });
         assert!(graph(Some("quick")).unwrap_err().to_string().contains("neither none nor tanh"));
+    }
+
+    #[test]
+    fn gelu_minus_a_constant_then_relu_is_one_activation() {
+        let graph = |above: f32, ops: [&str; 2], tanh: bool, swapped: bool, second_reader: Option<&str>, cut: &Cut| {
+            let mut g = Graph {
+                inputs: vec![Value { name: "x".into(), shape: vec![1, 1, 8, 8] }],
+                outputs: vec![Value { name: "y".into(), shape: vec![1, 64, 4, 4] }],
+                ..Graph::default()
+            };
+            g.consts.insert("w".into(), Tensor::f32(vec![64, 1, 3, 3], vec![0.1; 64 * 9]));
+            g.consts.insert("s".into(), Tensor::f32(vec![], vec![above]));
+            let sub = if swapped { ["s", "g"] } else { ["g", "s"] };
+            g.nodes = vec![
+                Node::new("conv", "Conv", &["x", "w"], &["c"]).with("strides", Attr::Ints(vec![2, 2])).with("pads", Attr::Ints(vec![1; 4])),
+                Node::new("gelu", "Gelu", &["c"], &["g"]).with("approximate", Attr::Str(if tanh { "tanh" } else { "none" }.into())),
+                Node::new("op", ops[0], &sub, &["d"]),
+                Node::new("last", ops[1], &["d"], &["y"]),
+            ];
+            if let Some(v) = second_reader {
+                g.outputs.push(Value { name: v.into(), shape: vec![1, 64, 4, 4] });
+            }
+            layers(&g, cut).map(|(_, _, l)| match &l[..] {
+                [Layer::Conv(c)] => (c.act, c.pre.clone(), c.out.clone()),
+                _ => panic!("expected one convolution"),
+            })
+        };
+        let whole = Cut::default();
+        for tanh in [false, true] {
+            assert_eq!(
+                graph(0.7, ["Sub", "Relu"], tanh, false, None, &whole).unwrap(),
+                (Act::GeluAbove { tanh, above: 0.7 }, "c".into(), "y".into())
+            );
+        }
+        // constant minus Gelu, a negative constant, other operators and a second reader stay unsupported
+        for (above, ops, swapped, reader) in [
+            (0.7, ["Sub", "Relu"], true, None),
+            (-0.7, ["Sub", "Relu"], false, None),
+            (0.7, ["Sub", "Tanh"], false, None),
+            (0.7, ["Mul", "Relu"], false, None),
+            (0.7, ["Sub", "Relu"], false, Some("g")),
+            (0.7, ["Sub", "Relu"], false, Some("d")),
+        ] {
+            assert!(graph(above, ops, false, swapped, reader, &whole).is_err(), "{above} {ops:?} {swapped} {reader:?}");
+        }
+        // a cut after the Gelu keeps the Gelu: the host has the other two nodes
+        let cut = Cut { outputs: vec!["g".into()], ..Cut::default() };
+        assert_eq!(graph(0.7, ["Sub", "Relu"], false, false, None, &cut).unwrap(), (Act::Gelu { tanh: false }, "c".into(), "g".into()));
+        // both parts add up to the Gelu
+        let (gelu, upper) = (Act::Gelu { tanh: false }, Act::GeluAbove { tanh: false, above: 0.7 });
+        for x in [-2.0, -0.75, 0.3, 0.9, 1.0, 4.5] {
+            assert!((gelu.f(x).min(f64::from(0.7f32)) + upper.f(x) - gelu.f(x)).abs() < 1e-12, "{x}");
+        }
+        let t = fit_table(|x| upper.f(x), -7.5, 5.0, 4.3 / 255.0, -128.0);
+        for i in 0..=2500 {
+            let x = -7.5 + 12.5 * f64::from(i) / 2500.0;
+            let k = t.breaks.iter().filter(|&&b| x >= f64::from(b)).count();
+            let y = f64::from(t.slope[k]) * x + f64::from(t.icpt[k]);
+            assert!((y - (upper.f(x) * 255.0 / 4.3 - 128.0)).abs() < 0.5, "{x}");
+        }
     }
 }
