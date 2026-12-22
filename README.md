@@ -23,6 +23,28 @@ DEEPX DX-M1. It also simulates compiled linear layers on the host, checks
 command streams before they reach a card, packs weights to 7, 6, 5, 4 or 2 bits,
 and builds `.dxpack` bundles for [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
+## How to start with agents
+
+Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/dx-open-compiler for me.
+1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+2. Run the prerequisite checks and tell me what is missing before you install anything.
+3. Install the release its quickstart names.
+4. Run the smoke test. It should end with:
+   dxcc quickstart PASS
+5. Show me the real output, say whether it matches, and list what you installed and where.
+Ask me before you use sudo, install or load a driver, or open a card.
+```
+
+Then ask for what you need, for example:
+
+- "Compile my model.onnx with GPTQ weights and compare the simulator with FP32."
+- "Repack a compiled LLM block to 4-bit weights and tell me what it saves."
+
+The compiler and its simulator never open a card. Running the output needs a DX-M1, and the agent asks before it does that. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+
 ## Quickstart (for agents)
 
 Prerequisites. Only the last line needs a card:
