@@ -33,12 +33,17 @@ impl From<Order> for InputOrder {
     }
 }
 
+/// The order for `--input-order`, logical when it is absent.
+fn chosen(order: Option<Order>) -> InputOrder {
+    order.map_or_else(InputOrder::default, Into::into)
+}
+
 /// Both orders usually have the same size, so say which one an INT8 input is read in.
 fn input_order(graph: &Graph, order: Option<Order>) -> InputOrder {
     if order.is_none() && graph.takes_int8() {
         eprintln!("INT8 input read in logical order, as dx_open_rt reads it (--input-order blocked for device blocks)");
     }
-    order.map_or_else(InputOrder::default, Into::into)
+    chosen(order)
 }
 
 #[derive(Subcommand)]
@@ -150,9 +155,7 @@ mod tests {
 
     fn order(args: &[&str]) -> InputOrder {
         match Cli::try_parse_from([&["dxcc-sim"], args].concat()).unwrap().command {
-            Command::Run { input_order, .. } | Command::Check { input_order, .. } => {
-                input_order.map_or_else(InputOrder::default, Into::into)
-            }
+            Command::Run { input_order, .. } | Command::Check { input_order, .. } => chosen(input_order),
             _ => unreachable!(),
         }
     }
