@@ -42,7 +42,7 @@ Walsh-Hadamard) and folds every RMSNorm gain into the rows that read it, the rou
 the model computes the same function in FP32. Weights: GPTQ with an MSE clip on the Hessian
 diagonal (`dxcc compile --plus` for projections, the same per-row GPTQ for the feed-forward
 blocks, each expert on the calibration rows routed to it, with a down-projection smoothing folded
-into the up rows and a per-row bias correction), routed experts W4, the rest W6 (the shared expert shares its table's width). --bits-map overrides per graph ("*_experts=4,head=4,*=6" style globs, first match wins,
+into the up rows and a per-row bias correction), routed experts W4, the rest W6 (the shared expert shares its table's width, or has a graph of its own with --shared-bits). --bits-map overrides per graph ("*_experts=4,head=4,*=6" style globs, first match wins,
 or a JSON {"default": W, "groups": {...}}). Widths: 2, 4, 6 and 8; a W5 entry is refused (this
 builder has no W5 or W7 path yet).
 
@@ -53,6 +53,8 @@ exact emulations on a GPU, and --mixer-threads N the KDA and MLA mixers in N thr
 matched the host build byte for byte except four FP32 bias values, 1 to 4 units apart in the last
 place, which the device's FP24 truncation makes equal. --layers N builds the first N layers (no head;
 --head adds one on layer N's output to check its form).
+
+Tokenizing calibration text needs the Python package tokenizers<1: 1.0.0 has no Tokenizer.encode.
 """
 import argparse
 import fnmatch
@@ -242,11 +244,11 @@ def fold_layer(p, R, mla, moe):
 
 
 # ------------------------------------------------------------------------------- widths
-def group_names(cfg, layers):
+def group_names(cfg, layers, own_shared=False):
     names = []
     for i in range(layers):
         names += [f"l{i:02}_qa", f"l{i:02}_qb", f"l{i:02}_o"] if is_mla(i, cfg) else [f"l{i:02}_qkv", f"l{i:02}_o"]
-        names += ["l00_mlp"] if i < cfg["first_k_dense_replace"] else [f"l{i:02}_experts"]
+        names += ["l00_mlp"] if i < cfg["first_k_dense_replace"] else [f"l{i:02}_experts"] + [f"l{i:02}_shared"] * own_shared
     return names + ["head"]
 
 
@@ -700,8 +702,11 @@ class Builder:
         rows = (ids == busy).any(1).nonzero().flatten()
         self.keep_check(name, "experts", x[rows], {"expert": busy, "prep": f"ffn/{name}/e{busy:03}"})
 
+        # a graph of its own reads the same input grid: input_step(x) again
+        own = self.ffn_graph(f"l{i:02}_shared", *shared, x, imp_sh) if self.a.shared_bits else None
+
         def run(v, ids, w):
-            out = torch.from_numpy(ffn2.emulate(v.numpy(), P[E]).astype(np.float32))  # the shared expert
+            out = own(v) if own else torch.from_numpy(ffn2.emulate(v.numpy(), P[E]).astype(np.float32))  # the shared expert
             for e in ids.unique().tolist():
                 r, slot = (ids == e).nonzero(as_tuple=True)
                 y = torch.from_numpy(ffn2.emulate(v[r].numpy(), P[e]).astype(np.float32))
@@ -712,7 +717,7 @@ class Builder:
             # each row gets one add per expert, in the host order (experts ascending)
             dev = self.dev
             v, ids, w = v.to(dev), ids.to(dev), w.to(dev)
-            out = FfnDev(P[E], dev)(v)
+            out = own(v).to(dev) if own else FfnDev(P[E], dev)(v)
             for e in ids.unique().tolist():
                 r, slot = (ids == e).nonzero(as_tuple=True)
                 out.index_add_(0, r, FfnDev(P[e], dev)(v[r]) * w[r, slot, None])
@@ -727,6 +732,9 @@ def input_step(x):
 
 # ------------------------------------------------------------------------------- build
 def calibration(a, ck):
+    if a.cal_ids:
+        cal = torch.tensor(json.loads(Path(a.cal_ids).read_text())["windows"])
+        return cal, f"{Path(a.cal_ids).name}: {cal.shape[0]} x {cal.shape[1]} tokens"
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(str(ck.path / "tokenizer.json"))
     if a.wiki_train:
@@ -746,8 +754,9 @@ def build(a):
     ck = Ckpt(a.ckpt)
     cfg = ck.cfg
     L = a.layers or cfg["num_hidden_layers"]
-    names = group_names(cfg, L)
+    names = group_names(cfg, L, bool(a.shared_bits))
     a.widths = bits_map(a.bits_map, names)
+    a.widths.update({n: a.shared_bits for n in names if n.endswith("_shared")})
     if a.rotate == "fold" and a.imatrix:
         raise SystemExit("--rotate fold with --imatrix: the importance of rotated inputs is not a diagonal")
     a.im = Importance(a.imatrix) if a.imatrix else None
@@ -1167,11 +1176,16 @@ def export(a):
             g = man["graphs"][name]
             lay["experts"] = {"graph": f"graphs/{name}/experts.dxnn", "table": f"graphs/{name}/table.bin",
                               "index": f"graphs/{name}/index.json", "inv_x": g["inv_x"], "k": g["k"], "bits": g["bits"]}
-            if (out / "graphs" / name / "slots.dxnn").exists():
+            own = man["graphs"].get(f"l{i:02}_shared")
+            if own:
+                lay["shared"] = {"graph": own["files"][0], "inv_x": own["inv_x"], "k": own["k"], "bits": own["bits"]}
+            elif (out / "graphs" / name / "slots.dxnn").exists():
                 lay["experts"]["slots"] = slot_files(a, out, name, g)
         layers.append(lay)
     head = shards("head") if "head" in man["graphs"] else []
-    (out / "ling3.json").write_text(json.dumps({"version": 1, "checkpoint": "hf", "mla_q_rows": MLA_Q_ROWS, "layers": layers, "head": head}, indent=1) + "\n")
+    if len({"shared" in lay for lay in layers if "experts" in lay}) > 1:
+        raise SystemExit("some MoE layers have a shared graph and some do not")
+    (out / "ling3.json").write_text(json.dumps({"version": 2 if any("shared" in lay for lay in layers) else 1, "checkpoint": "hf", "mla_q_rows": MLA_Q_ROWS, "layers": layers, "head": head}, indent=1) + "\n")
     host_folder(a, out, ck, q)
     emulation_pairs(out, man)
     print(json.dumps({"layers": len(layers), "head_shards": len(head), "ling3": str(out / "ling3.json")}))
@@ -1245,8 +1259,12 @@ def main():
     ap.add_argument("--imatrix")
     ap.add_argument("--layers", type=int)
     ap.add_argument("--head", action="store_true", help="with --layers: also build the head on the last layer's output (a form check)")
+    ap.add_argument("--shared-bits", type=int, choices=[6, 8], help="give each MoE layer's shared expert a graph of its own at this "
+                    "width; the table's entry stays, unused (needs a dx-open-runtime that reads version 2 packs)")
     ap.add_argument("--slots", type=int, default=0, help="also write an expert-slots graph of S slots per MoE layer")
     ap.add_argument("--wiki-train")
+    ap.add_argument("--cal-ids", help="calibrate on the token windows of this JSON file ({\"windows\": [[id, ...], ...]}, equal lengths) "
+                    "instead of WikiText-2; --ncal and --seqlen are then unused")
     ap.add_argument("--ncal", type=int, default=128)
     ap.add_argument("--seqlen", type=int, default=512)
     ap.add_argument("--threads", type=int, default=16)

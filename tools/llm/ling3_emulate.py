@@ -153,7 +153,7 @@ class Pack:
         # the runner's graph numbers (dx-open-runtime ling3::device), slot graphs left out
         self.order = []
         for lay in self.ling["layers"]:
-            for k in ("kda_in", "mla_a", "mla_q", "out", "dense"):
+            for k in ("kda_in", "mla_a", "mla_q", "out", "dense", "shared"):
                 self.order += [g["graph"] for g in as_list(lay.get(k, []))]
             if "experts" in lay:
                 self.order.append(lay["experts"]["graph"])
@@ -220,7 +220,7 @@ class Pack:
                 # At a rounding edge the high plane may take either code, so the planes are not compared one by
                 # one: high on the grid of 1 / inv, low within half a step of it, and their sum the value.
                 hi, lo, want = x[:, :width] * float(op.inv), x[:, width:] * float(op.inv) / float(op.k), v.double()
-                inside = (hi.abs() < 126.5) & ((lo.abs() - 0.5) > EDGE)
+                inside = ((hi.abs() < 126.5) | ((want * float(op.inv)).abs() < 126.5)) & ((lo.abs() - 0.5) > EDGE)
                 good = ((hi - hi.round()).abs() <= EDGE).all(1) & ~inside.any(1) & (hi.abs() <= 127 + EDGE).all(1)
                 x = (hi + lo) / float(op.inv)
             d = (x - want).norm(dim=1) / want.norm(dim=1)
@@ -263,18 +263,22 @@ class Pack:
             graph = lay["experts"]["graph"]
             ops = self.experts[Path(graph).parent.name]
             ids_, w = L.route(v, p["mlp.gate.weight"], p["mlp.gate.expert_bias"], cfg)
+            own = lay.get("shared")  # a graph of its own; the table's entry must then not run
+            if own:
+                y = run(own, v)
             if trace:
                 compare(graph, ops["shared"], v)
-                y = torch.stack([r["shared"][:width] for r in runs[graph]])
+                if not own:
+                    y = torch.stack([r["shared"][:width] for r in runs[graph]])
                 for s, row in enumerate(ids_.tolist()):
                     names = [f"e{k:03}" for k in row]
-                    if set(names) | {"shared"} != set(runs[graph][s]):
+                    if set(names) | ({"shared"} if not own else set()) != set(runs[graph][s]):
                         choices.append((s, graph))
                     for j, k in enumerate(names):
                         if k in runs[graph][s]:
                             y[s] += runs[graph][s][k][:width] * w[s, j]
             else:
-                y = full(ops["shared"], v)
+                y = y if own else full(ops["shared"], v)
                 for k in ids_.unique().tolist():
                     r, s = (ids_ == k).nonzero(as_tuple=True)
                     y.index_add_(0, r, full(ops[f"e{k:03}"], v[r]) * w[r, s, None])
@@ -343,7 +347,7 @@ def serve(pack, path, workers, threads):
                 graph = Path(a[1]).resolve()
                 if "--weights" in a and not Path(a[a.index("--weights") + 1]).samefile(graph.parent / "table.bin"):
                     raise ValueError(f"{a[a.index('--weights') + 1]} is not the table of {a[1]}")
-                if (off is None) == (graph.name == "experts.dxnn"):
+                if len({"--weights" in a, off is not None, graph.name == "experts.dxnn"}) != 1:
                     raise ValueError("an expert graph, and only that, runs with --weights and --weights-offset")
                 op = pack.op(str(graph.relative_to(root)), off)
                 op.run(torch.from_numpy(np.fromfile(a[2], "<f4"))[None])[0].numpy().astype("<f4").tofile(a[3])
