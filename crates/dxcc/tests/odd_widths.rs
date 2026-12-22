@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Odd packed widths. DX-M1 decodes 7- and 5-bit weights in the layout of the even widths (width
-//! in bits at word 125/210 bits 10:3, 64 signed lanes LSB-first per row) and gives the same outputs
+//! in bits at word 125/210 bits 7:3, 64 signed lanes LSB-first per row) and gives the same outputs
 //! as the INT8 storage of the same values; widths 3 and 1 return wrong outputs. `dxcc pack` must
 //! write W5 and W7 tiles that dxcc-sim runs to the INT8 outputs bit for bit.
 //!

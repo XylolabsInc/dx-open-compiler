@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Packed weights on M1A: 2, 4, 5, 6 or 7 bits per weight instead of 8.
 //!
-//! Bits 10:3 of the control words 125 (PE0) and 210 (PE1) of a command that fetches weights hold
+//! Bits 7:3 of the control words 125 (PE0) and 210 (PE1) of a command that fetches weights hold
 //! the weight width in bits: 8 for INT8 (what DEEPX's compiler and ours write), 7, 6, 5, 4 and 2
 //! for packed weights. For even widths this is the same as width / 2 in bits 4-7. A packed tile
 //! keeps the order of an INT8 tile (groups of 64 output channels, one row per input row) but
@@ -51,10 +51,11 @@ pub const WIDTHS: [u8; 6] = [2, 4, 5, 6, 7, 8];
 /// as before odd widths were supported. Name 5 or 7 explicitly to get them.
 pub const AUTO_WIDTHS: [u8; 4] = [2, 4, 6, 8];
 
-/// Bits of the width field (10:3) in a control word.
+/// The width bits (7:3) of a control word, read together with bits 10:8. Those three are zero in every
+/// graph we have compiled or read, so a graph that sets one has no known width and is refused.
 const WIDTH_MASK: u32 = 0xFF << 3;
 
-/// The width field (bits 10:3) of a control word: the weight width in bits, 0 on a command that
+/// The width field of a control word: the weight width in bits, 0 on a command that
 /// fetches no weights.
 pub fn width_field(ctrl: u32) -> u32 {
     (ctrl & WIDTH_MASK) >> 3
@@ -609,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn width_field_is_bits_10_to_3() {
+    fn width_field_reads_bits_7_to_3_and_refuses_higher_bits() {
         // the control words DX-COM and the w7-width kit wrote: INT8 0x41, W7 0x39, W6 0x31, W5 0x29, W4 0x21, W2 0x11
         for (ctrl, bits) in [(0x41, 8), (0x39, 7), (0x31, 6), (0x29, 5), (0x21, 4), (0x11, 2)] {
             assert_eq!(width(ctrl), Some(bits), "{ctrl:#x}");
