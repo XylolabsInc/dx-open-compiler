@@ -29,9 +29,9 @@ Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder 
 
 ```text
 Set up https://github.com/XylolabsInc/dx-open-compiler for me.
-1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+1. Read its README.md and AGENTS.md on GitHub first; the quickstart clones the repository itself.
 2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Install the release its quickstart names.
+3. Follow "Quickstart (for agents)" in the README with the release it names.
 4. Run the smoke test. It should end with:
    dxcc quickstart PASS
 5. Show me the real output, say whether it matches, and list what you installed and where.
@@ -43,7 +43,7 @@ Then ask for what you need, for example:
 - "Compile my model.onnx with GPTQ weights and compare the simulator with FP32."
 - "Repack a compiled LLM block to 4-bit weights and tell me what it saves."
 
-The compiler and its simulator never open a card. Running the output needs a DX-M1, and the agent asks before it does that. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+The compiler and its simulator never open a card. Running the output needs a DX-M1, and the agent asks before it does that. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](AGENTS.md) has the rules for working on the code.
 
 ## Quickstart (for agents)
 
