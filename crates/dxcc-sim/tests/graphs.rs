@@ -1192,3 +1192,26 @@ fn refuses_vector_forms_without_a_recording() {
         }
     }
 }
+
+#[test]
+fn refuses_a_store_that_its_own_command_overwrites() {
+    use dxcc_target::{LinearData, LinearSpec};
+
+    // Double-buffered tiles store the previous result while they compute the next one in other banks.
+    let (k, n) = (2048, 2048);
+    let (q, scale, bias) = (vec![1i8; k * n], vec![1.0e-3; n], vec![0.0; n]);
+    let data = LinearData { q: &q, scale: &scale, bias: &bias, inv: 127.0, off: 0.0 };
+    let g = M1a.compile_linear(LinearSpec { k, n, flat_input: false }, &data).unwrap();
+    let mut file = support::container(&g, &[1, k, 1, 1], &[1, n, 1, 1], "Conv", &Profile::own());
+    assert!(Graph::from_dxnn(&file).is_ok());
+    let commands = dxcc_command::decode(file.section(RMAP).unwrap()).unwrap();
+    let at = commands.iter().position(|c| c.get(0) == 0x2008 && c.get(139) != 0).expect("no tile stores the one before it");
+    let (result, weights) = (commands[at].get(120) >> 16 & 0xff, commands[at].get(133));
+    for source in [0x400_0000 + (result << 11), weights] {
+        let mut edited = commands.clone();
+        edited[at].set(143, source);
+        file.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut edited, true));
+        let error = Graph::from_dxnn(&file).err().expect("the overlap is accepted");
+        assert!(matches!(&error, Error::Command { command, word: 143, reason } if *command == at && reason.contains("overlap")), "{error}");
+    }
+}

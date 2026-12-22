@@ -1330,6 +1330,33 @@ impl Words<'_> {
     }
 }
 
+impl Step {
+    /// SRAM that the loads, fetches and results of this command overwrite, as (start, length).
+    fn writes(&self) -> Vec<(usize, usize)> {
+        let size = |kind: Kind| if kind == Kind::F32 { 4 } else { 1 };
+        let mut areas: Vec<_> = self.loads.iter().map(|l| (l.sram, l.total())).collect();
+        areas.extend(self.fetches.iter().map(|f| (f.dest, f.len)));
+        match &self.compute {
+            Compute::Convert(c) => areas.push((c.dest, c.pixels * c.pitch)),
+            Compute::Vector(v) => areas.push((v.dest, v.count * size(v.output_kind))),
+            Compute::Sram(a) => {
+                let values = if let crate::sram::Op::Sum { width } = a.op { (a.count / width).next_multiple_of(16) } else { a.count };
+                areas.push((a.dst, 4 * values));
+            }
+            Compute::Image(i) => areas.extend(i.pes.iter().map(|p| (p.dest, p.channels * p.window.pixels()))),
+            Compute::Dot(d) => areas.extend(d.pes.iter().map(|p| {
+                let pixels = if d.average.is_some() { 1 } else { p.pixels() };
+                // Blocks of an image that stays in SRAM can lie further apart than their pixels.
+                let last = (p.outputs / LANES - 1) * p.out_stride.unwrap_or(pixels);
+                (p.dest, (last + pixels) * LANES * size(d.kind))
+            })),
+            // RGB commands have their own list, with the operands too. Prefetches and copies store nothing.
+            Compute::None | Compute::Copy(_) | Compute::Bytes(_) | Compute::Pixels(_) | Compute::Patches(_) => {}
+        }
+        areas
+    }
+}
+
 /// Operand and result of each PE of an RGB command, as (start, length) in SRAM.
 fn rgb_areas(compute: &Compute) -> Vec<(usize, usize)> {
     match compute {
@@ -1550,9 +1577,11 @@ pub(crate) fn decode(index: usize, cmd: &Command, limits: Limits) -> Result<Step
             step.stores.extend(w.store(139 + b, output_kind)?);
         }
         // Whether the card reads a store's source before the same command overwrites it is not recorded.
-        for (store, (at, len)) in step.stores.iter().flat_map(|s| rgb_areas(&step.compute).into_iter().map(move |a| (s, a))) {
-            let apart = store.sram + store.total() <= at || at + len <= store.sram;
-            w.ensure(store.word + 4, apart, "the stored result and the areas of an RGB command overlap")?;
+        // No recorded or published graph does that.
+        let written = [step.writes(), rgb_areas(&step.compute)].concat();
+        for store in &step.stores {
+            let apart = written.iter().all(|&(at, len)| store.sram + store.total() <= at || at + len <= store.sram);
+            w.ensure(store.word + 4, apart, "the stored result and the SRAM this command writes overlap")?;
         }
         if matches!(class, CLS_STORE | CLS_STORE_INPUT) {
             w.ensure(139, !step.stores.is_empty(), "store has no transfer")?;
