@@ -48,7 +48,9 @@ compiler packs no 5-bit weights).
 
 Calibration: --ncal sequences of --seqlen tokens of --wiki-train (a text file) or WikiText-2
 train from `datasets`. Every graph is quantized on its inputs with all earlier graphs already
-running in their emulated device arithmetic. --layers N builds the first N layers (no head;
+running in their emulated device arithmetic. --device cuda runs the expert quantization and the
+exact emulations on a GPU, and --mixer-threads N the KDA and MLA mixers in N threads; a two-layer
+build came out byte-identical to the host build. --layers N builds the first N layers (no head;
 --head adds one on layer N's output to check its form).
 """
 import argparse
@@ -310,7 +312,7 @@ def gptq_batched(W, H, s, lo, hi, damp=0.01, block=128):
     perm = torch.argsort(torch.diagonal(H, dim1=1, dim2=2), dim=1, descending=True)
     W = torch.gather(W, 2, perm[:, None, :].expand(E, N, K))
     H = torch.gather(torch.gather(H, 1, perm[:, :, None].expand(E, K, K)), 2, perm[:, None, :].expand(E, K, K))
-    H = H + damp * torch.diagonal(H, dim1=1, dim2=2).mean(1)[:, None, None] * torch.eye(K, dtype=H.dtype)[None]
+    H = H + damp * torch.diagonal(H, dim1=1, dim2=2).mean(1)[:, None, None] * torch.eye(K, dtype=H.dtype, device=H.device)[None]
     Hinv = torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(H)), upper=True)
     Q = torch.zeros_like(W)
     for i1 in range(0, K, block):
@@ -329,26 +331,137 @@ def gptq_batched(W, H, s, lo, hi, damp=0.01, block=128):
     return torch.gather(Q, 2, torch.argsort(perm, dim=1)[:, None, :].expand(E, N, K))
 
 
+def f64(a, dev):
+    """a (numpy or torch) as float64 on dev."""
+    return a.to(dev, torch.float64) if torch.is_tensor(a) else torch.as_tensor(np.asarray(a), dtype=torch.float64).to(dev)
+
+
 @torch.no_grad()
-def quant_many(Ws, Xs, bits, imps=None, chunk=32):
+def quant_many(Ws, Xs, bits, imps=None, chunk=32, dev=torch.device("cpu")):
     """wq.quant's recipe (H = X^T X / n, optionally rescaled to an importance diagonal, MSE clip on
-    the H diagonal, GPTQ) for many same-shape matrices: [(codes int8 [N, K], steps [N])]."""
+    the H diagonal, GPTQ) for many same-shape matrices: [(codes int8 [N, K], steps [N])]. All of it
+    in float64, on dev."""
     lo, hi = wq.grid(bits)
     out = []
     for c0 in range(0, len(Ws), chunk):
-        W = torch.stack([torch.as_tensor(np.asarray(w), dtype=torch.float64) for w in Ws[c0:c0 + chunk]])
+        W = torch.stack([f64(w, dev) for w in Ws[c0:c0 + chunk]])
         Hs, ss = [], []
         for j, X in enumerate(Xs[c0:c0 + chunk]):
-            X = torch.as_tensor(np.asarray(X), dtype=torch.float64)
+            X = f64(X, dev)
             H = X.t() @ X / X.shape[0]
+            del X
             imp = None if imps is None else imps[c0 + j]
             if imp is not None:
-                H = wq.with_importance(H, imp)
+                H = wq.with_importance(H.cpu(), imp).to(dev)
             Hs.append(H)
             ss.append(wq.mse_scale(W[j], torch.diag(H), bits))
         Q = gptq_batched(W, torch.stack(Hs), torch.stack(ss), lo, hi)
-        out += [(Q[j].numpy().astype(np.int8), ss[j].numpy()) for j in range(len(Hs))]
+        out += [(Q[j].cpu().numpy().astype(np.int8), ss[j].cpu().numpy()) for j in range(len(Hs))]
+        del W, Hs, Q
     return out
+
+
+@torch.no_grad()
+def smooth_search_dev(W, X, b, alphas, dev, ntok=1024):
+    """wq.smooth_search's vector for host weights W and rows X on dev. The candidate vectors come
+    from the host's float32 powers (a GPU rounds pow differently); their errors are scored on dev
+    with float64 products, so only a near tie between two alphas could change the choice."""
+    lo_q, hi_q = wq.grid(b)
+    Wt = torch.from_numpy(np.asarray(W, np.float32))
+    sub = X[torch.linspace(0, X.shape[0] - 1, min(ntok, X.shape[0])).long().to(dev)]
+    xmax, wmax = X.abs().amax(0).cpu().clamp_min(1e-8), Wt.abs().amax(0).clamp_min(1e-8)
+    Wd = Wt.to(dev)
+    Y = sub.double() @ Wd.double().t()
+    svs, errs = [], []
+    for a in [None] + list(alphas):
+        svs.append(torch.ones_like(xmax) if a is None else (xmax ** a / wmax ** (1 - a)).clamp_min(1e-5))
+        sv = svs[-1].to(dev)
+        Ws, Xs = Wd * sv[None, :], (sub / sv[None, :]).double()
+        sc = wq.mse_scale(Ws, (Xs ** 2).mean(0).float(), b, steps=8)
+        q = torch.clamp(torch.round(Ws / sc[:, None]), lo_q, hi_q) * sc[:, None]
+        errs.append(((Xs @ q.double().t() - Y) ** 2).sum())
+    return svs[int(torch.stack(errs).argmin())].numpy()
+
+
+# ------------------------------------------------------------------------------- device emulation
+# With --device cuda the build runs its exact arithmetic on the GPU: INT8 products are sums of
+# integers in float64 (exact in any order) and FP24 rounding is a bit operation, so these give the
+# host emulation's outputs bit for bit. Every float32 step is one IEEE operation, as on the host.
+class NpuDev:
+    """qwen3_plus.Npu on dev."""
+
+    def __init__(self, npu, dev):
+        self.dev = dev
+        self.inv, self.off, self.in_scale = npu.inv.to(dev), npu.off.to(dev), npu.in_scale.to(dev)
+        self.q, self.S, self.B = npu.q.to(dev), npu.S.to(dev), npu.B.to(dev)
+
+    @torch.no_grad()
+    def __call__(self, x, chunk=8192):
+        outs = []
+        for i in range(0, x.shape[0], chunk):
+            xs = x[i:i + chunk].to(self.dev).float() * self.in_scale
+            gain = xs.abs().amax(1, keepdim=True).clamp_min(1e-8)
+            xn = xs * (1.0 / gain)
+            t = r15(r15(t15(xn) * self.inv) + self.off)
+            qx = torch.clamp(torch.round(t), -128, 127).double()
+            acc = (qx @ self.q.t()).float()
+            y = r15(r15(self.S * r15(acc)) + self.B)
+            outs.append((y * gain).cpu())
+        return torch.cat(outs)
+
+
+class FfnDev:
+    """ffn2.emulate on dev for the blocks this builder writes (host input split, PWL SiLU, one
+    down slice)."""
+
+    def __init__(self, P, dev):
+        if P.get("device_split") or P.get("rows") or int(P.get("down_split", 1) or 1) != 1:
+            raise SystemExit("FfnDev covers host-split, single-slice ffn2 blocks only")
+        t = lambda a: torch.from_numpy(np.ascontiguousarray(a, np.float32)).to(dev)
+        self.f = P["q13"].shape[0] // 2
+        self.q13, self.s13, self.q2, self.s2 = t(P["q13"]), t15(t(P["s13"])), t(P["q2"]), t15(t(P["s2"]))
+        self.b13 = None if P.get("b13") is None else t15(t(P["b13"]))
+        self.b2 = None if P.get("b2") is None else t15(t(P["b2"]))
+        tab = t(P["silu"])
+        self.br, self.sl, self.ic = tab[:15].contiguous(), tab[15:31], tab[31:47]
+        self.k, self.inv = t(np.float32(P["k"])), t(np.float32(P["inv_x"]))
+        self.rk = t(np.float32(1 / np.float32(P["k"])))
+
+    def linear(self, q_in, q_w, s, b):
+        acc = r15((q_in.double() @ q_w.double().t()).float())
+        y = r15(s[None, :] * acc)
+        return y if b is None else r15(y + b[None, :])
+
+    @torch.no_grad()
+    def __call__(self, x, chunk=8192):
+        return torch.cat([self.rows(v) for v in x.float().split(chunk)])
+
+    def rows(self, x):
+        qh = torch.clamp(torch.round(x * self.inv), -127, 127)
+        xh = qh / self.inv
+        conv = lambda v: torch.clamp(torch.round(r15(t15(v) * self.inv)), -128, 127)
+        q_hi, q_lo = conv(xh), conv(self.k * (x - xh))
+        gu = r15(self.linear(q_hi, self.q13, self.s13, self.b13) + r15(self.linear(q_lo, self.q13, self.s13, self.b13) * self.rk))
+        g, u = gu[:, :self.f], gu[:, self.f:]
+        seg = torch.searchsorted(self.br, g.contiguous(), right=True)
+        p = r15(r15(r15(self.sl[seg] * g) + self.ic[seg]) * u)
+        ph = torch.clamp(torch.round(p), -128, 127)
+        pl = torch.clamp(torch.round(r15(self.k * r15(p - ph))), -128, 127)
+        y_hi, y_lo = self.linear(ph, self.q2, self.s2, self.b2), self.linear(pl, self.q2, self.s2, self.b2)
+        return r15(y_hi + r15(y_lo * self.rk))
+
+
+def by_batch(threads, b, t, call, *rows, step=4):
+    """call(*chunks, bc) over batch chunks of step sequences of the [B*T, ...] tensors rows, in
+    threads (each torch op on one intra-op thread); the token mixers act per sequence, so the
+    result is one call's bit for bit."""
+    if threads <= 1:
+        return call(*rows, b)
+    from concurrent.futures import ThreadPoolExecutor
+    parts = [(c, min(c + step, b)) for c in range(0, b, step)]
+    with ThreadPoolExecutor(threads) as ex:
+        outs = list(ex.map(lambda c: call(*[r[c[0] * t:c[1] * t] for r in rows], c[1] - c[0]), parts))
+    return torch.cat(outs)
 
 
 # ------------------------------------------------------------------------------- graphs
@@ -360,6 +473,7 @@ class Builder:
             (self.out / d).mkdir(parents=True, exist_ok=True)
         self.manifest = {"graphs": {}}
         self.rng = np.random.default_rng(0)
+        self.dev = torch.device(getattr(a, "device", None) or "cpu")
 
     def keep_check(self, name, kind, x, extra=None):
         """Save a few input rows of a graph for `check`."""
@@ -395,7 +509,8 @@ class Builder:
         for f in tmp.glob(f"{name}.*"):
             f.unlink()
         files = sorted(f"graphs/{g.name}" for g in (self.out / "graphs").glob(f"{name}[0-9][0-9].dxnn" if split else f"{name}.dxnn"))
-        return files, Npu(str(prefix), json.loads(js.read_text()))
+        npu = Npu(str(prefix), json.loads(js.read_text()))
+        return files, (npu if self.dev.type == "cpu" else NpuDev(npu, self.dev))
 
     def projection(self, name, w, x, split=None, importance=None):
         """A single-plane projection (dxcc compile --plus): packed weights need whole groups of 64
@@ -426,7 +541,8 @@ class Builder:
         bias, so it holds the correction times k / (k + 1))."""
         n = len(dirs)
         imps = imps or [None] * n
-        kk = K_PLANES / (K_PLANES + 1.0)
+        if self.dev.type != "cpu":
+            return self._prep_ffn_dev(dirs, w13s, w2s, xs, inv_x, bits, imps)
         w13s, w2s, imp2s = [np.array(w, np.float32) for w in w13s], [np.array(w, np.float32) for w in w2s], []
         for j in range(n):
             f = w13s[j].shape[0] // 2
@@ -452,17 +568,72 @@ class Builder:
             e13 = (np.asarray(x, np.float64) @ (w13.astype(np.float64) - q.astype(np.float64) * sw13[:, None]).T).mean(0)
             e13[f:] *= inv_p
             e2 = (prod @ (w2.astype(np.float64) - qd.astype(np.float64) * sw2[:, None]).T).mean(0)
-            d.mkdir(parents=True, exist_ok=True)
-            np.save(d / "q13.npy", q.astype(np.float32))
-            np.save(d / "s13.npy", s13.astype(np.float32))
-            np.save(d / "b13.npy", (e13 * kk).astype(np.float32))
-            np.save(d / "q2.npy", qd.astype(np.float32))
-            np.save(d / "s2.npy", (sw2 / inv_p).astype(np.float32))
-            np.save(d / "b2.npy", (e2 * kk).astype(np.float32))
-            np.save(d / "silu.npy", self.silu)
-            (d / "ffn2.json").write_text(json.dumps({"k": K_PLANES, "inv_x": inv_x, "inv_p": inv_p, "d": int(w13.shape[1]),
-                                                     "f": int(f), "wbits": [bits, bits], "smooth_down": True, "bias": True}))
-            Ps.append(ffn2.load_dir(d))
+            Ps.append(self._write_ffn(d, q, s13, e13, qd, sw2, e2, inv_x, inv_p, int(w13.shape[1]), int(f), bits))
+        return Ps
+
+    def _write_ffn(self, d, q, s13, e13, qd, sw2, e2, inv_x, inv_p, dim, f, bits):
+        kk = K_PLANES / (K_PLANES + 1.0)
+        d.mkdir(parents=True, exist_ok=True)
+        np.save(d / "q13.npy", q.astype(np.float32))
+        np.save(d / "s13.npy", s13.astype(np.float32))
+        np.save(d / "b13.npy", (e13 * kk).astype(np.float32))
+        np.save(d / "q2.npy", qd.astype(np.float32))
+        np.save(d / "s2.npy", (sw2 / inv_p).astype(np.float32))
+        np.save(d / "b2.npy", (e2 * kk).astype(np.float32))
+        np.save(d / "silu.npy", self.silu)
+        (d / "ffn2.json").write_text(json.dumps({"k": K_PLANES, "inv_x": inv_x, "inv_p": inv_p, "d": dim,
+                                                 "f": f, "wbits": [bits, bits], "smooth_down": True, "bias": True}))
+        return ffn2.load_dir(d)
+
+    @torch.no_grad()
+    def _prep_ffn_dev(self, dirs, w13s, w2s, xs, inv_x, bits, imps, chunk=32):
+        """prep_ffn with its float64 products, Hessians and GPTQ on self.dev, in the GPTQ batches of
+        the host path (entries [c0, c0 + 32)). Only rounding order differs from the host path."""
+        dev, n, Ps = self.dev, len(dirs), []
+
+        def products(x, wt, f, dtype=torch.float64, rows=8192):  # SiLU(gate) * up of x @ wt^T
+            out = []
+            for v in x.split(rows):
+                gu = v.double() @ wt.t()
+                g = gu[:, :f]
+                out.append((g / (1.0 + torch.exp(-g)) * gu[:, f:]).to(dtype))
+            return torch.cat(out)
+
+        def mean_error(x, dw, rows=8192):  # mean over the rows of x @ dw^T
+            return (sum((v.double() @ dw.t()).sum(0) for v in x.split(rows)) / x.shape[0]).cpu().numpy()
+
+        for c0 in range(0, n, chunk):
+            js = list(range(c0, min(c0 + chunk, n)))
+            w13c, w2c = [np.array(w13s[j], np.float32) for j in js], [np.array(w2s[j], np.float32) for j in js]
+            X = [torch.from_numpy(np.ascontiguousarray(xs[j], np.float32)).to(dev) for j in js]
+            imp2 = []
+            for i, j in enumerate(js):
+                f = w13c[i].shape[0] // 2
+                prod0 = products(X[i], f64(w13c[i], dev), f, torch.float32)
+                s_d = smooth_search_dev(w2c[i], prod0, bits, wq.ALPHAS, dev)
+                del prod0
+                w13c[i][f:] /= s_d[:, None]
+                w2c[i] *= s_d[None, :]
+                imp2.append(None if imps[j] is None else imps[j][1] / s_d.astype(np.float64) ** 2)
+            q13 = quant_many(w13c, X, bits, [None if imps[j] is None else imps[j][0] for j in js], chunk, dev)
+            prods, inv_ps = [], []
+            for (q, sw), x, w13 in zip(q13, X, w13c):
+                f = w13.shape[0] // 2
+                prod = products(x, f64(q, dev) * f64(sw, dev)[:, None], f)
+                prods.append(prod)
+                inv_ps.append(float(ffn2.r15(np.float32(127.0 / max(float(prod.abs().max()) * HR, 1e-6)))[0]))
+            q2 = quant_many(w2c, prods, bits, imp2, chunk, dev)
+            for i, j in enumerate(js):
+                (q, sw13), (qd, sw2), inv_p, w13, w2 = q13[i], q2[i], inv_ps[i], w13c[i], w2c[i]
+                f = w13.shape[0] // 2
+                s13 = sw13 / inv_x
+                s13[f:] *= inv_p
+                e13 = mean_error(X[i], f64(w13, dev) - f64(q, dev) * f64(sw13, dev)[:, None])
+                e13[f:] *= inv_p
+                e2 = mean_error(prods[i], f64(w2, dev) - f64(qd, dev) * f64(sw2, dev)[:, None])
+                Ps.append(self._write_ffn(dirs[j], q, s13, e13, qd, sw2, e2, inv_x, inv_p, int(w13.shape[1]), int(f), bits))
+            del X, prods
+            torch.cuda.empty_cache()
         return Ps
 
     def ffn_graph(self, name, w13, w2, x, imp=None):
@@ -476,6 +647,9 @@ class Builder:
         self.record(name, [f"graphs/{name}.dxnn"], bits, [int(w13.shape[0] // 2), int(w13.shape[1])])
         self.manifest["graphs"][name].update(inv_x=inv_x, k=K_PLANES)
         self.keep_check(name, "ffn2", x, {"prep": f"ffn/{name}"})
+        if self.dev.type != "cpu":
+            D = FfnDev(P, self.dev)
+            return lambda v: D(v.to(self.dev)).cpu()
         return lambda v: torch.from_numpy(ffn2.emulate(v.numpy(), P).astype(np.float32))
 
     def experts(self, name, i, x, ids, w, ck, shared, imp=None, imp_sh=None):
@@ -527,7 +701,17 @@ class Builder:
                 y = torch.from_numpy(ffn2.emulate(v[r].numpy(), P[e]).astype(np.float32))
                 out.index_add_(0, r, y * w[r, slot, None])
             return out
-        return run
+
+        def run_dev(v, ids, w):
+            # each row gets one add per expert, in the host order (experts ascending)
+            dev = self.dev
+            v, ids, w = v.to(dev), ids.to(dev), w.to(dev)
+            out = FfnDev(P[E], dev)(v)
+            for e in ids.unique().tolist():
+                r, slot = (ids == e).nonzero(as_tuple=True)
+                out.index_add_(0, r, FfnDev(P[e], dev)(v[r]) * w[r, slot, None])
+            return out.cpu()
+        return run if self.dev.type == "cpu" else run_dev
 
 
 def input_step(x):
@@ -596,7 +780,7 @@ def build(a):
             qbo = bld.projection(f"l{i:02}_qb", wqb, qn, importance=a.im.group(i, "qb") if a.im else None)(qn)
             mp = {"kv_a_norm": p["attention.kv_a_layernorm.weight"], "wuv": kvb[:, nope:].contiguous(), "scale": (nope + rope) ** -0.5}
             with OneThread():
-                o_in = mla_core(mp, qa, qbo, B, T, cfg)
+                o_in = by_batch(a.mixer_threads, B, T, lambda qa_, qb_, bc: mla_core(mp, qa_, qb_, bc, T, cfg), qa, qbo)
             for k, v in (("q_a_norm", p["attention.q_a_layernorm.weight"]), ("kv_a_norm", mp["kv_a_norm"]), ("wuv", mp["wuv"])):
                 v.numpy().astype("<f4").tofile(lp / f"{k}.f32")
         else:
@@ -606,7 +790,7 @@ def build(a):
                   "v_conv": p["attention.v_conv1d.weight"], "A_log": p["attention.A_log"], "dt_bias": p["attention.dt_bias"],
                   "o_norm": p["attention.o_norm.weight"]}
             with OneThread():
-                o_in = kda_core(kp, y, B, T, nh, hd)
+                o_in = by_batch(a.mixer_threads, B, T, lambda y_, bc: kda_core(kp, y_, bc, T, nh, hd), y)
             torch.stack([kp["q_conv"][:, 0], kp["k_conv"][:, 0], kp["v_conv"][:, 0]]).numpy().astype("<f4").tofile(lp / "conv.f32")
             for k in ("A_log", "dt_bias", "o_norm"):
                 kp[k].numpy().astype("<f4").tofile(lp / f"{k}.f32")
@@ -1022,6 +1206,10 @@ def main():
     ap.add_argument("--ncal", type=int, default=128)
     ap.add_argument("--seqlen", type=int, default=512)
     ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--device", default="cpu", help="build: run the expert quantization (float64) and the exact emulations "
+                    "on this torch device, e.g. cuda (the host path's results up to float64 rounding order)")
+    ap.add_argument("--mixer-threads", type=int, default=1, help="build: run the KDA and MLA token mixers over batch chunks "
+                    "in this many threads (bit for bit the one-thread result)")
     a = ap.parse_args()
     if a.cmd in ("build", "export", "selftest") and not a.ckpt:
         ap.error(f"{a.cmd} needs --ckpt")
