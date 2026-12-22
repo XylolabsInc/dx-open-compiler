@@ -619,7 +619,7 @@ impl Words<'_> {
                 self.expect(17, 1.0f32.to_bits() as usize)?;
             }
             let fnc = match op {
-                0x80 => Function::Scale(self.finite(17)?),
+                0x80 => Function::Scale(fp24::truncate(self.finite(17)?)),
                 0x1080 => self.pwl()?,
                 0x6080 => Function::Add,
                 0xa080 => Function::Mul,

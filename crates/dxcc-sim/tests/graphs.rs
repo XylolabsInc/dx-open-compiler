@@ -734,3 +734,23 @@ fn fp32_1x1_conv_on_two_row_images_stores_each_tile_at_its_channels() {
         compare_cnn(images, ops);
     }
 }
+
+#[test]
+fn elementwise_scale_truncates_its_constant_to_fp24() {
+    use dxcc_target::{
+        m1a_cnn::{mul24, t15},
+        m1a_graph::GraphBuilder,
+    };
+
+    // DX-M1 recordings of a graph with this factor match only the truncated constant.
+    let factor = 1.0 / 128.0f32.sqrt();
+    assert_ne!(factor, t15(factor));
+    let mut g = GraphBuilder::new(64);
+    let y = g.output();
+    g.input_scaled(64, factor, y).unwrap();
+    let graph = Graph::from_dxnn(&support::container(&g.finish().unwrap(), &[1, 64], &[1, 64], "Gemm", &Profile::own())).unwrap();
+    let x: Vec<f32> = (0..64).map(|i| (i as f32 - 31.5) * 0.37).collect();
+    let y = graph.run(&x).unwrap();
+    assert!(y.iter().zip(&x).all(|(&y, &x)| y == mul24(t15(x), t15(factor))));
+    assert!(y.iter().zip(&x).any(|(&y, &x)| y != mul24(t15(x), factor)), "the inputs must tell the two constants apart");
+}
