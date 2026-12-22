@@ -64,7 +64,11 @@ fn main() -> Result<()> {
                 let region = fs::read(file).with_context(|| format!("read {}", file.display()))?;
                 let (at, len) = (*weights_offset, graph.weight_bytes());
                 if at % 64 != 0 || at.checked_add(len).is_none_or(|end| end > region.len()) {
-                    anyhow::bail!("--weights-offset {at} with {len} bytes does not fit {} ({} bytes, 64-byte units)", file.display(), region.len());
+                    anyhow::bail!(
+                        "--weights-offset {at} with {len} bytes does not fit {} ({} bytes, 64-byte units)",
+                        file.display(),
+                        region.len()
+                    );
                 }
                 graph.bind_weights(&region[at..at + len])?;
             }
