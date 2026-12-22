@@ -71,7 +71,7 @@ class Plus:
     """A `dxcc compile --plus` graph, rows `rows` of its projection."""
 
     def __init__(self, npu, rows):
-        self.inv, self.off, self.scale = npu.inv.double().numpy(), npu.off.double().numpy(), npu.in_scale
+        self.inv, self.off, self.scale = t24(npu.inv.numpy()), t24(npu.off.numpy()), npu.in_scale
         self.q, self.s, self.b = Codes(npu.q[rows].numpy(), keep=True), npu.S[rows].numpy(), npu.B[rows].numpy()
 
     def encode(self, x):
@@ -101,7 +101,7 @@ class Ffn:
 
     def run(self, xn):
         k, d = float(self.k), xn.shape[1] // 2
-        q = np.clip(np.rint(r24(t24(xn.numpy()) * float(self.inv))), -128, 127)
+        q = np.clip(np.rint(r24(t24(xn.numpy()) * t24(self.inv))), -128, 127)
         hi, lo = (self.up.linear(v, self.s13, self.b13) for v in (q[:, :d], q[:, d:]))
         g, u = np.split(r24(hi + r24(lo / k)), 2, 1)
         seg = np.searchsorted(self.silu[:15], g, side="right")

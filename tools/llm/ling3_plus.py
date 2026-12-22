@@ -913,7 +913,7 @@ def linear_once(q_in, q_w, s, b):
 def ffn_once(x, P):
     """ffn2.emulate (host input split, one down slice) with single rounding."""
     f, d, k = P["q13"].shape[0] // 2, x.shape[1], float(P["k"])
-    q = np.clip(np.rint(r24(t24(ffn2.split_host(x, P["inv_x"], P["k"])) * float(np.float32(P["inv_x"])))), -128, 127)
+    q = np.clip(np.rint(r24(t24(ffn2.split_host(x, P["inv_x"], P["k"])) * t24(P["inv_x"]))), -128, 127)
     hi, lo = (linear_once(v, P["q13"], P["s13"], P.get("b13")) for v in (q[:, :d], q[:, d:]))
     gu = r24(hi + r24(lo / k))
     g, u = gu[:, :f], gu[:, f:]
@@ -932,7 +932,7 @@ def projection_device(npu, x):
     xs = x.float() * npu.in_scale
     gain = xs.abs().amax(1, keepdim=True).clamp_min(1e-8)
     xn = xs * (1.0 / gain)
-    t = r24(r24(t24(xn.numpy()) * npu.inv.double().numpy()) + npu.off.double().numpy())
+    t = r24(r24(t24(xn.numpy()) * t24(npu.inv.numpy())) + t24(npu.off.numpy()))
     q_in, q = np.clip(np.rint(t), -128, 127), npu.q.double().numpy()
     return xn, torch.from_numpy(linear_once(q_in, q, npu.S.numpy(), npu.B.numpy()).astype(np.float32))
 
