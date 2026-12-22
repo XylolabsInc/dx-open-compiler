@@ -2539,7 +2539,7 @@ pub struct Codes {
 }
 
 fn pwl(t: &Pwl, x: f32) -> f32 {
-    let seg = t.breaks.iter().take_while(|&&b| b <= x).count();
+    let seg = t.breaks.iter().take_while(|&&b| t15(b) <= x).count();
     add24(mul24(t15(t.slope[seg]), x), t15(t.icpt[seg]))
 }
 
@@ -2912,6 +2912,17 @@ mod tests {
         assert_eq!(head[0].get(0), 0, "prefetch first");
         let conv = head.iter().find(|c| c.get(0) == crate::m1a::CLS_LINEAR).unwrap();
         assert_eq!(conv.get(125), 0x841);
+    }
+
+    /// The device truncates breakpoints to FP24: 0.4 becomes 0.39999390, which opens the next segment.
+    #[test]
+    fn table_breakpoints_are_fp24() {
+        let mut t = Pwl { breaks: [100.0; 15], slope: [0.0; 16], icpt: [2.0; 16] };
+        (t.breaks[0], t.icpt[0]) = (0.4, 1.0);
+        let edge = t15(0.4);
+        assert!(edge < 0.4);
+        assert_eq!(pwl(&t, edge), 2.0);
+        assert_eq!(pwl(&t, f32::from_bits(edge.to_bits() - 0x100)), 1.0);
     }
 
     /// A residual after a table activation adds to the table's output (word 13 0x4000).

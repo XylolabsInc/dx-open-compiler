@@ -471,7 +471,7 @@ impl Words<'_> {
     fn pwl(&self) -> Result<Function> {
         let mut t = Pwl::linear(1.0);
         for (i, break_at) in t.breaks.iter_mut().enumerate() {
-            *break_at = self.finite(24 + i)?;
+            *break_at = fp24::truncate(self.finite(24 + i)?);
         }
         for i in 0..16 {
             t.slope[i] = fp24::truncate(self.finite(39 + i)?);
@@ -1598,4 +1598,29 @@ pub(crate) fn decode(index: usize, cmd: &Command, limits: Limits) -> Result<Step
     }
     step.fields = (0..CHECKSUM_WORD).filter(|&word| w.used[word].get()).collect();
     Ok(step)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The device truncates breakpoints to FP24 before it compares: 0.4 becomes 0.39999390.
+    #[test]
+    fn table_breakpoints_are_fp24() {
+        let mut cmd = Command::default();
+        for (i, b) in [-0.4, 0.4].into_iter().chain([100.0; 13]).enumerate() {
+            cmd.set_f32(24 + i, b);
+        }
+        for i in 0..16 {
+            cmd.set_f32(55 + i, i as f32);
+        }
+        let limits = Limits { input: 0, input_kind: Kind::F32, output: 0, weights: 0 };
+        let w = Words { index: 0, cmd: &cmd, used: std::array::from_fn(|_| Cell::new(false)), limits };
+        let table = w.pwl().unwrap();
+        let edge = fp24::truncate(0.4);
+        let step = |x: f32, n: i32| f32::from_bits(x.to_bits().wrapping_add_signed(n * 0x100));
+        assert!(edge < 0.4);
+        assert_eq!([step(edge, -1), edge, step(edge, 1)].map(|x| table.eval(x, 0.0)), [1.0, 2.0, 2.0]);
+        assert_eq!([step(-edge, 1), -edge, step(-edge, -1)].map(|x| table.eval(x, 0.0)), [0.0, 1.0, 1.0]);
+    }
 }
