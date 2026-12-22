@@ -23,7 +23,8 @@
           calibration SwiGLU product, the signs go into the `up` rows, `mlp_out` is compiled for the
           rotated input, and exact W2 rotation graphs (rot<W>_b<B>.dxnn, W <= 2048 wide) hold the
           blocks. The runtime sends the product to them as two INT8 planes (hi + lo / 256) and
-          combines the results (pack/quant.json version 3, `down_rotation`; main refuses it).
+          combines the results (pack/quant.json version 3, `down_rotation`; it needs a dx-open-runtime
+          that runs the down rotation, and older ones refuse the pack).
   ids     writes the same evaluation sequences as ids files for `dx_open_llm --trace`.
   score   KL and top-1 against FP32 for logits traced on a module (<stem>.logits.f32 files).
 
@@ -775,9 +776,19 @@ def build_layer(a, m, i, hidden, seqs, n):
     return hidden + out(xr)
 
 
+def check_rotation_options(a):
+    """Refuse option pairs that would quantize a rotated input with the unrotated input's statistics."""
+    if (a.rotate or a.rotate_down) and a.imatrix:
+        raise SystemExit("--rotate or --rotate-down with --imatrix: the importance of rotated inputs is not a "
+                         "diagonal; use one of them")
+    if a.rotate_down and a.rotate == "search":
+        raise SystemExit("--rotate-down with --rotate search: use --rotate fold (or no residual rotation)")
+
+
 @torch.no_grad()
 def build(a):
     global DEV
+    check_rotation_options(a)
     torch.set_num_threads(a.threads)
     DEV = torch.device(a.device)
     if DEV.type == "cuda":
@@ -789,12 +800,8 @@ def build(a):
     m = Qwen3(a.model)
     a.widths = bits_map(a.bits_map, m.L)
     a.imx, a.im = load_imatrix(a.imatrix) if a.imatrix else (None, None)
-    if a.rotate and a.im is not None:
-        raise SystemExit("--rotate with --imatrix: the importance of rotated inputs is not a diagonal; use one of them")
     a.rotations = {}
     a.down, a.down_keys, a.rot_graphs = {}, {}, {}
-    if a.rotate_down and a.rotate == "search":
-        raise SystemExit("--rotate-down with --rotate search: use --rotate fold (or no residual rotation)")
     m.to(DEV)
     a.fold = fold_rotation(m, signed=a.rotate == "fold-signed") if a.rotate in ("fold", "fold-signed") else None
     if a.imatrix_out:
