@@ -49,8 +49,9 @@ builder has no W5 or W7 path yet).
 Calibration: --ncal sequences of --seqlen tokens of --wiki-train (a text file) or WikiText-2
 train from `datasets`. Every graph is quantized on its inputs with all earlier graphs already
 running in their emulated device arithmetic. --device cuda runs the expert quantization and the
-exact emulations on a GPU, and --mixer-threads N the KDA and MLA mixers in N threads; a two-layer
-build came out byte-identical to the host build. --layers N builds the first N layers (no head;
+exact emulations on a GPU, and --mixer-threads N the KDA and MLA mixers in N threads. Eight layers
+matched the host build byte for byte except four FP32 bias values, 1 to 4 units apart in the last
+place, which the device's FP24 truncation makes equal. --layers N builds the first N layers (no head;
 --head adds one on layer N's output to check its form).
 """
 import argparse
