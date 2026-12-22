@@ -773,7 +773,7 @@ fn norm_graph(gamma: &[f32]) -> Dxnn {
 
 #[test]
 fn rmsnorm_in_sram_follows_its_formula_over_all_input_ranges() {
-    for width in [64, 128, 1024] {
+    for width in [64, 128, 1024, 2560] {
         let gamma: Vec<f32> = (0..width).map(|i| 0.5 + (i % 13) as f32 / 8.0).collect();
         let graph = Graph::from_dxnn(&norm_graph(&gamma)).unwrap();
         // These reach all three tables of the root, each with and without an exponent shift.
@@ -809,7 +809,7 @@ fn refuses_vector_forms_without_a_recording() {
     assert!(refused(&norm, &sram(0xa0), 17, two).contains("a square takes no factors"));
     assert!(refused(&norm, &sram(0x1080), 71, 0).contains("expected 0x1"));
 
-    let wide = norm_graph(&[1.0; 2048]);
+    let wide = norm_graph(&[1.0; 2624]);
     assert!(Graph::from_dxnn(&wide).err().unwrap().to_string().contains("no recording covers a sum"));
 
     // A product takes no factors, with a DRAM operand or with a constant.

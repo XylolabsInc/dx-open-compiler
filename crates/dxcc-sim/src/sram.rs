@@ -8,7 +8,7 @@ use crate::fp24::{add, affine, mul};
 /// Values one step of a reduction adds in a tree.
 pub(crate) const SUM_BLOCK: usize = 64;
 /// The widest sum with a recorded result.
-pub(crate) const MAX_SUM: usize = 1024;
+pub(crate) const MAX_SUM: usize = 2560;
 
 #[derive(Debug)]
 pub(crate) enum Op {
