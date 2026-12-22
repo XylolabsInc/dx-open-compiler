@@ -700,7 +700,9 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
     // outputs: DX-COM 2.5.1 writes other modes (0x200) at N = 64, which are not emitted here yet.
     let batch = match batch_input {
         Some(_) if p.n <= LANES => 0,
-        Some(_) => pixel_batch(p.k, px as usize),
+        // Only the full batch of the width (8 at K = 64, 4 at K = 128 and 192), the values in DX-COM's compiles. Fewer pixels
+        // than that would give 4 to 7 at K = 64, which no reference shows; those chunks stay unbatched.
+        Some(_) => Some(pixel_batch(p.k, px as usize)).filter(|&f| f == pixel_batch(p.k, 128)).unwrap_or(0),
         None if p.k < 9 => 4,
         None => 0,
     };

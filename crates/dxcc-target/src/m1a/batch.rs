@@ -299,6 +299,24 @@ mod tests {
     }
 
     #[test]
+    fn narrow_inputs_batch_only_at_the_full_batch() {
+        // Every chunk length of every S, short last chunks included: word 1 is the width's full batch or none.
+        let mut seen = std::collections::BTreeSet::new();
+        for (k, full, from) in [(64usize, 0x2080_2800u32, 29u32), (128, 0x2040_2800, 25), (192, 0x2040_2800, 37)] {
+            for n in [128, 1024, 2048] {
+                for seq in 1..=128 {
+                    for c in stream(k, n, seq).1.iter().filter(|c| c.get(0) == CLS_LINEAR) {
+                        let px = c.get(96);
+                        assert_eq!(c.get(1), if px >= from { full } else { 0x2000_0800 }, "{k}x{n} S={seq} pixels={px}");
+                        seen.insert((k, px));
+                    }
+                }
+            }
+        }
+        assert!((12..=30).all(|px| seen.contains(&(64, px))) && seen.contains(&(128, 24)) && seen.contains(&(192, 36)));
+    }
+
+    #[test]
     fn full_sequence_range_and_edge_shapes() {
         for seq in 1..=128 {
             stream(7680, 2048, seq);
