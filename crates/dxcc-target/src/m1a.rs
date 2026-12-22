@@ -683,8 +683,9 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
     let Tile { t, parity, start, rows: px } = tile;
     let prefix_units = p.weight_srcs().2;
     let (a, b) = (p.pe0[t], p.pe1[t]);
-    // In prefill, bit 2 ends every pixel loop, even with no new scale load.
-    let boundary = if batch_input.is_some() { start + px == p.px() } else { p.loads.iter().any(|l| l.tile == t + 1) };
+    // In prefill, bit 2 ends the pixel loop of every tile, even with no new scale load. A layer with one
+    // channel tile keeps its scales, and DX-COM 2.5.1 leaves the bit clear there.
+    let boundary = if batch_input.is_some() { p.tiles() > 1 && start + px == p.px() } else { p.loads.iter().any(|l| l.tile == t + 1) };
     let reload = if boundary { 0x4 } else { 0 };
     // a load split between prefetch and tile command leaves both PEs reading from position 0
     let (pos0, pos1) = if split_load(p, t) { (0, 0) } else { p.scale_pos[t] };
