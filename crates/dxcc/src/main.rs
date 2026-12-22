@@ -412,8 +412,10 @@ enum Cmd {
         float_out: Option<PathBuf>,
         /// Also write a probe graph to DIR/g.dxnn whose output is every image of the graph (the
         /// whole OUTPUT region), DIR/map.json (each image's place and quantization), and with
-        /// --emulate the host model's codes of every image (DIR/img_I.npy, [N, H, W, C]) and each
-        /// convolution's values before rounding (DIR/pre_I.npy)
+        /// --emulate the host model's codes of every INT8 image (DIR/img_I.npy, [N, H, W, C]), the
+        /// values of every FP32 image of a cut graph (DIR/fp_I.npy, same shape) and each
+        /// convolution's values before rounding (DIR/pre_I.npy). With a cut, --emu-part chooses
+        /// the graph
         #[arg(long)]
         probe: Option<PathBuf>,
         /// Activation ranges from the calibration images: minmax, mse (least squared INT8 error)
@@ -438,7 +440,7 @@ enum Cmd {
         host_out: Vec<String>,
         /// With a cut: the graph whose inputs --emulate gives (0 the image, 1 the byte input
         /// as float32 [N, bytes]); writes the codes of its exported images (img_I.npy) and its
-        /// FP32 outputs (fp_I.npy) into DIR/emuK
+        /// FP32 outputs (fp_I.npy) into DIR/emuK. Also the graph that --probe writes
         #[arg(long, default_value_t = 0)]
         emu_part: usize,
     },
@@ -636,6 +638,60 @@ fn write_graph_with_input(
         bail!("the graph fails validation:\n{}", issues.join("\n"));
     }
     dx.write(output)?;
+    Ok(())
+}
+
+/// The logical input shape of a CNN graph: a byte graph's own packed shape, [1, H, W, 3] for RGB
+/// bytes, else the model's input shape.
+fn cnn_input_shape(bytes: Option<&[usize]>, rgb: bool, model_input: &[usize]) -> Vec<usize> {
+    match bytes {
+        Some(packed) => packed.to_vec(),
+        None if rgb => vec![1, model_input[2], model_input[3], 3],
+        None => model_input.to_vec(),
+    }
+}
+
+/// `dxcc cnn --probe DIR`: DIR/g.dxnn returns the whole OUTPUT region, DIR/map.json places each
+/// image in it, and w_I.npy and sb_I.npy hold the weights, scales and biases of convolution I.
+fn write_probe(dir: &std::path::Path, g: &dxcc_target::m1a_cnn::CnnGraph, profile: &str, rgb: bool, model_input: &[usize]) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let (pg, at) = dxcc_target::m1a_cnn::compile_probe(g)?;
+    let input = cnn_input_shape(g.bytes_in.then_some(&pg.input.shape_encoded[..]), rgb, model_input);
+    let shapes = (input, vec![1, pg.output.size / 4]);
+    write_graph_shaped(&pg, "cnn", profile, &dir.join("g.dxnn"), shapes)?;
+    std::fs::write(dir.join("map.json"), dxcc::cnn::probe_map(g, &at).to_string())?;
+    for op in &g.ops {
+        if let dxcc_target::m1a_cnn::Op::Conv(cv) = op {
+            let n = cv.spec.n;
+            let q: Vec<f32> = cv.q.iter().map(|&v| v as f32).collect();
+            npy::write_f32(dir.join(format!("w_{}.npy", cv.y)), &[n, q.len() / n], &q)?;
+            let sb: Vec<f32> = cv.scale.iter().chain(&cv.bias).copied().collect();
+            npy::write_f32(dir.join(format!("sb_{}.npy", cv.y)), &[2, n], &sb)?;
+        }
+    }
+    println!("{}: probe of {} images, OUTPUT {} B", dir.join("g.dxnn").display(), at.len(), pg.output.size);
+    Ok(())
+}
+
+/// The host model's values of every image for a probe: INT8 codes (img_I.npy), FP32 results
+/// (fp_I.npy) and each convolution's values before rounding (pre_I.npy).
+fn write_probe_values(dir: &std::path::Path, g: &dxcc_target::m1a_cnn::CnnGraph, traces: &[dxcc_target::m1a_cnn::Trace]) -> Result<()> {
+    let frames = traces.len();
+    for (i, im) in g.images.iter().enumerate() {
+        let (name, v): (_, Vec<f32>) = if im.fp32 {
+            ("fp", traces.iter().filter_map(|t| t.fp32[i].as_ref()).flatten().copied().collect())
+        } else {
+            let codes = traces.iter().filter_map(|t| t.codes[i].as_ref());
+            ("img", codes.flat_map(|k| k.v.iter().map(|&v| v as f32)).collect())
+        };
+        if v.len() == frames * im.c * im.pixels() {
+            npy::write_f32(dir.join(format!("{name}_{i}.npy")), &[frames, im.h, im.w, im.c], &v)?;
+        }
+        let pre: Vec<f32> = traces.iter().filter_map(|t| t.pre[i].clone()).flatten().collect();
+        if !pre.is_empty() {
+            npy::write_f32(dir.join(format!("pre_{i}.npy")), &[frames, pre.len() / frames], &pre)?;
+        }
+    }
     Ok(())
 }
 
@@ -1305,13 +1361,7 @@ fn main() -> Result<()> {
                 let mut placed = Vec::new();
                 for (k, part) in c.parts.iter().enumerate() {
                     let (pg, at) = dxcc_target::m1a_cnn::compile_placed(&part.graph)?;
-                    let ishape = if part.graph.bytes_in {
-                        pg.input.shape_encoded.clone()
-                    } else if rgb.is_some() {
-                        vec![1, c.input_shape[2], c.input_shape[3], 3]
-                    } else {
-                        c.input_shape.clone()
-                    };
+                    let ishape = cnn_input_shape(part.graph.bytes_in.then_some(&pg.input.shape_encoded[..]), rgb.is_some(), &c.input_shape);
                     let path = output.join(format!("g{k}.dxnn"));
                     write_graph_shaped(&pg, "cnn", &profile, &path, (ishape, vec![1, pg.output.size / 4]))?;
                     println!(
@@ -1375,6 +1425,10 @@ fn main() -> Result<()> {
                         }
                     }
                 }
+                if let Some(dir) = &probe {
+                    let part = c.parts.get(emu_part).context("--emu-part: no such graph")?;
+                    write_probe(dir, &part.graph, &profile, rgb.is_some(), &c.input_shape)?;
+                }
                 if let Some(inp) = emulate {
                     use rayon::prelude::*;
                     let part = c.parts.get(emu_part).context("--emu-part: no such graph")?;
@@ -1383,6 +1437,9 @@ fn main() -> Result<()> {
                     let xs: Vec<Vec<f32>> = a.data.chunks(per).map(<[f32]>::to_vec).collect();
                     let traces: Vec<_> =
                         xs.par_iter().map(|x| dxcc_target::m1a_cnn::emulate_trace(&part.graph, x)).collect::<Result<_, _>>()?;
+                    if let Some(dir) = &probe {
+                        write_probe_values(dir, &part.graph, &traces)?;
+                    }
                     let dir = output.join(format!("emu{emu_part}"));
                     std::fs::create_dir_all(&dir)?;
                     for &o in &part.graph.outputs {
@@ -1440,25 +1497,7 @@ fn main() -> Result<()> {
                 }
             }
             if let Some(dir) = &probe {
-                std::fs::create_dir_all(dir)?;
-                let (pg, at) = dxcc_target::m1a_cnn::compile_probe(&c.graph)?;
-                let words = pg.output.size / 4;
-                let ishape = match rgb {
-                    Some(_) => vec![1, c.input_shape[2], c.input_shape[3], 3],
-                    None => c.input_shape.clone(),
-                };
-                write_graph_shaped(&pg, "cnn", &profile, &dir.join("g.dxnn"), (ishape, vec![1, words]))?;
-                std::fs::write(dir.join("map.json"), dxcc::cnn::probe_map(&c.graph, &at).to_string())?;
-                for op in &c.graph.ops {
-                    if let dxcc_target::m1a_cnn::Op::Conv(cv) = op {
-                        let n = cv.spec.n;
-                        let q: Vec<f32> = cv.q.iter().map(|&v| v as f32).collect();
-                        npy::write_f32(dir.join(format!("w_{}.npy", cv.y)), &[n, q.len() / n], &q)?;
-                        let sb: Vec<f32> = cv.scale.iter().chain(&cv.bias).copied().collect();
-                        npy::write_f32(dir.join(format!("sb_{}.npy", cv.y)), &[2, n], &sb)?;
-                    }
-                }
-                println!("{}: probe of {} images, OUTPUT {} B", dir.join("g.dxnn").display(), at.len(), pg.output.size);
+                write_probe(dir, &c.graph, &profile, rgb.is_some(), &c.input_shape)?;
             }
             if let Some(inp) = emulate {
                 let a = npy::read(&inp)?;
@@ -1468,18 +1507,7 @@ fn main() -> Result<()> {
                     use rayon::prelude::*;
                     let traces: Vec<_> =
                         xs.par_iter().map(|x| dxcc_target::m1a_cnn::emulate_trace(&c.graph, x)).collect::<Result<_, _>>()?;
-                    for (i, im) in c.graph.images.iter().enumerate() {
-                        let codes: Vec<f32> =
-                            traces.iter().filter_map(|t| t.codes[i].as_ref()).flat_map(|k| k.v.iter().map(|&v| v as f32)).collect();
-                        if codes.len() == xs.len() * im.c * im.pixels() {
-                            npy::write_f32(dir.join(format!("img_{i}.npy")), &[xs.len(), im.h, im.w, im.c], &codes)?;
-                        }
-                        let pre: Vec<f32> = traces.iter().filter_map(|t| t.pre[i].clone()).flatten().collect();
-                        if !pre.is_empty() {
-                            let per = pre.len() / xs.len();
-                            npy::write_f32(dir.join(format!("pre_{i}.npy")), &[xs.len(), per], &pre)?;
-                        }
-                    }
+                    write_probe_values(dir, &c.graph, &traces)?;
                 }
                 let ys = run(&xs)?;
                 let flat: Vec<f32> = ys.concat();
@@ -1897,6 +1925,14 @@ mod tests {
         assert_eq!(parse(&[]), Some(false));
         assert_eq!(parse(&["--resident"]), Some(true));
         assert_eq!(parse(&["--resident", "--no-resident"]), None);
+    }
+
+    #[test]
+    fn cnn_input_shape_follows_the_input_kind() {
+        let model = [1, 3, 480, 640];
+        assert_eq!(cnn_input_shape(None, false, &model), [1, 3, 480, 640]);
+        assert_eq!(cnn_input_shape(None, true, &model), [1, 480, 640, 3]);
+        assert_eq!(cnn_input_shape(Some(&[1, 20, 64, 3]), true, &model), [1, 20, 64, 3]);
     }
 
     #[test]
