@@ -695,8 +695,10 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
     // a load split between prefetch and tile command leaves both PEs reading from position 0
     let (pos0, pos1) = if split_load(p, t) { (0, 0) } else { p.scale_pos[t] };
     c.set(0, CLS_LINEAR);
-    // K = 8 always batches pixels by 4. In prefill a narrow input batches as a 1x1 kernel does.
+    // K = 8 always batches pixels by 4. In prefill a narrow input batches as a 1x1 kernel does, but only above 64
+    // outputs: DX-COM 2.5.1 writes other modes (0x200) at N = 64, which are not emitted here yet.
     let batch = match batch_input {
+        Some(_) if p.n <= LANES => 0,
         Some(_) => pixel_batch(p.k, px as usize),
         None if p.k < 9 => 4,
         None => 0,

@@ -264,6 +264,11 @@ mod tests {
             (256, 1536, 128, 0x2000_0800),
             (320, 1024, 128, 0x2000_0800),
             (2048, 2048, 128, 0x2000_0800),
+            (64, 128, 128, 0x2080_2800),
+            // 64 outputs: not DX-COM's word, but unchanged from the emitter before narrow inputs batched
+            (64, 64, 128, 0x2000_0800),
+            (128, 64, 128, 0x2000_0800),
+            (192, 64, 128, 0x2000_0800),
         ] {
             let (_, cmds) = stream(k, n, seq);
             for c in cmds.iter().filter(|c| c.get(0) == CLS_LINEAR) {
