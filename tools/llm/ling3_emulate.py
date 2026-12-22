@@ -9,15 +9,17 @@
          (`dx_open_llm --ling3-sim PACK --sim PATH`), so its whole decoder runs on long prompts in
          minutes; dxcc-sim starts a process and walks the weights for every call.
   check  ling3_emulate.py check --out PACK --ckpt DIR --seqs FILE.json [--trace DIR] [--report FILE]
-         Feeds each sequence through the builder's own model (ling3_plus.py's mixers, router and row
-         layouts, none of the runner's code). Every generated token must be its argmax. FILE.json is
+         Compares a runner with the builder's own model (ling3_plus.py's mixers, router and row
+         layouts, none of the runner's code). FILE.json is
          [{"id": "...", "ids": [prompt and generated tokens], "n_prompt": N}, ...].
-         With --trace, a `dx_open_llm --trace` folder of the first sequence, it also checks every host
-         step of the runner on its own: the builder's mixers, router and sums take the graph outputs
-         the runner recorded, and what they give for the next graph must be what the runner sent it,
-         with the same experts. The first difference names the step that is wrong. (Without the
-         recorded outputs the two would drift apart: they round differently in FP32, and one INT8 code
-         that flips is a 1 percent difference a few layers on.)
+         With --trace, a `dx_open_llm --trace` folder of the one sequence in FILE.json, it checks each
+         host step on its own: the builder's mixers, router and sums take the graph outputs the runner
+         recorded, and what they give must be what the runner sent the next graph (every call, both
+         input planes), with the same experts and the same tokens. `first` names the first step that
+         is wrong; later ones may only follow from it.
+         Without --trace the two run apart. They round differently in FP32, one INT8 code that flips
+         grows over the layers, and near ties can go either way: a sequence with a differing token is
+         inconclusive, not passed. Exit status: 0 passed, 1 wrong, 3 inconclusive.
   replay ling3_emulate.py replay --out PACK --ckpt DIR --trace DIR
          Every call of a trace recorded on the device must come out bit for bit.
 
@@ -29,7 +31,9 @@ import argparse
 import json
 import os
 import re
+import signal
 import socketserver
+import stat
 import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +47,7 @@ import ffn2  # noqa: E402
 import ling3_plus as L  # noqa: E402
 from ling3_plus import r24, t24  # noqa: E402
 
+EDGE = 1e-3  # of an INT8 step: how far FP32 rounding moves a plane off its grid
 FAR = 1e-4  # a relative difference after one host step that FP32 rounding does not explain
 
 
@@ -162,14 +167,15 @@ class Pack:
 
     def trace(self, d):
         """(input file, graph, table offset or None) of a trace folder's calls, in order."""
-        for f in sorted(Path(d).glob("*.in")):
+        for f in sorted(Path(d).glob("*.in"), key=lambda f: int(f.name.split("-")[0])):
             m = re.fullmatch(r"\d+-g(\d+)-.+?(?:-at(\d+))?\.in", f.name)
             yield f, self.order[int(m[1])], None if m[2] is None else int(m[2])
 
     def recorded(self, d, steps):
-        """A trace's first `steps` tokens: {graph: input rows}, {graph: output rows} and, for expert
-        graphs, {graph: [{expert: output row} a step]}."""
-        sent, got, runs, step = {}, {}, {}, -1
+        """A trace's first `steps` tokens: {graph: input rows}, {graph: output rows}, for expert graphs
+        {graph: [{expert: output row} a step]}, and the (step, graph) of expert calls whose input is
+        not their layer's first one."""
+        sent, got, runs, odd, step = {}, {}, {}, [], -1
         load = lambda f: torch.from_numpy(np.fromfile(f, "<f4"))
         for f, g, off in self.trace(d):
             step += g == self.order[0]
@@ -184,29 +190,42 @@ class Pack:
             if len(rows) == step:
                 rows.append({})
                 sent.setdefault(g, []).append(load(f))
+            elif not torch.equal(sent[g][step], load(f)):  # a NaN is unequal too
+                odd.append((step, g))
+            if self.expert(g, off) in rows[step]:
+                odd.append((step, g))
             rows[step][self.expert(g, off)] = y
-        return {g: torch.stack(v) for g, v in sent.items()}, {g: torch.stack(v) for g, v in got.items()}, runs
+        short = sorted(g for g in self.order if len(sent.get(g, [])) != steps)
+        if short:
+            raise SystemExit(f"{d}: {short[0]} has {len(sent.get(short[0], []))} steps, want {steps}")
+        return {g: torch.stack(v) for g, v in sent.items()}, {g: torch.stack(v) for g, v in got.items()}, runs, odd
 
     def model(self, ids, first, trace=None):
         """The builder's model over `ids`: logits from position `first` on. With `trace`, the graphs
         return what the runner recorded, and each host step is compared with the runner's: also a
-        report {"steps", "largest", "first", "expert_choices_differ"}."""
+        report {"steps", "largest", "wrong_inputs", "wrong_expert_choices", "first"}."""
         cfg, n = self.cfg, len(ids)
         nh, hd, width = cfg["num_attention_heads"], cfg["head_dim"], cfg["hidden_size"]
         rot = L.rotation(width) if json.loads((self.out / "pack" / "quant.json").read_text())["rotation_fold"] else \
             torch.eye(width, dtype=torch.float64)
         h = torch.from_numpy(np.array(np.memmap(self.out / "pack" / "embed.f32", "<f4", mode="r").reshape(-1, width)[ids]))
-        sent, got, runs = self.recorded(trace, n) if trace else ({}, {}, {})
-        largest, off_by, choices = {}, [], []
+        sent, got, runs, odd = self.recorded(trace, n) if trace else ({}, {}, {}, [])
+        largest, off_by, choices = {}, [(s, g) for s, g in odd], []
 
         def compare(graph, op, v):
-            x = sent[graph]
-            want = op.encode(v)[0]
-            if isinstance(op, Ffn):  # the value both planes hold: the low plane alone jumps at a rounding edge
-                x, want = x[:, :width] + x[:, width:] / float(op.k), v
+            x = sent[graph].double()
+            want = op.encode(v)[0].double()
+            good = torch.ones(len(x), dtype=torch.bool)
+            if isinstance(op, Ffn):
+                # At a rounding edge the high plane may take either code, so the planes are not compared one by
+                # one: high on the grid of 1 / inv, low within half a step of it, and their sum the value.
+                hi, lo, want = x[:, :width] * float(op.inv), x[:, width:] * float(op.inv) / float(op.k), v.double()
+                inside = (hi.abs() < 126.5) & ((lo.abs() - 0.5) > EDGE)
+                good = ((hi - hi.round()).abs() <= EDGE).all(1) & ~inside.any(1) & (hi.abs() <= 127 + EDGE).all(1)
+                x = (hi + lo) / float(op.inv)
             d = (x - want).norm(dim=1) / want.norm(dim=1)
-            largest[graph] = float(d.max())
-            off_by.extend((int(s), graph) for s in (d > FAR).nonzero().flatten())
+            largest[graph] = float(d.nan_to_num(float("inf")).max())
+            off_by.extend((int(s), graph) for s in (~(good & (d <= FAR))).nonzero().flatten())
 
         def run(entries, v):
             outs = []
@@ -264,8 +283,9 @@ class Pack:
         if not trace:
             return logits
         at = {g: i for i, g in enumerate(self.order)}
-        report = {"steps": n, "largest": max((d, g) for g, d in largest.items()), "off": len(off_by),
-                  "first": min(((s, at[g], g) for s, g in off_by), default=None), "expert_choices_differ": len(choices)}
+        wrong = [(s, at[g], g, "input") for s, g in off_by] + [(s, at[g], g, "expert choice") for s, g in choices]
+        report = {"steps": n, "largest": max((d, g) for g, d in largest.items()), "wrong_inputs": len(off_by),
+                  "wrong_expert_choices": len(choices), "first": min(wrong, key=lambda w: (*w[:2], w[3] != "input"), default=None)}
         return logits, report
 
 
@@ -282,25 +302,32 @@ def replay(pack, trace):
 
 
 def check(pack, seqs, trace, report):
-    res = []
-    for j, x in enumerate(json.loads(Path(seqs).read_text())):
+    """0 passed, 1 wrong, 3 inconclusive."""
+    items = json.loads(Path(seqs).read_text())
+    if not items or (trace and len(items) != 1):
+        raise SystemExit("--seqs needs a sequence, and exactly one with --trace")
+    res, status = [], 0
+    for x in items:
         first = x["n_prompt"] - 1
-        logits = pack.model(x["ids"][:-1], first)
+        out = pack.model(x["ids"][:-1], first, trace)
+        logits, steps = out if trace else (out, None)
         want = torch.tensor(x["ids"][x["n_prompt"]:])
         top = logits.topk(2, -1)
         miss = (top[1][:, 0] != want).nonzero().flatten().tolist()
         r = {"id": x["id"], "steps": len(want), "differ": len(miss), "smallest_gap": float((top[0][:, 0] - top[0][:, 1]).min()),
              "first": [{"step": i, "runner": int(want[i]), "builder": int(top[1][i, 0]),
                         "margin": float(top[0][i, 0] - logits[i, want[i]])} for i in miss[:5]]}
-        if trace and j == 0:
-            r["host_steps"] = pack.model(x["ids"][:-1], first, trace)[1]
+        if trace:
+            r["host_steps"] = steps
+            r["result"] = "wrong" if miss or steps["first"] or not torch.isfinite(logits).all() else "passed"
+        else:
+            r["result"] = "inconclusive" if miss else "passed"
+        status = max(status, {"passed": 0, "inconclusive": 3, "wrong": 1}[r["result"]])
         res.append(r)
         print(json.dumps(r), flush=True)
     if report:
         Path(report).write_text(json.dumps(res, indent=1) + "\n")
-    return bool(res) and all(
-        r["differ"] == 0 and ("host_steps" not in r or r["host_steps"]["off"] + r["host_steps"]["expert_choices_differ"] == 0)
-        for r in res)
+    return status
 
 
 def serve(pack, path, workers, threads):
@@ -313,7 +340,12 @@ def serve(pack, path, workers, threads):
                 if a[0] != "run" or a[a.index("--frames") + 1] != "1":
                     raise ValueError(f"only run ... --frames 1 is served, not {a}")
                 off = int(a[a.index("--weights-offset") + 1]) if "--weights-offset" in a else None
-                op = pack.op(str(Path(a[1]).resolve().relative_to(root)), off)
+                graph = Path(a[1]).resolve()
+                if "--weights" in a and not Path(a[a.index("--weights") + 1]).samefile(graph.parent / "table.bin"):
+                    raise ValueError(f"{a[a.index('--weights') + 1]} is not the table of {a[1]}")
+                if (off is None) == (graph.name == "experts.dxnn"):
+                    raise ValueError("an expert graph, and only that, runs with --weights and --weights-offset")
+                op = pack.op(str(graph.relative_to(root)), off)
                 op.run(torch.from_numpy(np.fromfile(a[2], "<f4"))[None])[0].numpy().astype("<f4").tofile(a[3])
                 self.wfile.write(b"ok\n")
             except Exception as e:
@@ -328,12 +360,27 @@ def serve(pack, path, workers, threads):
             c.setblocking(True)
             return c, a
 
-    Path(path).unlink(missing_ok=True)
+    if Path(path).exists():
+        if not stat.S_ISSOCK(Path(path).stat().st_mode):
+            raise SystemExit(f"{path} exists and is not a socket")
+        Path(path).unlink()
     server = Server(path, Handler)
     server.socket.setblocking(False)  # the workers share it; the one that loses the race waits again
+    children = []
     for _ in range(workers - 1):
-        if os.fork() == 0:
+        pid = os.fork()
+        if pid == 0:
+            children = []
             break
+        children.append(pid)
+
+    def stop(*_):  # the workers go with the process that was started
+        for pid in children:
+            os.kill(pid, signal.SIGTERM)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     torch.set_num_threads(threads)
     print(f"serving {path}", flush=True)
     server.serve_forever()
@@ -362,7 +409,7 @@ def main():
     pack = Pack(a.out, a.ckpt)
     if a.mode == "serve":
         serve(pack, a.socket, a.workers, a.threads)
-    sys.exit(0 if (replay(pack, a.trace) if a.mode == "replay" else check(pack, a.seqs, a.trace, a.report)) else 1)
+    sys.exit((0 if replay(pack, a.trace) else 1) if a.mode == "replay" else check(pack, a.seqs, a.trace, a.report))
 
 
 if __name__ == "__main__":
