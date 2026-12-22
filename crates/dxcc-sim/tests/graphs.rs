@@ -553,6 +553,14 @@ fn rgb_images_match_the_host_model_through_both_formatters() {
                 "{error}"
             );
         };
+        // Nor may the result that the next patch command stores.
+        if patches {
+            let next = &cmds[format + 1];
+            for (store, banks) in [(143, 120), (228, 205)] {
+                let result = next.get(banks) >> 16 & 0xff;
+                refused(format + 1, &[(store, 0x400_0000 + (result << 11))], store);
+            }
+        }
         for command in [0, format] {
             let (pe0, pe1) = (cmds[command].get(120), cmds[command].get(205));
             refused(command, &[(120, pe0 & 0xff00_ffff | (pe0 & 0xff) << 16)], 120);

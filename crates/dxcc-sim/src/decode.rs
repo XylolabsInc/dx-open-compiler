@@ -1330,6 +1330,18 @@ impl Words<'_> {
     }
 }
 
+/// Operand and result of each PE of an RGB command, as (start, length) in SRAM.
+fn rgb_areas(compute: &Compute) -> Vec<(usize, usize)> {
+    match compute {
+        Compute::Bytes(spans) => spans.iter().flat_map(|s| [(s.source, s.count), (s.dest, s.count)]).collect(),
+        Compute::Pixels(s) => vec![(s.source, RGB * s.count), (s.dest, LANES * s.count)],
+        Compute::Patches(pes) => {
+            pes.iter().flat_map(|pe| [(pe.source, RGB * pe.window.input_pixels()), (pe.dest, LANES * pe.window.pixels())]).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 pub(crate) fn decode(index: usize, cmd: &Command, limits: Limits) -> Result<Step> {
     let w = Words { index, cmd, used: std::array::from_fn(|_| Cell::new(false)), limits };
     w.ensure(CHECKSUM_WORD, cmd.checksum_ok(), "bad command checksum")?;
@@ -1536,6 +1548,11 @@ pub(crate) fn decode(index: usize, cmd: &Command, limits: Limits) -> Result<Step
     if class != 0 {
         for b in [0, PE1] {
             step.stores.extend(w.store(139 + b, output_kind)?);
+        }
+        // Whether the card reads a store's source before the same command overwrites it is not recorded.
+        for (store, (at, len)) in step.stores.iter().flat_map(|s| rgb_areas(&step.compute).into_iter().map(move |a| (s, a))) {
+            let apart = store.sram + store.total() <= at || at + len <= store.sram;
+            w.ensure(store.word + 4, apart, "the stored result and the areas of an RGB command overlap")?;
         }
         if matches!(class, CLS_STORE | CLS_STORE_INPUT) {
             w.ensure(139, !step.stores.is_empty(), "store has no transfer")?;
