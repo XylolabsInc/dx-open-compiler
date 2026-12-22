@@ -105,4 +105,21 @@ mod tests {
         (row[0], row[64], row[128], row[192]) = (1.0, small, -1.0, small);
         assert_eq!(sum(&row), small);
     }
+
+    #[test]
+    fn sram_operations_have_no_denormals() {
+        let min = f32::MIN_POSITIVE;
+        let alu = |op, scale, bias, rhs| Alu { src: 0, dst: 0, count: 1, rhs, row: 1, repeat: 1, scale, bias, other: 1.0, op };
+        let same = |alu: Alu, a: f32, b: f32, want: f32| assert_eq!(alu.eval(&[a], &[b])[0].to_bits(), want.to_bits(), "{a:e}, {b:e}");
+        same(alu(Op::Affine, 1.0, -0.5 * min, None), 0.0, 0.0, 0.0);
+        same(alu(Op::Affine, 0.5 * min, 0.0, None), 1e30, 0.0, 0.0);
+        same(alu(Op::Affine, 1.0, -min, None), 1.5 * min, 0.0, 0.0);
+        same(alu(Op::Affine, 1.0, -1.5 * min, None), min, 0.0, -0.0);
+        // recorded: an underflowing product is +0, a product with a zero keeps its sign
+        same(alu(Op::Multiply, 1.0, 0.0, Some(0)), -1e-20, 1e-20, 0.0);
+        same(alu(Op::Multiply, 1.0, 0.0, Some(0)), 0.0, -1.0, -0.0);
+        assert_eq!(sum(&[1.5 * min, -min]).to_bits(), 0);
+        assert_eq!(sum(&[min, -1.5 * min]).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(sum(&[0.5 * min, 4.0 * min]), 4.0 * min);
+    }
 }

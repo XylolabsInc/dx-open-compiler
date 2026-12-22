@@ -44,14 +44,31 @@ pub fn r24(x: f64) -> f32 {
     f64::from_bits((u + (1u64 << 36) - 1 + lsb) & !((1u64 << 37) - 1)) as f32
 }
 
-/// FP24 product of two FP24 values, rounded once.
-pub fn mul24(a: f32, b: f32) -> f32 {
-    r24(a as f64 * b as f64)
+/// FP24 has no denormals: a magnitude below 2^-126 reads as a zero of the same sign.
+///
+/// DX-M1 recordings show this for constants, stored values and intermediate results of the
+/// accumulator, the elementwise operations and the activation table, and for the sign wherever it
+/// reaches an output. A denormal table breakpoint is not covered by a recording.
+pub fn flush24(x: f32) -> f32 {
+    if x.is_subnormal() { 0.0f32.copysign(x) } else { x }
 }
 
-/// FP24 sum of two FP24 values, rounded once.
+/// FP24 product of two FP24 values, rounded once.
+///
+/// A product that underflows is +0, whatever its sign; a product with a zero keeps its sign.
+/// Recordings show both for products of two operands in SRAM, down to about 2^-136. Below that, and
+/// elsewhere, where an addition follows and hides the sign, it is an assumption.
+pub fn mul24(a: f32, b: f32) -> f32 {
+    // FP64 holds the product exactly, FP32 may already have lost it
+    let exact = f64::from(flush24(a)) * f64::from(flush24(b));
+    let y = r24(exact);
+    if exact != 0.0 && y.abs() < f32::MIN_POSITIVE { 0.0 } else { y }
+}
+
+/// FP24 sum of two FP24 values, rounded once. A sum that underflows is a zero of its sign: without
+/// denormals both values are multiples of 2^-141, so FP32 still holds every sum other than zero.
 pub fn add24(a: f32, b: f32) -> f32 {
-    r24(a as f64 + b as f64)
+    flush24(r24(f64::from(flush24(a)) + f64::from(flush24(b))))
 }
 
 /// The device's input conversion of one value (FORMAT.md section 2.1).
@@ -2539,7 +2556,8 @@ pub struct Codes {
 }
 
 fn pwl(t: &Pwl, x: f32) -> f32 {
-    let seg = t.breaks.iter().take_while(|&&b| t15(b) <= x).count();
+    let x = flush24(x);
+    let seg = t.breaks.iter().take_while(|&&b| flush24(t15(b)) <= x).count();
     add24(mul24(t15(t.slope[seg]), x), t15(t.icpt[seg]))
 }
 
@@ -2829,6 +2847,39 @@ mod tests {
         assert_eq!(r15(x as f32), 1.0);
         assert_eq!(add24(1.5, -1.25), 0.25);
         assert_eq!(mul24(3.0, 0.5), 1.5);
+    }
+
+    #[test]
+    fn fp24_has_no_denormals() {
+        let min = f32::MIN_POSITIVE;
+        let same = |x: f32, want: f32| assert_eq!(x.to_bits(), want.to_bits(), "{x:e} instead of {want:e}");
+        // operands read as zeros of their sign
+        same(flush24(0.5 * min), 0.0);
+        same(flush24(-0.5 * min), -0.0);
+        same(mul24(0.5 * min, 1e30), 0.0);
+        same(mul24(-0.5 * min, 1e30), -0.0);
+        same(add24(-0.5 * min, -0.0), -0.0);
+        same(add24(-0.5 * min, 0.0), 0.0);
+        same(add24(-0.5 * min, 4.0 * min), 4.0 * min);
+        // a sum of normal values keeps its sign, a product does not
+        same(add24(1.5 * min, -min), 0.0);
+        same(add24(min, -1.5 * min), -0.0);
+        same(mul24(min, 0.5), 0.0);
+        same(mul24(-min, 0.5), 0.0);
+        // also where FP32 has no value left for the product
+        same(mul24(-1e-30, 1e-30), 0.0);
+        same(mul24(1e-30, -1e-30), 0.0);
+        same(mul24(-min, min), 0.0);
+        // the smallest sum
+        let ulp = min / 32768.0;
+        same(add24(min, -(min + ulp)), -0.0);
+        same(add24(min + ulp, -min), 0.0);
+        // a true zero is no underflow
+        same(mul24(0.0, -1.0), -0.0);
+        // the limit itself stays, also when only rounding reaches it
+        same(mul24(-min, 1.0), -min);
+        let step = 1.0 / 32768.0;
+        same(mul24(min * (1.0 + step), 1.0 - step), min);
     }
 
     /// The device rounds the average half away from zero (silicon, FORMAT.md section 4d).

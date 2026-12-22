@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-pub(crate) use dxcc_target::m1a_cnn::{add24 as add, mul24 as mul, r24 as round, t15 as truncate};
+pub(crate) use dxcc_target::m1a_cnn::{add24 as add, flush24 as flush, mul24 as mul, r24 as round, t15 as truncate};
 
 pub(crate) fn affine(x: f32, scale: f32, offset: f32) -> f32 {
     add(mul(x, scale), offset)
@@ -33,5 +33,20 @@ mod tests {
         assert_eq!(round(16_777_473.0), 16_777_728.0);
         assert_eq!(round(16_777_472.0), 16_777_216.0);
         assert_eq!(round(-16_777_473.0), -16_777_728.0);
+    }
+
+    #[test]
+    fn accumulator_output_has_no_denormals() {
+        let min = f32::MIN_POSITIVE;
+        let same = |x: f32, want: f32| assert_eq!(x.to_bits(), want.to_bits(), "{x:e} instead of {want:e}");
+        // the bias alone, behind a sum of either sign
+        same(mac_output(0, 1.0, -0.5 * min), 0.0);
+        same(mac_output(-7, 0.5 * min, -0.5 * min), -0.0);
+        // the scale alone
+        same(mac_output(1 << 20, 0.5 * min, 0.0), 0.0);
+        // only the final sum
+        same(mac_output(3, min, -2.5 * min), 0.0);
+        same(mac_output(2, min, -2.5 * min), -0.0);
+        same(mac_output(3, min, -2.0 * min), min);
     }
 }

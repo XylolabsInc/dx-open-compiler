@@ -98,6 +98,7 @@ impl Function {
             Self::Add => fp24::add(a, b),
             Self::Mul => fp24::mul(a, b),
             Self::Table(table) => {
+                let a = fp24::flush(a);
                 let seg = table.breaks.partition_point(|&v| v <= a);
                 fp24::affine(a, table.slope[seg], table.icpt[seg])
             }
@@ -471,7 +472,7 @@ impl Words<'_> {
     fn pwl(&self) -> Result<Function> {
         let mut t = Pwl::linear(1.0);
         for (i, break_at) in t.breaks.iter_mut().enumerate() {
-            *break_at = fp24::truncate(self.finite(24 + i)?);
+            *break_at = fp24::flush(fp24::truncate(self.finite(24 + i)?));
         }
         for i in 0..16 {
             t.slope[i] = fp24::truncate(self.finite(39 + i)?);
@@ -1622,5 +1623,33 @@ mod tests {
         assert!(edge < 0.4);
         assert_eq!([step(edge, -1), edge, step(edge, 1)].map(|x| table.eval(x, 0.0)), [1.0, 2.0, 2.0]);
         assert_eq!([step(-edge, 1), -edge, step(-edge, -1)].map(|x| table.eval(x, 0.0)), [0.0, 1.0, 1.0]);
+    }
+
+    /// Elementwise scale, addition and product, and the parts of a table, without denormals.
+    #[test]
+    fn vector_functions_have_no_denormals() {
+        let min = f32::MIN_POSITIVE;
+        let same = |x: f32, want: f32| assert_eq!(x.to_bits(), want.to_bits(), "{x:e} instead of {want:e}");
+        same(Function::Scale(0.5 * min).eval(1e30, 0.0), 0.0);
+        same(Function::Scale(1e30).eval(-0.5 * min, 0.0), -0.0);
+        same(Function::Add.eval(1.5 * min, -min), 0.0);
+        same(Function::Add.eval(min, -1.5 * min), -0.0);
+        same(Function::Mul.eval(1e-20, -1e-20), 0.0);
+        same(Function::Mul.eval(0.0, -1.0), -0.0);
+        let table = |slope: f32, icpt: f32| {
+            let mut t = Pwl::linear(slope);
+            t.icpt = [icpt; 16];
+            Function::Table(Box::new(t))
+        };
+        same(table(0.0, 0.5 * min).eval(1.0, 0.0), 0.0);
+        same(table(0.5 * min, 0.0).eval(100.0, 0.0), 0.0);
+        same(table(min, 0.0).eval(0.5, 0.0), 0.0);
+        same(table(min, 0.0).eval(-4.0, 0.0), -4.0 * min);
+        // the zero of a denormal input takes the segment of 0, whatever its sign
+        let mut t = Pwl::linear(0.0);
+        t.icpt = std::array::from_fn(|i| i as f32);
+        let t = Function::Table(Box::new(t));
+        assert_eq!([0.5 * min, 0.0, -0.0, -0.5 * min].map(|x| t.eval(x, 0.0)), [8.0; 4]);
+        assert_eq!(t.eval(-min, 0.0), 7.0);
     }
 }
