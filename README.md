@@ -23,6 +23,28 @@ DEEPX DX-M1. It also simulates compiled linear layers on the host, checks
 command streams before they reach a card, packs weights to 7, 6, 5, 4 or 2 bits,
 and builds `.dxpack` bundles for [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
+## How to start with agents
+
+Start Claude Code, Codex, Antigravity or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/dx-open-compiler for me.
+1. Read its README.md and AGENTS.md on GitHub first; the quickstart clones the repository itself.
+2. Run the prerequisite checks and tell me what is missing before you install anything.
+3. Follow "Quickstart (for agents)" in the README with the release it names.
+4. Run the smoke test. It should end with:
+   dxcc quickstart PASS
+5. Show me the real output, say whether it matches, and list what you installed and where.
+Ask me before you use sudo, install or load a driver, or open a card.
+```
+
+Then ask for what you need, for example:
+
+- "Compile my model.onnx with GPTQ weights and compare the simulator with FP32."
+- "Repack a compiled LLM block to 4-bit weights and tell me what it saves."
+
+The compiler and its simulator never open a card. Running the output needs a DX-M1, and the agent asks before it does that. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](AGENTS.md) has the rules for working on the code.
+
 ## Quickstart (for agents)
 
 Prerequisites. Only the last line needs a card:
@@ -35,16 +57,16 @@ df -Pk . | awk 'NR==2 {print ($4 >= 4194304) ? "disk-ok" : "need 4 GiB"}'   # di
 dx_open_rt --info          # needs the device: prints the firmware version and device memory
 ```
 
-Install the `v0.1.1` release. `--locked` builds the dependency versions in
+Install the `v0.1.2` release. `--locked` builds the dependency versions in
 `Cargo.lock`:
 
 ```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/dx-open-compiler.git
+git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/dx-open-compiler.git
 cd dx-open-compiler
 prefix="$HOME/.local"                                        # any writable directory
 cargo install --locked --path crates/dxcc --root "$prefix"
 export PATH="$prefix/bin:$PATH"
-dxcc --version                                               # dxcc 0.1.1
+dxcc --version                                               # dxcc 0.1.2
 ```
 
 Smoke test, no card. It generates a one-layer ONNX model, compiles it,
@@ -159,6 +181,25 @@ Qwen3-0.6B compiled with `dxcc` decoded
 [46.43 tokens per second](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#open-compiler-dxcc-int8-llm-and-vlm-scoreboard-17-models-dxm1-open-322)
 on a DX-M1 with INT8 weights, a 128-token prompt and 128 greedy tokens.
 [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) has the other models.
+
+## Compared with DX-COM
+
+DX-COM is DEEPX's own compiler. The LLM rows use graphs from DX-COM 2.5.1; the vision rows use DEEPX's own Q-Lite and Q-Pro files.
+
+| Measurement | DX-COM | dxcc |
+| --- | ---: | ---: |
+| ResNet-50, 3 cores, frames/s | 1048.3 to 1077.0 (Q-Lite) | **1159.9 to 1163.4** |
+| ResNet-50, ImageNet top-1 | 81.06% (Q-Lite), 81.12% (Q-Pro) | 81.14% |
+| MobileNetV2, 3 cores, frames/s | 3479.4 to 3488.5 (Q-Lite) | **4001.4 to 4002.1** |
+| MobileNetV2, ImageNet top-1 | 72.64% (Q-Lite), 73.04% (Q-Pro) | 73.28% |
+| LFM3-1.7B decode, fused `dxcc` graphs, ms per token (lower is better) | 56.0 | **51.2** |
+| LFM3-1.7B prefill feed-forward block, 128 rows, 1 core, device ms (lower is better) | **4.80** | 10.77 |
+| Qwen3-0.6B whole pack, WikiText-2 KL to FP32 (lower is better) | 0.0446 | **0.0146** |
+| Qwen3-0.6B whole pack, chat KL to FP32 (lower is better) | **0.0314** | 0.0438 |
+| LFM3-1.7B whole pack, WikiText-2 KL to FP32 (lower is better) | 0.0480 | **0.0268** |
+| LFM3-1.7B whole pack, chat KL to FP32 (lower is better) | **0.0236** | 0.0655 |
+
+The frame rates compare whole stacks: DEEPX's files on its DX-RT runtime against `dxcc` files on dx-open-runtime. ImageNet top-1 is over 5,000 images. The decode row uses dx-open-runtime for both. Its `dxcc` build fuses the feed-forward and ShortConv blocks and keeps DX-COM's attention and LM head graphs. Whole packs compiled with `dxcc` decode at the same speed as DX-COM's. In the prefill row, `dxcc` runs the block as one graph with two input planes, which doubles the multiplies but moves 1.5 MB per call instead of 13.25 MB. DX-COM's time is for two separate graphs and leaves out the transfers and the host work between them. The whole `dxcc` packs were calibrated on WikiText, and DX-COM's LFM3 pack on chat text. [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) has the conditions, the fused builds' KL and the [layer coverage](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md); [docs/results.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/results.md) has the vision runs.
 
 ## Documentation
 

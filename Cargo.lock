@@ -403,7 +403,7 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 
 [[package]]
 name = "dxcc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "dxcc-calib"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "dxcc-quant",
@@ -433,14 +433,14 @@ dependencies = [
 
 [[package]]
 name = "dxcc-command"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "dxcc-container"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crc32fast",
  "serde_json",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "dxcc-emit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dxcc-command",
  "dxcc-container",
@@ -463,11 +463,11 @@ dependencies = [
 
 [[package]]
 name = "dxcc-ir"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "dxcc-onnx"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dxcc-ir",
  "prost",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "dxcc-pack"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crc32fast",
  "dxcc-container",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "dxcc-quant"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "faer",
  "rayon",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "dxcc-sim"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "dxcc-target"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dxcc-command",
  "thiserror 2.0.21",

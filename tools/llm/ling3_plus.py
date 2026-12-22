@@ -113,6 +113,11 @@ def is_mla(i, cfg):
     return (i + 1) % g == 0 or i >= n // g * g
 
 
+# The lNN_qb rows: all heads' latents, then all heads' rope rows (mla_core reads them so). ling3.json
+# names the order because the runner cannot see it in the graphs.
+MLA_Q_ROWS = "latents_then_rope"
+
+
 # ------------------------------------------------------------------------------- host arithmetic
 def rms(x, w=None, eps=1e-6):
     y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
@@ -1166,7 +1171,7 @@ def export(a):
                 lay["experts"]["slots"] = slot_files(a, out, name, g)
         layers.append(lay)
     head = shards("head") if "head" in man["graphs"] else []
-    (out / "ling3.json").write_text(json.dumps({"version": 1, "checkpoint": "hf", "layers": layers, "head": head}, indent=1) + "\n")
+    (out / "ling3.json").write_text(json.dumps({"version": 1, "checkpoint": "hf", "mla_q_rows": MLA_Q_ROWS, "layers": layers, "head": head}, indent=1) + "\n")
     host_folder(a, out, ck, q)
     emulation_pairs(out, man)
     print(json.dumps({"layers": len(layers), "head_shards": len(head), "ling3": str(out / "ling3.json")}))
