@@ -18,7 +18,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run concatenated logical FP32 frames
+    /// Run concatenated logical FP32 or device-formatted INT8 input frames
     Run {
         graph: PathBuf,
         input: PathBuf,

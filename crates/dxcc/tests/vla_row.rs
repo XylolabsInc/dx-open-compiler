@@ -1,9 +1,137 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-use std::{fs, path::PathBuf, process::Command, time::SystemTime};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::SystemTime,
+};
 
+use dxcc::Lcg;
+use dxcc_container::{Dxnn, Kind};
 use dxcc_pack::{hex_digest, sha256_bytes};
+use dxcc_sim::Graph;
+use dxcc_target::m1a_cnn::{quantize_input, r24};
+
+fn dxcc(dir: &Path, args: &[&str]) {
+    let out = Command::new(env!("CARGO_BIN_EXE_dxcc")).current_dir(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn pack(planes: &[(&[i8], i8)], k: usize, rows: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(k.next_multiple_of(64) * rows * planes.len());
+    for block in (0..k).step_by(64) {
+        for &(plane, pad) in planes {
+            for row in 0..rows {
+                bytes.extend((block..block + 64).map(|c| if c < k { plane[c * rows + row] } else { pad } as u8));
+            }
+        }
+    }
+    bytes
+}
+
+#[test]
+fn simulator_runs_host_encoded_rows() {
+    const LOW_GAIN: f32 = 33.0 / 8192.0;
+    let root = std::env::temp_dir().join(format!("dxcc-vla-row-sim-{}", std::process::id()));
+    for (k, n, rows) in [(64_usize, 128, 2), (65, 192, 7), (2048, 1280, 128)] {
+        let dir = root.join(format!("{k}x{n}x{rows}"));
+        fs::create_dir_all(&dir).unwrap();
+        let padded_k = k.next_multiple_of(64);
+        dxcc(&dir, &["testgen", "--k", &padded_k.to_string(), "--n", &n.to_string(), "--frames", "1", "-o", "gen"]);
+        dxcc(
+            &dir,
+            &[
+                "compile",
+                "gen/model.onnx",
+                "--calib",
+                "gen/calib.npy",
+                "--weights",
+                "minmax",
+                "--act",
+                "minmax",
+                "--prefill-seq",
+                &rows.to_string(),
+                "-o",
+                "source.dxnn",
+            ],
+        );
+        let source_path = dir.join("source.dxnn");
+        let mut d = Dxnn::read(&source_path).unwrap();
+        let source = Graph::from_dxnn(&d).unwrap();
+        if k != padded_k {
+            // Prefill compilation requires aligned K. Simulate a source exposing only the live
+            // channels for vla-row, and keep the full-width FP32 simulator to check the pad codes.
+            let path = ["compiled_data", "M1A_4K", "npu_0", "rmap_info"];
+            let mut info = d.section_json(&path).unwrap();
+            info["inputs"][0]["shape"][1] = k.into();
+            info["inputs"][0]["shape_encoded"][3] = k.into();
+            d.set_section(&path, Kind::Str, serde_json::to_vec(&info).unwrap());
+            d.write(&source_path).unwrap();
+        }
+        dxcc(&dir, &["vla-row", "source.dxnn", "-o", "single.dxnn"]);
+        dxcc(&dir, &["vla-row", "source.dxnn", "--two-plane", "-o", "two.dxnn"]);
+
+        let commands = dxcc_command::decode(d.section(&["compiled_data", "M1A_4K", "npu_0", "rmap"]).unwrap()).unwrap();
+        let (inv, off) = (commands[0].f32(17), commands[0].f32(18));
+        let value = |q: i8| (f32::from(q) - off) / inv;
+        for q in i8::MIN..=i8::MAX {
+            assert_eq!(quantize_input(value(q), inv, off), q);
+        }
+        let high_pad = quantize_input(0.0, inv, off);
+        let low_pad = quantize_input(-value(high_pad) / LOW_GAIN, inv, off);
+        let single = Graph::read(dir.join("single.dxnn")).unwrap();
+        let two = Graph::read(dir.join("two.dxnn")).unwrap();
+        if rows == 128 {
+            assert!(dxcc_target::m1a_rows::plan_rows(k, n, rows).unwrap().tiles() > 1);
+        }
+        let mut rng = Lcg::new(37);
+        let mut codes = || (0..k * rows).map(|_| (rng.uniform() * 256.0) as u8 as i8).collect::<Vec<_>>();
+        let (hi, lo) = (codes(), codes());
+        let run_source = |(plane, pad): (&[i8], i8)| {
+            let fp32: Vec<u8> =
+                plane.iter().copied().chain(std::iter::repeat_n(pad, (padded_k - k) * rows)).flat_map(|q| value(q).to_le_bytes()).collect();
+            source.run_bytes(&fp32, 1).unwrap()
+        };
+        let (hi, lo) = ((hi.as_slice(), high_pad), (lo.as_slice(), low_pad));
+        let (high, low) = (run_source(hi), run_source(lo));
+        let single_input = pack(&[hi], k, rows);
+        let two_input = pack(&[hi, lo], k, rows);
+
+        let frames = [single_input.as_slice(), &pack(&[lo], k, rows)].concat();
+        assert!(single.run_bytes(&frames, 2).unwrap() == [high.as_slice(), &low].concat(), "single plane {k}x{n}x{rows}");
+
+        // The device rounds the scale to FP24 before the separately rounded add.
+        let combine = |hi: &[u8], lo: &[u8]| {
+            hi.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(lo.as_chunks::<4>().0)
+                .flat_map(|(&h, &l)| {
+                    let (h, l) = (f64::from(f32::from_le_bytes(h)), f64::from(f32::from_le_bytes(l)));
+                    r24(h + f64::from(r24(f64::from(LOW_GAIN) * l))).to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = combine(&high, &low);
+        let swapped = pack(&[lo, hi], k, rows);
+        let frames = [two_input.as_slice(), &swapped].concat();
+        let actual = two.run_bytes(&frames, 2).unwrap();
+        let (first, second) = actual.split_at(expected.len());
+        assert!(first == expected, "two planes {k}x{n}x{rows}");
+        assert!(first != second && second == combine(&low, &high), "swapped planes {k}x{n}x{rows}");
+
+        for (graph, mut input, unmodified, byte) in [(&single, single_input, &high, 0), (&two, two_input, &expected, rows * 64)] {
+            input[byte] ^= 0x80;
+            assert!(graph.run_bytes(&input, 1).unwrap() != *unmodified, "flipped input byte {k}x{n}x{rows}");
+            input.pop();
+            let err = graph.run_bytes(&input, 1).unwrap_err();
+            assert!(matches!(err, dxcc_sim::Error::Input(_)), "{err}");
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
 
 #[test]
 fn existing_row_graphs_reemit_byte_for_byte() {

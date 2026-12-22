@@ -64,7 +64,19 @@ fn io_at(io: &Io, pixel: usize, channel: usize) -> usize {
 }
 
 impl Graph {
-    pub(crate) fn execute(&self, values: &[f32]) -> Result<Vec<f32>> {
+    pub(crate) fn execute_f32(&self, values: &[f32]) -> Result<Vec<f32>> {
+        let mut bytes = vec![0; self.input.size];
+        for p in 0..self.input.pixels {
+            for c in 0..self.input.channels {
+                let at = io_at(&self.input, p, c);
+                let v = values[self.input.logical_index(p, c)];
+                bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        self.execute(&bytes)
+    }
+
+    pub(crate) fn execute(&self, input: &[u8]) -> Result<Vec<f32>> {
         let mut m = Machine {
             input: Memory::new(self.input_bytes)?,
             output: Memory::new(self.output_bytes)?,
@@ -74,15 +86,7 @@ impl Graph {
             prefix: std::array::from_fn(|_| vec![None; PREFIX_CHANNELS]),
             command: 0,
         };
-        let mut bytes = vec![0; self.input.size];
-        for p in 0..self.input.pixels {
-            for c in 0..self.input.channels {
-                let at = io_at(&self.input, p, c);
-                let v = values[self.input.logical_index(p, c)];
-                bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        m.input.write(self.input.offset, &bytes, Kind::F32);
+        m.input.write(self.input.offset, input, self.input.kind);
         for step in &self.steps {
             m.run(step)?;
         }

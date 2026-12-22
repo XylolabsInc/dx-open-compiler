@@ -2,10 +2,11 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 use dxcc_container::Dxnn;
+use dxcc_target::{m1a::LANES, m1a_graph::FORMATTED_SCALE_BIAS};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{Error, Result};
+use crate::{Error, Result, decode::Kind};
 
 pub(crate) const TARGET: &str = "M1A_4K";
 
@@ -56,6 +57,7 @@ pub(crate) struct Io {
     pub(crate) size: usize,
     pub(crate) offset: usize,
     pub(crate) transposed: bool,
+    pub(crate) kind: Kind,
 }
 
 impl Io {
@@ -89,16 +91,31 @@ fn io(mut tensors: Vec<Tensor>, region: &str, region_bytes: usize) -> Result<Io>
     }
     let t = tensors.pop().unwrap();
     let bad = |reason| format_error(format!("{region} tensor {:?}: {reason}", t.name));
-    if t.dtype != "FLOAT32" || t.dtype_encoded != "FLOAT32" || t.layout != "ALIGNED" || t.scale.is_some() || t.bias.is_some() {
-        return Err(bad("expected ALIGNED FLOAT32 with null scale and bias"));
-    }
+    let kind = if region == "INPUT" && t.layout == "FORMATTED" {
+        let (scale, bias) = FORMATTED_SCALE_BIAS;
+        if t.dtype != "FLOAT32" || t.dtype_encoded != "INT8" || t.scale != Some(scale) || t.bias != Some(bias) {
+            return Err(bad("expected the FORMATTED INT8 row encoding"));
+        }
+        Kind::I8
+    } else {
+        if t.dtype != "FLOAT32" || t.dtype_encoded != "FLOAT32" || t.layout != "ALIGNED" || t.scale.is_some() || t.bias.is_some() {
+            return Err(bad("expected ALIGNED FLOAT32 with null scale and bias"));
+        }
+        Kind::F32
+    };
     if t.memory.name != region || t.memory.kind != "DRAM" || !t.memory.offset.is_multiple_of(64) {
         return Err(bad("unsupported I/O memory descriptor"));
     }
     let transpose = if region == "INPUT" { "CHANNEL_FIRST_TO_LAST" } else { "CHANNEL_LAST_TO_FIRST" };
-    let (channels, pixels, transposed) = match (t.shape.as_slice(), t.shape_encoded.as_slice(), t.transpose.as_deref()) {
-        ([1, c], [1, e], None) if c == e => (*c, 1, false),
-        ([1, c, h, w], [1, eh, ew, ec], tr)
+    let (channels, pixels, transposed) = match (kind, t.shape.as_slice(), t.shape_encoded.as_slice(), t.transpose.as_deref()) {
+        (Kind::I8, [1, c, planes @ 1..=2, rows], [1, ep, er, ec], Some("CHANNEL_FIRST_TO_LAST")) if (c, planes, rows) == (ec, ep, er) => {
+            if t.align_unit != LANES || t.memory.offset != 0 || t.memory.size != region_bytes {
+                return Err(bad("expected a 64-aligned FORMATTED tensor occupying the INPUT region"));
+            }
+            (*c, planes.checked_mul(*rows).ok_or_else(|| bad("shape overflows"))?, true)
+        }
+        (Kind::F32, [1, c], [1, e], None) if c == e => (*c, 1, false),
+        (Kind::F32, [1, c, h, w], [1, eh, ew, ec], tr)
             if (c, h, w) == (ec, eh, ew) && (tr == Some(transpose) || (tr.is_none() && t.shape == t.shape_encoded)) =>
         {
             (*c, h.checked_mul(*w).ok_or_else(|| bad("shape overflows"))?, tr.is_some())
@@ -109,11 +126,12 @@ fn io(mut tensors: Vec<Tensor>, region: &str, region_bytes: usize) -> Result<Io>
         return Err(bad("empty tensor or unsupported alignment"));
     }
     let row = channels.checked_next_multiple_of(t.align_unit).ok_or_else(|| bad("alignment overflows"))?;
-    let encoded = row.checked_mul(pixels).and_then(|v| v.checked_mul(4));
+    let item_bytes = if kind == Kind::I8 { 1 } else { 4 };
+    let encoded = row.checked_mul(pixels).and_then(|v| v.checked_mul(item_bytes));
     if encoded != Some(t.memory.size) || t.memory.offset.checked_add(t.memory.size).is_none_or(|end| end > region_bytes) {
         return Err(bad("size disagrees with the aligned shape or lies outside the memory region"));
     }
-    Ok(Io { name: t.name, shape: t.shape, channels, pixels, row, size: t.memory.size, offset: t.memory.offset, transposed })
+    Ok(Io { name: t.name, shape: t.shape, channels, pixels, row, size: t.memory.size, offset: t.memory.offset, transposed, kind })
 }
 
 impl<'a> Metadata<'a> {

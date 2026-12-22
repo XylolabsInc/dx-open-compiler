@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-//! Execute a documented M1A_4K command stream on the host with one FP32 input and output.
+//! Execute a documented M1A_4K command stream on the host with one input and one FP32 output.
 //! The graph is decoded once. Each run starts with fresh DRAM and SRAM state.
 
 #![forbid(unsafe_code)]
@@ -22,7 +22,7 @@ use std::{
 use dxcc_command::COMMAND_BYTES;
 use dxcc_container::Dxnn;
 
-use decode::{Limits, Step};
+use decode::{Kind, Limits, Step};
 use metadata::{Io, Metadata};
 
 #[derive(Debug, thiserror::Error)]
@@ -39,7 +39,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A checked DXNN graph. Inputs and outputs are unpadded FP32 tensors in logical shape order.
+/// A checked DXNN graph with logical FP32 or device-formatted INT8 input and logical FP32 output.
 pub struct Graph {
     name: String,
     input: Io,
@@ -81,7 +81,7 @@ impl Graph {
         if commands.is_empty() || m.commands != commands.len() {
             return Err(Error::Format("rmap length disagrees with the declared command count or is empty".into()));
         }
-        let limits = Limits { input: m.input_bytes, output: m.output_bytes, weights: m.weight.len() };
+        let limits = Limits { input: m.input_bytes, input_kind: m.input.kind, output: m.output_bytes, weights: m.weight.len() };
         let steps = commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, limits)).collect::<Result<_>>()?;
         Ok(Self {
             name: m.graph,
@@ -145,8 +145,11 @@ impl Graph {
         coverage
     }
 
-    /// Run one frame in the logical layout described by the graph's input and output shapes.
+    /// Run one FP32 frame in logical shape order. Use [`Self::run_bytes`] for formatted INT8.
     pub fn run(&self, input: &[f32]) -> Result<Vec<f32>> {
+        if self.input.kind == Kind::I8 {
+            return Err(Error::Input("FORMATTED INT8 input requires device bytes (Graph::run_bytes)".into()));
+        }
         if input.len() != self.input.elements() {
             return Err(Error::Input(format!(
                 "got {} FP32 inputs, expected {} for shape {:?}",
@@ -158,19 +161,26 @@ impl Graph {
         if let Some(i) = input.iter().position(|v| !v.is_finite()) {
             return Err(Error::Input(format!("input value {i} is not finite")));
         }
-        self.execute(input)
+        self.execute_f32(input)
     }
 
-    /// Run a positive number of concatenated, unpadded little-endian FP32 frames.
+    /// Run concatenated frames and return logical little-endian FP32 output frames.
+    /// Each input frame is either unpadded logical little-endian FP32 or the exact
+    /// FORMATTED INT8 INPUT region, according to the graph.
     pub fn run_bytes(&self, input: &[u8], frames: usize) -> Result<Vec<u8>> {
-        let one = 4 * self.input.elements();
+        let one = if self.input.kind == Kind::I8 { self.input.size } else { 4 * self.input.elements() };
         if frames == 0 || one.checked_mul(frames) != Some(input.len()) {
             return Err(Error::Input(format!("got {} input bytes, expected {frames} positive frame(s) of {one} bytes each", input.len())));
         }
         let mut output = Vec::new();
         for frame in input.chunks_exact(one) {
-            let values: Vec<f32> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
-            output.extend(self.run(&values)?.into_iter().flat_map(f32::to_le_bytes));
+            let values = if self.input.kind == Kind::I8 {
+                self.execute(frame)?
+            } else {
+                let input: Vec<f32> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+                self.run(&input)?
+            };
+            output.extend(values.into_iter().flat_map(f32::to_le_bytes));
         }
         Ok(output)
     }

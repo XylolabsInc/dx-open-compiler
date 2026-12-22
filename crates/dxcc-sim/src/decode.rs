@@ -229,6 +229,7 @@ pub(crate) struct Step {
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     pub(crate) input: usize,
+    pub(crate) input_kind: Kind,
     pub(crate) output: usize,
     pub(crate) weights: usize,
 }
@@ -326,10 +327,12 @@ impl Words<'_> {
         if self.raw(word) == 0 {
             return Ok(None);
         }
-        let (region, count) = match self.high(word) {
-            0x4001 if kind == Kind::F32 => (Region::Input, 1),
-            cls @ 0xc001..=0xcfff if kind == Kind::I8 || cls == 0xc001 => (Region::Output, cls & 0xfff),
-            cls => return Err(self.error(word, format!("unsupported main load descriptor {cls:#x}"))),
+        let (region, count) = match (self.high(word), kind) {
+            (0x4001, Kind::F32) if self.limits.input_kind == Kind::F32 => (Region::Input, 1),
+            (cls @ 0x4001..=0x4fff, Kind::I8) if self.limits.input_kind == Kind::I8 => (Region::Input, cls & 0xfff),
+            (0xc001, Kind::F32) => (Region::Output, 1),
+            (cls @ 0xc001..=0xcfff, Kind::I8) => (Region::Output, cls & 0xfff),
+            (cls, _) => return Err(self.error(word, format!("unsupported main load descriptor {cls:#x}"))),
         };
         let units = self.low(word);
         self.expect(word + 3, units)?;
