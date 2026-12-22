@@ -504,6 +504,9 @@ fn saved_group(prefix: &str, n: usize, k: usize, method: &str) -> Result<SavedGr
     if q.len() != n * k || in_scale.len() != k || meta["method"] != method {
         return Err(bad(&format!("the saved group is not a {method} group of {n} x {k}")));
     }
+    if in_scale.iter().any(|v| !v.is_finite()) {
+        return Err(bad("in_scale has a value that is not finite"));
+    }
     let (inv, off) = (number("inv")?, number("off")?);
     let r = dxcc_quant::plus::GroupResult { q, s_w: vec![], bias: vec![], in_scale, clip: number("clip")?, alpha: number("alpha")? };
     Ok((r, floats("S.f32")?, floats("B.f32")?, inv, off))
@@ -550,10 +553,12 @@ pub fn compile_graph_plus_opts(
         (INV_UNIT, OFF_UNIT)
     };
     // DXCC_PLUS_CODES=PREFIX: take the codes, scales and biases an earlier build wrote with --tensors and --scales
-    let saved = std::env::var("DXCC_PLUS_CODES")
-        .ok()
-        .map(|p| saved_group(&p, n, k, &format!("{method:?}").to_lowercase()).map(|g| (p, g)))
-        .transpose()?;
+    let prefix = match std::env::var("DXCC_PLUS_CODES") {
+        Ok(p) => Some(p),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(EmitError::Graph(format!("DXCC_PLUS_CODES: {e}"))),
+    };
+    let saved = prefix.map(|p| saved_group(&p, n, k, &format!("{method:?}").to_lowercase()).map(|g| (p, g))).transpose()?;
     let (r, prefix) = match saved {
         Some((p, (r, s, b, inv, off))) => (r, Some((p, s, b, inv, off))),
         None => (quantize_group_with(samples, &Matrix::new(n, k, std::mem::take(weight)), method, inv0, off0, opts)?, None),
@@ -564,7 +569,7 @@ pub fn compile_graph_plus_opts(
         Some((p, s, b, inv, off)) => {
             if inv.to_bits() != iq.inv.to_bits() || off.to_bits() != iq.off.to_bits() {
                 return Err(EmitError::Graph(format!(
-                    "DXCC_PLUS_CODES {p}: saved input grid (inv={inv}, off={off}) differs from current (inv={}, off={}); DXCC_ZERO_EXACT must be the same as in the saved build",
+                    "DXCC_PLUS_CODES {p}: saved input grid (inv={inv}, off={off}) differs from current (inv={}, off={}); usually DXCC_ZERO_EXACT is not the same as in the saved build; a changed or rounded clip, inv or off in scales.json does the same",
                     iq.inv, iq.off,
                 )));
             }

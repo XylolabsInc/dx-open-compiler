@@ -67,5 +67,19 @@ fn saved_codes_give_the_same_graph_from_other_weights() {
     assert!(!missing_off.status.success(), "scales.json without off must be refused");
     let missing_err = String::from_utf8_lossy(&missing_off.stderr);
     assert!(missing_err.contains("off"), "{missing_err}");
+    let (at, end) = (scales.find("\"in_scale\":[").unwrap() + 12, scales.len());
+    let comma = at + scales[at..end].find(',').unwrap();
+    fs::write(dir.join("bad.scales.json"), format!("{}1e300{}", &scales[..at], &scales[comma..])).unwrap();
+    let infinite = run("zero.onnx", "c", "gptq", Some("bad"), true);
+    assert!(!infinite.status.success() && String::from_utf8_lossy(&infinite.stderr).contains("in_scale"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dxcc"));
+        c.current_dir(&dir).env("DXCC_PLUS_CODES", std::ffi::OsStr::from_bytes(b"a\xff"));
+        c.args(["compile", "a.onnx", "--calib", "x.npy", "--prefill-seq", "128", "--plus", "gptq", "-o", "u.dxnn", "--scales", "u.json"]);
+        let out = c.output().unwrap();
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("DXCC_PLUS_CODES"));
+    }
     fs::remove_dir_all(dir).unwrap();
 }
