@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! ONNX front end for convolutional networks: a chain of Conv (dense or depthwise), activations
-//! (Relu, Clip 0..6, Sigmoid, SiLU as Sigmoid * x, HardSwish, LeakyRelu), residual Add,
+//! (Relu, Clip 0..6, Sigmoid, SiLU as Sigmoid * x, HardSwish, LeakyRelu,
+//! Gelu), residual Add,
 //! MaxPool and AveragePool becomes one [`CnnGraph`].
 //!
 //! Every intermediate image is INT8 with the min/max range of its float values over the
@@ -11,7 +12,7 @@
 
 use anyhow::{Context, Result, bail};
 use dxcc_calib::FloatModel;
-use dxcc_ir::Graph;
+use dxcc_ir::{Attr, Graph};
 use dxcc_target::ConvSpec;
 use dxcc_target::m1a::LANES;
 use dxcc_target::m1a_cnn::{CnnGraph, Conv, Image, Op, Pool, PoolKind, Requant, Resize, r15, t15};
@@ -31,6 +32,18 @@ enum Act {
     Silu,
     HardSwish,
     Leaky(f32),
+    /// x times the normal distribution function of x, or its tanh approximation
+    Gelu {
+        tanh: bool,
+    },
+}
+
+/// Error function, within 1.5e-7 (Abramowitz and Stegun 7.1.26). An 8-bit output step is far coarser.
+fn erf(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let p = [1.061_405_429, -1.453_152_027, 1.421_413_741, -0.284_496_736, 0.254_829_592];
+    let y = 1.0 - p.iter().fold(0.0, |a, c| (a + c) * t) * (-x * x).exp();
+    y.copysign(x)
 }
 
 impl Act {
@@ -49,6 +62,11 @@ impl Act {
                 } else {
                     a as f64 * x
                 }
+            }
+            Act::Gelu { tanh: false } => 0.5 * x * (1.0 + erf(x * std::f64::consts::FRAC_1_SQRT_2)),
+            Act::Gelu { tanh: true } => {
+                let u = (2.0 * std::f64::consts::FRAC_1_PI).sqrt() * (x + 0.044715 * x * x * x);
+                0.5 * x * (1.0 + u.tanh())
             }
         }
     }
@@ -214,6 +232,12 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
         let a = match n.op_type.as_str() {
             "Relu" => Some(Act::Relu),
             "HardSwish" => Some(Act::HardSwish),
+            "Gelu" => match n.attrs.get("approximate") {
+                None => Some(Act::Gelu { tanh: false }),
+                Some(Attr::Str(a)) if a == "none" => Some(Act::Gelu { tanh: false }),
+                Some(Attr::Str(a)) if a == "tanh" => Some(Act::Gelu { tanh: true }),
+                Some(a) => bail!("{}: Gelu approximate={a:?} is neither none nor tanh", n.name),
+            },
             "LeakyRelu" => Some(Act::Leaky(n.float("alpha").unwrap_or(0.01))),
             "Clip" => {
                 let lo = n.inputs.get(1).and_then(|c| g.konst(c)).and_then(|t| t.scalar_f32()).or(n.float("min"));
@@ -2027,5 +2051,63 @@ mod split_tests {
         assert_eq!(packed[2 * LANES], 129.0);
         assert_eq!(packed[3 * LANES], 125.0);
         assert_eq!(packed[4 * LANES], 131.0);
+    }
+}
+
+#[cfg(test)]
+mod gelu_tests {
+    use super::*;
+    use dxcc_ir::{Node, Tensor, Value};
+
+    #[test]
+    fn gelu_matches_reference_values_and_its_table_stays_below_half_a_code() {
+        // Python: 0.5 * x * (1 + math.erf(x / 2 ** 0.5)) and its tanh form
+        for (x, exact, tanh) in [
+            (-3.0, -0.004049694, -0.003637392),
+            (-0.75, -0.169970514, -0.170039445),
+            (0.0, 0.0, 0.0),
+            (0.5, 0.345731231, 0.345714010),
+            (2.5, 2.484475837, 2.484915734),
+        ] {
+            assert!((Act::Gelu { tanh: false }.f(x) - exact).abs() < 5e-7, "{x}");
+            assert!((Act::Gelu { tanh: true }.f(x) - tanh).abs() < 5e-7, "{x}");
+        }
+        let act = Act::Gelu { tanh: false };
+        let (lo, hi, s_out, zp) = (-6.0, 6.0, (6.0 + 0.17) / 255.0, -121.0);
+        let t = fit_table(|x| act.f(x), lo, hi, s_out, zp);
+        for i in 0..=2000 {
+            let x = lo + (hi - lo) * f64::from(i) / 2000.0;
+            let k = t.breaks.iter().filter(|&&b| x >= f64::from(b)).count();
+            let y = f64::from(t.slope[k]) * x + f64::from(t.icpt[k]);
+            assert!((y - (act.f(x) / s_out + zp)).abs() < 0.5, "{x}");
+        }
+    }
+
+    #[test]
+    fn gelu_nodes_become_the_activation_of_their_convolution() {
+        let graph = |attr: Option<&str>| {
+            let mut g = Graph {
+                inputs: vec![Value { name: "x".into(), shape: vec![1, 1, 8, 8] }],
+                outputs: vec![Value { name: "y".into(), shape: vec![1, 64, 4, 4] }],
+                ..Graph::default()
+            };
+            g.consts.insert("w".into(), Tensor::f32(vec![64, 1, 3, 3], vec![0.1; 64 * 9]));
+            let gelu = Node::new("gelu", "Gelu", &["c"], &["y"]);
+            g.nodes = vec![
+                Node::new("conv", "Conv", &["x", "w"], &["c"]).with("strides", Attr::Ints(vec![2, 2])).with("pads", Attr::Ints(vec![1; 4])),
+                match attr {
+                    Some(a) => gelu.with("approximate", Attr::Str(a.into())),
+                    None => gelu,
+                },
+            ];
+            layers(&g, &Cut::default()).map(|(_, _, l)| match &l[..] {
+                [Layer::Conv(c)] => c.act,
+                _ => panic!("expected one convolution"),
+            })
+        };
+        assert_eq!(graph(None).unwrap(), Act::Gelu { tanh: false });
+        assert_eq!(graph(Some("none")).unwrap(), Act::Gelu { tanh: false });
+        assert_eq!(graph(Some("tanh")).unwrap(), Act::Gelu { tanh: true });
+        assert!(graph(Some("quick")).unwrap_err().to_string().contains("neither none nor tanh"));
     }
 }
