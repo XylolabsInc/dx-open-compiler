@@ -270,6 +270,35 @@ mod tests {
     }
 
     #[test]
+    fn narrow_inputs_batch_pixels() {
+        // Word 1 of DX-COM 2.5.1's compiles of the same K, N and S.
+        for (k, n, seq, mode) in [
+            (64, 2048, 32, 0x2080_2800),
+            (64, 2048, 128, 0x2080_2800),
+            (128, 2048, 32, 0x2040_2800),
+            (128, 2048, 128, 0x2040_2800),
+            (192, 1024, 2, 0x2000_0800),
+            (192, 1024, 128, 0x2040_2800),
+            (192, 1536, 40, 0x2040_2800),
+            (192, 1536, 128, 0x2040_2800),
+            (256, 1536, 4, 0x2000_0800),
+            (256, 1536, 128, 0x2000_0800),
+            (320, 1024, 128, 0x2000_0800),
+            (2048, 2048, 128, 0x2000_0800),
+            (64, 128, 128, 0x2080_2800),
+            // 64 outputs: not DX-COM's word, but unchanged from the emitter before narrow inputs batched
+            (64, 64, 128, 0x2000_0800),
+            (128, 64, 128, 0x2000_0800),
+            (192, 64, 128, 0x2000_0800),
+        ] {
+            let (_, cmds) = stream(k, n, seq);
+            for c in cmds.iter().filter(|c| c.get(0) == CLS_LINEAR) {
+                assert_eq!(c.get(1), mode, "{k}x{n} S={seq}");
+            }
+        }
+    }
+
+    #[test]
     fn full_sequence_range_and_edge_shapes() {
         for seq in 1..=128 {
             stream(7680, 2048, seq);
