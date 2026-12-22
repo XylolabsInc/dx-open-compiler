@@ -15,7 +15,9 @@ const LOW_GAIN: f32 = 33.0 / 8192.0; // exactly representable by the device, abo
 
 fn shape(t: &Value, expected: &str) -> Result<(usize, usize, usize)> {
     let dims: Vec<usize> = serde_json::from_value(t["shape"].clone())?;
-    let [1, c @ 1..=16384, 1, rows @ 2..=512] = dims[..] else { bail!("expected [1,C,1,rows] on {expected}") };
+    let max_c = if expected == "OUTPUT" { 65472 } else { 16384 };
+    let [1, c, 1, rows @ 2..=512] = dims[..] else { bail!("expected [1,C,1,rows] on {expected}") };
+    ensure!((1..=max_c).contains(&c), "expected [1,C,1,rows] on {expected}");
     let align = if expected == "OUTPUT" && c <= 64 && t["align_unit"] == 16 { 16 } else { 64 };
     ensure!(
         t["dtype"] == "FLOAT32"
@@ -299,7 +301,8 @@ pub fn reemit(source: &Path, output: &Path, profile: &str, two_plane: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dxcc_target::m1a_rows::{convert, store_blocks};
+    use dxcc_target::m1a_check::{Regions, check};
+    use dxcc_target::m1a_rows::{RowPlace, commands as row_commands, conversion_groups, convert, plan_rows, store_blocks};
 
     #[test]
     fn narrow_input_loads_one_padded_block() {
@@ -341,5 +344,139 @@ mod tests {
             assert_eq!(layout.align_unit, 16);
             assert_eq!(layout.size, size);
         }
+    }
+
+    fn assert_store_coverage(cmds: &[Command], total_units: usize, row_units: usize) {
+        let mut hits = vec![0u32; total_units];
+        for c in cmds {
+            for base in [139, 224] {
+                if c.get(base) == 0 {
+                    continue;
+                }
+                let segs = (c.high(base) & 0x3fff) as usize;
+                let len = c.low(base) as usize;
+                let stride = c.get(base + 1) as usize;
+                let dst = c.get(base + 2) as usize;
+                assert_eq!(stride, row_units);
+                for p in 0..segs {
+                    let start = dst + p * stride;
+                    assert!(start + len <= total_units, "store range {start}+{len} outside 0..{total_units}");
+                    for h in &mut hits[start..start + len] {
+                        *h += 1;
+                    }
+                }
+            }
+        }
+        assert!(hits.iter().all(|&h| h == 1), "expected every output unit written once");
+    }
+
+    #[test]
+    fn wide_output_one_and_two_planes_cover_all_outputs_once() {
+        let (k, n, rows) = (2560usize, 19456usize, 128usize);
+        let row_units = n / 16;
+        let total_units = rows * row_units;
+        let tensor_json = |ch: usize, name: &str| {
+            json!({
+                "shape": [1, ch, 1, rows], "shape_encoded": [1, 1, rows, ch],
+                "dtype": "FLOAT32", "dtype_encoded": "FLOAT32", "layout": "ALIGNED", "align_unit": 64,
+                "transpose": if name == "INPUT" { "CHANNEL_FIRST_TO_LAST" } else { "CHANNEL_LAST_TO_FIRST" },
+                "memory": {"name": name, "offset": 0, "size": 4 * rows * ch.next_multiple_of(64)}
+            })
+        };
+        assert_eq!(shape(&tensor_json(n, "OUTPUT"), "OUTPUT").unwrap(), (n, rows, 64));
+        assert_eq!(shape(&tensor_json(65472, "OUTPUT"), "OUTPUT").unwrap(), (65472, rows, 64));
+        assert!(shape(&tensor_json(65473, "OUTPUT"), "OUTPUT").is_err());
+        assert!(shape(&tensor_json(n, "INPUT"), "INPUT").is_err());
+        assert!(shape(&tensor_json(16385, "INPUT"), "INPUT").is_err());
+
+        // One-plane: exact 2560x19456, 128-row tiling retargeted from scratch to INPUT.
+        let scratch = total_units as u32;
+        let mut cmds = Vec::new();
+        let mut done = 0usize;
+        for gs in conversion_groups(k, rows).unwrap() {
+            let (mut conv, bank) = convert(k, gs, ((4 * (k / 64) * done) as u32, false), 127.0, 0.0);
+            conv.set_halves(2, 1, cmds.len() as u32);
+            cmds.push(conv);
+            let mut st = store_blocks(k, gs, bank, (scratch, rows, done));
+            st.set_halves(2, 1, cmds.len() as u32);
+            cmds.push(st);
+            done += gs;
+        }
+        let conv_len = cmds.len();
+        let mut plan = plan_rows(k, n, rows).unwrap();
+        assert_eq!((plan.tiles(), plan.groups.as_slice(), plan.double_buffered), (31, &[64, 64][..], false));
+        plan.place = RowPlace {
+            layer: 3,
+            input: (scratch, rows, 0, false),
+            output: (0, row_units as u32),
+            split: None,
+            weights: (0, row_units as u32, (8 * n / 64) as u32),
+        };
+        cmds.extend(row_commands(&plan, conv_len));
+        assert_eq!(cmds.len() - conv_len, 124);
+        let (start, got_scratch, inv, off) = conversion(&cmds, k as u32, rows as u32).unwrap();
+        assert_eq!((start, got_scratch, inv, off), (conv_len, scratch, 127.0, 0.0));
+        let mut linear = cmds.split_off(start);
+        retarget(&mut linear, got_scratch, k as u32, rows as u32).unwrap();
+        for c in &mut linear {
+            c.seal();
+        }
+        let regions = Regions { weight: (n * (8 + k)) as u64, input: (rows * k) as u64, output: (4 * rows * n) as u64 };
+        assert_eq!(check(&linear, &regions), Vec::<String>::new());
+        assert_store_coverage(&linear, total_units, row_units);
+
+        // Two-plane rebuild at wide N = 19456 (256 pixels across hi/lo planes plus elementwise combine).
+        let k2 = 128usize;
+        let weight = vec![0u8; n * (8 + k2)];
+        let graph = projection(&weight, k2, k2, n, rows).unwrap();
+        assert_eq!(graph.input.shape_encoded, [1, 2, rows, k2]);
+        assert_eq!(graph.input.size, 2 * rows * k2);
+        assert_eq!(graph.output.shape_encoded, [1, 1, rows, n]);
+        assert_eq!(graph.output.size, 4 * rows * n);
+        let cmds2 = decode(&graph.rmap).unwrap();
+        let linear_end = cmds2.iter().take_while(|c| c.high(2) == 0).count();
+        assert!(linear_end > 0 && linear_end < cmds2.len());
+        assert_store_coverage(&cmds2[..linear_end], 2 * total_units, row_units);
+        let (mut lo_scaled, mut hi_added) = (vec![0u32; total_units], vec![0u32; total_units]);
+        let (pairs, rem) = cmds2[linear_end..].as_chunks::<2>();
+        assert!(rem.is_empty());
+        for [c, st] in pairs {
+            assert_eq!(st.get(0), 0x2000);
+            if c.get(0) == 0x2020 && c.get(13) == 0x80 {
+                let (len, src) = (c.low(134) as usize, c.get(136) as usize);
+                assert!(src >= total_units && src + len <= 2 * total_units);
+                for h in &mut lo_scaled[src - total_units..src - total_units + len] {
+                    *h += 1;
+                }
+            } else if c.get(0) == 0x2020 && c.get(13) == 0x6080 {
+                let (len, src, dst) = (c.low(134) as usize, c.get(136) as usize, st.get(141) as usize);
+                assert_eq!((st.low(139) as usize, dst), (len, src));
+                for h in &mut hi_added[dst..dst + len] {
+                    *h += 1;
+                }
+            } else {
+                panic!("unexpected combine command: {c:?}");
+            }
+        }
+        assert!(lo_scaled.iter().all(|&h| h == 1) && hi_added.iter().all(|&h| h == 1));
+
+        // Exact 2560x19456 two-plane linear tiling (256 pixels, 4 groups of 64, 31 tiles, 18/18 SRAM banks).
+        let mut plan2 = plan_rows(k, n, 2 * rows).unwrap();
+        assert_eq!((plan2.tiles(), plan2.groups.as_slice(), plan2.double_buffered), (31, &[64, 64, 64, 64][..], false));
+        plan2.place = RowPlace {
+            layer: 0,
+            input: (0, 2 * rows, 0, true),
+            output: (0, row_units as u32),
+            split: Some((rows, total_units as u32)),
+            weights: (0, row_units as u32, (8 * n / 64) as u32),
+        };
+        let mut linear2 = row_commands(&plan2, 0);
+        assert_eq!(linear2.len(), 248);
+        for c in &mut linear2 {
+            c.seal();
+        }
+        let regions2 = Regions { weight: (n * (8 + k)) as u64, input: (2 * rows * k) as u64, output: (2 * 4 * rows * n) as u64 };
+        assert_eq!(check(&linear2, &regions2), Vec::<String>::new());
+        assert_store_coverage(&linear2, 2 * total_units, row_units);
     }
 }
