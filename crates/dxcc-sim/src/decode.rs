@@ -384,7 +384,7 @@ impl Words<'_> {
         } else {
             self.ensure(
                 125 + base,
-                ctrl & !0x18f5 == 0 && (partial == 0 || bits == 8),
+                ctrl & !0x18fd == 0 && (partial == 0 || bits == 8),
                 "unsupported weight fetch flags or packed partial group",
             )?;
         }
@@ -830,7 +830,10 @@ impl Words<'_> {
         let width = m1a_pack::width_field(ctrl);
         self.ensure(
             125 + b,
-            ctrl & !0x18f5 == 0 && ctrl & 1 == 1 && width <= 4 && (width > 0) == (self.raw(130 + b) != 0),
+            ctrl & !0x18fd == 0
+                && ctrl & 1 == 1
+                && (width == 0 || m1a_pack::width(ctrl).is_some())
+                && (width > 0) == (self.raw(130 + b) != 0),
             "unsupported compute control flags",
         )?;
         let input_bytes = channels.next_multiple_of(64) * input_h * input_w;

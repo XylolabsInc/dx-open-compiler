@@ -22,7 +22,7 @@
 //!   is refused for multiple pixels after a firmware timeout on that form.
 
 use crate::m1a::{BANK_UNITS, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, NONE4, SRAM_BANKS, UNIT};
-use crate::m1a_pack::width_field;
+use crate::m1a_pack::{width, width_field};
 use dxcc_command::Command;
 
 /// Classes of the linear command with an INT8 output (also data movement) and of the convolution
@@ -330,10 +330,10 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             k.sram(&format!("PE{pe} weight fetch"), c.get(base + 3), len);
             let off = 85 * pe;
             let field = width_field(c.get(125 + off));
-            if field > 4 {
-                k.fail(format!("PE{pe} weight width field {field} (1 to 4: 2, 4, 6 or 8 bits)"));
-            } else if field > 0 && field < 4 {
-                let bits = 2 * u64::from(field);
+            if field != 0 && width(c.get(125 + off)).is_none() {
+                k.fail(format!("PE{pe} weight width field {field} (2, 4, 5, 6, 7 or 8 bits)"));
+            } else if field > 0 && field < 8 {
+                let bits = u64::from(field);
                 let (n, rows) = (u64::from(c.low(94 + off)), u64::from(c.high(99 + off)));
                 if cls != CLS_LINEAR {
                     k.fail(format!("PE{pe} packed weights on a command of class {cls:#x}"));
@@ -565,11 +565,13 @@ mod tests {
         bad[t].set_halves(131, len, len + 1);
         bad[t].seal();
         assert!(check(&bad, &rp).iter().any(|e| e.contains("does not match")));
-        // a width field beyond 4
-        let mut bad = c.clone();
-        let v = bad[t].get(125);
-        bad[t].set(125, (v & !0xF0) | 0x50);
-        bad[t].seal();
-        assert!(check(&bad, &rp).iter().any(|e| e.contains("width field 5")));
+        // width fields the device does not decode: 3 and 1 bits, or beyond 8
+        for field in [1u32, 3, 9, 10] {
+            let mut bad = c.clone();
+            let v = bad[t].get(125);
+            bad[t].set(125, (v & !(0xFF << 3)) | (field << 3));
+            bad[t].seal();
+            assert!(check(&bad, &rp).iter().any(|e| e.contains(&format!("width field {field} "))), "field {field}");
+        }
     }
 }

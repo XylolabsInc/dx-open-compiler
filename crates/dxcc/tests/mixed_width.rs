@@ -174,7 +174,14 @@ fn quantizer_options_default_to_the_int8_path() {
         quantize_group_with(&xm, &wm, Method::Rtn, INV_UNIT, OFF_UNIT, &GroupOptions { bits: 4, importance: Some(vec![1.0; k - 1]) })
             .is_err()
     );
-    assert!(quantize_group_with(&xm, &wm, Method::Rtn, INV_UNIT, OFF_UNIT, &GroupOptions { bits: 5, importance: None }).is_err());
+    assert!(quantize_group_with(&xm, &wm, Method::Rtn, INV_UNIT, OFF_UNIT, &GroupOptions { bits: 3, importance: None }).is_err());
+    // W5 and W7 quantize on their full two's-complement grids
+    for bits in [5u8, 7] {
+        let q = quantize_group_with(&xm, &wm, Method::Rtn, INV_UNIT, OFF_UNIT, &GroupOptions { bits, importance: None }).unwrap();
+        let half = 1i32 << (bits - 1);
+        assert!(q.q.iter().all(|&v| (-half..half).contains(&i32::from(v))), "W{bits}");
+        assert!(q.q.iter().any(|&v| i32::from(v) == -half || i32::from(v) == half - 1), "W{bits} uses its grid");
+    }
     // a zero importance entry down-weights its channel; GPTQ must not treat the column as dead
     let mut sparse = vec![1.0f32; k];
     for c in (0..k).step_by(5) {

@@ -143,15 +143,15 @@ fn width_of(v: &Value) -> Result<Width> {
     match v {
         Value::String(s) if s == "auto" => Ok(Width::Auto),
         Value::Number(n) => match n.as_u64() {
-            Some(b @ (2 | 4 | 6 | 8)) => Ok(Width::Bits(b as u8)),
-            _ => bail!("weight width {n} (2, 4, 6, 8 or \"auto\")"),
+            Some(b @ (2 | 4 | 5 | 6 | 7 | 8)) => Ok(Width::Bits(b as u8)),
+            _ => bail!("weight width {n} (2, 4, 5, 6, 7, 8 or \"auto\")"),
         },
-        _ => bail!("weight width {v} (2, 4, 6, 8 or \"auto\")"),
+        _ => bail!("weight width {v} (2, 4, 5, 6, 7, 8 or \"auto\")"),
     }
 }
 
 /// Widths from JSON: `{"default": W, "layers": {"<layer>": W}, "commands": {"<index>": W}}`, each
-/// key optional, W a width (2, 4, 6, 8) or "auto". Without "default" other commands stay INT8.
+/// key optional, W a width (2, 4, 5, 6, 7, 8) or "auto". Without "default" other commands stay INT8.
 pub fn widths_from_json(v: &Value) -> Result<Widths> {
     let obj = v.as_object().context("weight widths: expected a JSON object")?;
     let mut w = Widths::default();
