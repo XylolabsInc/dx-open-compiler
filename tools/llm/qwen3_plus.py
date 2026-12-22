@@ -18,6 +18,13 @@
           with no extra work, and the quantized graphs see flatter inputs; the `down` input is not
           rotated. --rotate search (experimental) picks a rotation per group instead and needs a
           runtime that rotates each group's input (pack/quant.json version 2; main refuses it).
+          --rotate-down search (variant, costs NPU time) rotates the `down` input on the NPU: per
+          layer a Walsh-Hadamard block (at most --down-block-max) and sign draw are searched on the
+          calibration SwiGLU product, the signs go into the `up` rows, `mlp_out` is compiled for the
+          rotated input, and exact W2 rotation graphs (rot<W>_b<B>.dxnn, W <= 2048 wide) hold the
+          blocks. The runtime sends the product to them as two INT8 planes (hi + lo / 256) and
+          combines the results (pack/quant.json version 3, `down_rotation`; it needs a dx-open-runtime
+          that runs the down rotation, and older ones refuse the pack).
   ids     writes the same evaluation sequences as ids files for `dx_open_llm --trace`.
   score   KL and top-1 against FP32 for logits traced on a module (<stem>.logits.f32 files).
 
@@ -394,7 +401,7 @@ def rotation_error(x, w, y, bits):
     return (((xq @ wq.t()) * gain - y) ** 2).sum().item()
 
 
-def search_rotation(x, w, bits, seeds=3, tokens=2048, rows=8192):
+def search_rotation(x, w, bits, seeds=3, tokens=2048, rows=8192, max_block=4096):
     """The rotation (or None) with the least rounded output error over block sizes and sign draws."""
     k = w.shape[1]
     xs = x[torch.linspace(0, x.shape[0] - 1, min(tokens, x.shape[0])).long()].float()
@@ -402,7 +409,7 @@ def search_rotation(x, w, bits, seeds=3, tokens=2048, rows=8192):
     y = xs @ ws.t()
     best = (rotation_error(xs, ws, y, bits), None)
     top = k & (-k)
-    blocks = [b for b in (64, 128, 256, 512, 1024, 2048, 4096) if b <= top and k % b == 0]
+    blocks = [b for b in (64, 128, 256, 512, 1024, 2048, 4096) if b <= min(top, max_block) and k % b == 0]
     for b in blocks:
         for seed in [None] + list(range(seeds)):
             signs = None if seed is None else np.random.default_rng(1000 + seed).integers(0, 2, k).astype(bool)
@@ -411,6 +418,131 @@ def search_rotation(x, w, bits, seeds=3, tokens=2048, rows=8192):
             if e < best[0]:
                 best = (e, r)
     return best[1]
+
+
+# ------------------------------------------------------------------------------- down rotation on the NPU
+PLANE_K = 256          # the low plane carries 256 x the high plane's rounding residual
+
+
+def plane_codes(x):
+    """Host side of the on-NPU `down` rotation: per row, v = x * (127 / max|x|), q_hi = rint(v) in
+    [-127, 127], q_lo = rint(256 (v - q_hi)) in [-128, 127]. Plain FP32 (round half to even), as
+    dx-open-runtime computes it. Returns (q_hi, q_lo, absmax)."""
+    x = x.float()
+    absmax = x.abs().amax(1, keepdim=True)
+    r = torch.where(absmax > 0, torch.tensor(127.0, device=x.device) / absmax, torch.zeros_like(absmax))
+    v = x * r
+    q_hi = torch.clamp(torch.round(v), -127, 127)
+    q_lo = torch.clamp(torch.round((v - q_hi) * float(PLANE_K)), -128, 127)
+    return q_hi, q_lo, absmax
+
+
+def plane_inputs(inv, off):
+    """FP32 input values that the device's input conversion maps to each INT8 code: x(q) = (q - off) / inv,
+    checked against the conversion model (t15, FP24 products, rounding). Index q + 128."""
+    q = torch.arange(-128, 128, dtype=torch.float64)
+    x = ((q - off) / inv).float()
+    back = torch.round(r15(r15(t15(x) * torch.tensor(inv, dtype=torch.float32)) + torch.tensor(off, dtype=torch.float32)))
+    if not torch.equal(back, q.float()):
+        bad = (back != q.float()).nonzero().flatten().tolist()
+        raise SystemExit(f"plane_inputs: codes {[int(q[i]) for i in bad]} do not survive the input conversion")
+    return x
+
+
+class RotationGraph:
+    """One compiled W2 rotation graph (blockdiag of Hadamard blocks, `width` channels), emulated on INT8 codes."""
+
+    def __init__(self, prefix, scales, width, block):
+        self.width, self.block = width, block
+        self.inv, self.off = float(scales["inv"]), float(scales["off"])
+        q = torch.from_numpy(np.fromfile(f"{prefix}.q.i8", np.int8).reshape(width, width))
+        self.q = q.double() if DEV.type == "cpu" else q.to(DEV)
+        self.S = t15(torch.from_numpy(np.fromfile(f"{prefix}.S.f32", "<f4")).to(DEV))
+        self.B = t15(torch.from_numpy(np.fromfile(f"{prefix}.B.f32", "<f4")).to(DEV))
+
+    def codes(self, qx):
+        """Device output for input codes qx (the plane_inputs values make the device see exactly these)."""
+        q = self.q if self.q.dtype == torch.float64 else self.q.double()
+        acc = (qx.double() @ q.t()).float()
+        return r15(r15(self.S * r15(acc)) + self.B)
+
+
+class DownRotation:
+    """x -> blockdiag(H_b) x through the rotation graphs: two INT8 planes per row, one graph call per plane
+    and chunk, (y_hi - B) + (y_lo - B) / 256 per chunk, scaled back by max|x| * inv / 127 on the host."""
+
+    def __init__(self, chunks):
+        self.chunks = chunks            # [(start, RotationGraph)]
+        g = chunks[0][1]
+        self.block = g.block
+        self.k = torch.tensor(g.inv, dtype=torch.float32) / torch.tensor(127.0, dtype=torch.float32)
+
+    def __call__(self, x, chunk=4096):
+        outs = []
+        for i in range(0, x.shape[0], chunk):
+            q_hi, q_lo, absmax = plane_codes(x[i:i + chunk])
+            z = torch.empty_like(q_hi)
+            for start, g in self.chunks:
+                sl = slice(start, start + g.width)
+                y_hi, y_lo = g.codes(q_hi[:, sl]), g.codes(q_lo[:, sl])
+                z[:, sl] = (y_hi - g.B) + (y_lo - g.B) * (1.0 / PLANE_K)
+            outs.append(z * (absmax * self.k.to(z.device)))
+        return torch.cat(outs)
+
+
+def rotation_graph_name(width, block):
+    return f"rot{width}_b{block:04d}"
+
+
+def compile_rotation_graph(a, width, block):
+    """dxcc compile --plus rtn --bits 2 of blockdiag(H_block) (width x width). Calibration rows of +-1 make every
+    channel's activation quantile equal, so the smoothing vector is 1 at any exponent, the input scales are 1
+    and the +-1/sqrt(block) weights round to exactly +-1 on the W2 grid; both are checked."""
+    name = rotation_graph_name(width, block)
+    if name in a.rot_graphs:
+        return a.rot_graphs[name]
+    out = Path(a.out)
+    tmp, graphs, scales, tensors = out / "tmp", out / "graphs", out / "scales", out / "tensors"
+    for d in (tmp, graphs, scales, tensors):
+        d.mkdir(parents=True, exist_ok=True)
+    js, prefix = scales / f"{name}.json", tensors / name
+    w = torch.block_diag(*([hadamard(block)] * (width // block)))
+    if not (js.exists() and (graphs / f"{name}.dxnn").exists() and Path(f"{prefix}.B.f32").exists()):
+        conv_model(tmp / f"{name}.onnx", w)
+        cal = np.where(np.random.default_rng(4000 + width + block).integers(0, 2, (64, width)) > 0, 1.0, -1.0)
+        np.save(tmp / f"{name}.npy", cal.astype(np.float32))
+        (tmp / f"{name}.meta.json").write_text(json.dumps(
+            {"calibration": f"64 rows of +-1 (exact Hadamard weights, unit input scales); block {block}"}))
+        cmd = [a.dxcc, "compile", str(tmp / f"{name}.onnx"), "--calib", str(tmp / f"{name}.npy"), "-o",
+               str(graphs / f"{name}.dxnn"), "--plus", "rtn", "--bits", "2", "--scales", str(js), "--tensors", str(prefix),
+               "--quant-meta", str(tmp / f"{name}.meta.json")]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+        for f in tmp.glob(f"{name}.*"):
+            f.unlink()
+    sc = json.loads(js.read_text())
+    q = np.fromfile(f"{prefix}.q.i8", np.int8).reshape(width, width)
+    if any(v != 1.0 for v in sc["in_scale"]) or not np.array_equal(q, np.sign(w.numpy()).astype(np.int8)):
+        raise SystemExit(f"{name}: the W2 rotation graph is not exact (input scales or weights differ from +-1)")
+    if (float(sc["inv"]), float(sc["off"])) != (INV_UNIT, OFF_UNIT):
+        raise SystemExit(f"{name}: unexpected input conversion {sc['inv']}, {sc['off']}")
+    plane_inputs(float(sc["inv"]), float(sc["off"]))
+    print(f"{name}: W2 rotation graph, block {block}, exact", flush=True)
+    a.rot_graphs[name] = RotationGraph(str(prefix), sc, width, block)
+    return a.rot_graphs[name]
+
+
+def down_rotation(a, ffn, block):
+    """The rotation graphs covering `ffn` channels for one block size: chunks of --down-graph channels, then
+    the remainder."""
+    width = a.down_graph
+    chunks, start = [], 0
+    while start < ffn:
+        wdt = min(width, ffn - start)
+        if wdt % block:
+            raise SystemExit(f"down rotation: chunk {wdt} is not a multiple of block {block}")
+        chunks.append((start, compile_rotation_graph(a, wdt, block)))
+        start += wdt
+    return DownRotation(chunks)
 
 
 def imatrix_module():
@@ -438,8 +570,9 @@ def compile_group(a, name, w, x, split=None):
     first = graphs / (f"{name}00.dxnn" if split else f"{name}.dxnn")
     # a rerun reuses a group only if it was built with the same width, importance matrix and rotation
     rot = a.rotations.get(name) if a.rotate == "search" else None
-    key = None if (a.widths is None and a.im is None and not a.rotate) else json.dumps(
+    key = None if (a.widths is None and a.im is None and not a.rotate and not a.rotate_down) else json.dumps(
         {"bits": a.widths[name] if a.widths else 8, "imatrix": a.im.sha256 if a.im is not None else None,
+         **({"down": a.down_keys.get(name)} if a.rotate_down else {}),
          **({"rotation": rot.to_json() if rot else None} if a.rotate == "search" else {}),
          **({"fold": [a.fold["block"], (a.fold["signs"] or "")[:16]]} if a.rotate in ("fold", "fold-signed") else {})})
     stamp = scales / f"{name}.quant"
@@ -485,7 +618,7 @@ def compile_rotated(a, name, w, x, split=None):
 
 def quant_args(a, name, k, tmp):
     """--bits / --importance / --quant-meta for one group; none for a default build."""
-    if a.widths is None and a.im is None and not a.rotate:
+    if a.widths is None and a.im is None and not a.rotate and not a.rotate_down:
         return []
     args = ["--bits", str(a.widths[name] if a.widths else 8)]
     meta = {"calibration": calibration_note(a)}
@@ -539,7 +672,7 @@ def write_pack(a, m):
     np.asarray(sc("head"), "<f4").tofile(out / "head_scale.f32")
     m.embed.half().cpu().numpy().tofile(out / "embed_head.f16")
     torch.cat([m.cos, m.sin], 1).cpu().numpy().astype("<f4").tofile(out / "rotary.f32")
-    if a.widths is not None or a.im is not None or a.rotate:
+    if a.widths is not None or a.im is not None or a.rotate or a.rotate_down:
         write_quant_json(a, m, out)
 
 
@@ -563,7 +696,47 @@ def write_quant_json(a, m, out):
         js["rotations"] = {n: r.to_json() for n, r in a.rotations.items() if r is not None}
     elif a.rotate in ("fold", "fold-signed"):
         js["rotation_fold"] = a.fold     # folded into the weights and host tables; nothing to do at run time
+    if a.rotate_down:
+        # version 3: a runtime without the two-plane rotation calls must refuse the pack
+        js["version"] = 3
+        layers, rot_bytes = [], 0
+        for i in range(m.L):
+            d = a.down.get(i)
+            layers.append({"block": d.block, "graphs": [rotation_graph_name(g.width, g.block) for _, g in d.chunks]}
+                          if d is not None else {"block": 0, "graphs": []})
+        for name, g in sorted(a.rot_graphs.items()):
+            js["bits"][name] = 2
+            rot_bytes += g.width * g.width * 2 // 8 + 8 * g.width
+        js["down_rotation"] = {
+            "version": 1, "planes": 2, "plane_scale": PLANE_K, "plane_range": [[-127, 127], [-128, 127]],
+            "inv": INV_UNIT, "off": OFF_UNIT, "graph_width": a.down_graph, "block_max": a.down_block_max,
+            "signs": "folded into the up rows of mlp_in", "graph_bytes": rot_bytes,
+            "graph_widths": {n: g.width for n, g in sorted(a.rot_graphs.items())}, "layers": layers}
     (out / "quant.json").write_text(json.dumps(js, indent=1) + "\n")
+
+
+def choose_down_rotation(a, m, i, x):
+    """Search layer i's `down` rotation on the SwiGLU product of its mlp_in input x (mlp_in still FP32), fold
+    its signs into the `up` rows (and the matching `down` columns, so the FP32 model is unchanged) and set up
+    its graphs."""
+    lay = m.layers[i]
+    gu = x @ lay["mlp_in"].t()
+    prod = F.silu(gu[:, :m.F]) * gu[:, m.F:]
+    del gu
+    name = f"l{i:02}_mlp_out"
+    rot = search_rotation(prod, lay["mlp_out"], a.widths[name] if a.widths else 8, max_block=a.down_block_max)
+    del prod
+    key = None
+    if rot is not None:
+        if rot.flip is not None:
+            f = rot.flip.to(lay["mlp_in"].device)
+            lay["mlp_in"] = torch.cat([lay["mlp_in"][:m.F], lay["mlp_in"][m.F:] * f[:, None]])
+            lay["mlp_out"] = lay["mlp_out"] * f[None, :]
+        a.down[i] = down_rotation(a, m.F, rot.block)
+        key = rot.to_json()
+    a.down_keys[f"l{i:02}_mlp_in"] = a.down_keys[name] = key
+    print(f"l{i:02}: down rotation " + (f"block {rot.block}, signs {(key['signs'] or 'none')[:16]}" if rot else "none"),
+          flush=True)
 
 
 def build_layer(a, m, i, hidden, seqs, n):
@@ -583,15 +756,39 @@ def build_layer(a, m, i, hidden, seqs, n):
     del qkv
     hidden = hidden + group("o", att)
     del att
-    gu = group("mlp_in", m.rms(hidden, lay["post_norm"]))
+    x = m.rms(hidden, lay["post_norm"])
+    if a.rotate_down:
+        choose_down_rotation(a, m, i, x)
+    gu = group("mlp_in", x)
+    del x
     prod = F.silu(gu[:, :m.F]) * gu[:, m.F:]
     del gu
-    return hidden + group("mlp_out", prod)
+    d = a.down.get(i)
+    if d is None:
+        return hidden + group("mlp_out", prod)
+    # the rotation graphs run first; mlp_out calibrates on their output
+    name = f"l{i:02}_mlp_out"
+    collect_importance(a, name, prod)
+    xr = d(prod)
+    del prod
+    out = compile_group(a, name, Rotation(m.F, d.block)(lay["mlp_out"]), xr)
+    m.npu[name] = Rotated(out, d)
+    return hidden + out(xr)
+
+
+def check_rotation_options(a):
+    """Refuse option pairs that would quantize a rotated input with the unrotated input's statistics."""
+    if (a.rotate or a.rotate_down) and a.imatrix:
+        raise SystemExit("--rotate or --rotate-down with --imatrix: the importance of rotated inputs is not a "
+                         "diagonal; use one of them")
+    if a.rotate_down and a.rotate == "search":
+        raise SystemExit("--rotate-down with --rotate search: use --rotate fold (or no residual rotation)")
 
 
 @torch.no_grad()
 def build(a):
     global DEV
+    check_rotation_options(a)
     torch.set_num_threads(a.threads)
     DEV = torch.device(a.device)
     if DEV.type == "cuda":
@@ -603,9 +800,8 @@ def build(a):
     m = Qwen3(a.model)
     a.widths = bits_map(a.bits_map, m.L)
     a.imx, a.im = load_imatrix(a.imatrix) if a.imatrix else (None, None)
-    if a.rotate and a.im is not None:
-        raise SystemExit("--rotate with --imatrix: the importance of rotated inputs is not a diagonal; use one of them")
     a.rotations = {}
+    a.down, a.down_keys, a.rot_graphs = {}, {}, {}
     m.to(DEV)
     a.fold = fold_rotation(m, signed=a.rotate == "fold-signed") if a.rotate in ("fold", "fold-signed") else None
     if a.imatrix_out:
@@ -695,6 +891,10 @@ def main():
     p.add_argument("--rotate", choices=["fold", "fold-signed", "search"], help="build: fold = offline residual-stream "
                    "Hadamard (fold-signed adds random signs; no runtime change); search = per-group input rotation "
                    "(experimental, needs host rotation)")
+    p.add_argument("--rotate-down", choices=["search"], help="build: rotate the down input on the NPU (searched "
+                   "Hadamard blocks per layer, exact W2 rotation graphs, two-plane input; pack/quant.json version 3)")
+    p.add_argument("--down-block-max", type=int, default=2048, help="build: largest --rotate-down block")
+    p.add_argument("--down-graph", type=int, default=2048, help="build: --rotate-down graph width (channels per call)")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--device", default="cpu", help="build: torch device for the emulated model (e.g. cuda); the "
                    "FP32 references stay on the CPU and dxcc always runs on the CPU")
