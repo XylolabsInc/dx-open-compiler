@@ -108,6 +108,11 @@ fn io(mut tensors: Vec<Tensor>, region: &str, region_bytes: usize) -> Result<Io>
             return Err(bad("expected the FORMATTED INT8 row encoding"));
         }
         Kind::I8
+    } else if region == "INPUT" && matches!(t.layout.as_str(), "PRE_FORMATTER" | "PRE_IM2COL") {
+        if t.dtype != "UINT8" || t.dtype_encoded != "UINT8" || t.scale.is_some() || t.bias.is_some() {
+            return Err(bad("expected UINT8 image bytes with null scale and bias"));
+        }
+        Kind::U8
     } else {
         if t.dtype != "FLOAT32" || t.dtype_encoded != "FLOAT32" || t.layout != "ALIGNED" || t.scale.is_some() || t.bias.is_some() {
             return Err(bad("expected ALIGNED FLOAT32 with null scale and bias"));
@@ -125,6 +130,15 @@ fn io(mut tensors: Vec<Tensor>, region: &str, region_bytes: usize) -> Result<Io>
             }
             (*c, planes.checked_mul(*rows).ok_or_else(|| bad("shape overflows"))?, true)
         }
+        (Kind::U8, [1, h, w, 3], [1, ..], None) if t.shape == t.shape_encoded => {
+            if t.layout == "PRE_IM2COL" && !w.is_multiple_of(LANES) {
+                return Err(bad("RGB rows that the host pads to 64 bytes are unsupported"));
+            }
+            if t.align_unit != LANES || t.memory.offset != 0 || t.memory.size != region_bytes {
+                return Err(bad("expected an RGB image occupying the INPUT region"));
+            }
+            (3, h.checked_mul(*w).ok_or_else(|| bad("shape overflows"))?, false)
+        }
         (Kind::F32, [1, c], [1, e], None) if c == e => (*c, 1, false),
         (Kind::F32, [1, c, h, w], [1, eh, ew, ec], tr)
             if (c, h, w) == (ec, eh, ew) && (tr == Some(transpose) || (tr.is_none() && t.shape == t.shape_encoded)) =>
@@ -136,8 +150,10 @@ fn io(mut tensors: Vec<Tensor>, region: &str, region_bytes: usize) -> Result<Io>
     if channels == 0 || pixels == 0 || !matches!(t.align_unit, 16 | 64) {
         return Err(bad("empty tensor or unsupported alignment"));
     }
-    let row = channels.checked_next_multiple_of(t.align_unit).ok_or_else(|| bad("alignment overflows"))?;
-    let item_bytes = if kind == Kind::I8 { 1 } else { 4 };
+    // Image bytes have no padding after a pixel.
+    let align = if kind == Kind::U8 { 1 } else { t.align_unit };
+    let row = channels.checked_next_multiple_of(align).ok_or_else(|| bad("alignment overflows"))?;
+    let item_bytes = if kind == Kind::F32 { 4 } else { 1 };
     let encoded = row.checked_mul(pixels).and_then(|v| v.checked_mul(item_bytes));
     if encoded != Some(t.memory.size) || t.memory.offset.checked_add(t.memory.size).is_none_or(|end| end > region_bytes) {
         return Err(bad("size disagrees with the aligned shape or lies outside the memory region"));

@@ -17,6 +17,11 @@ const SRAM_BASE: usize = 0x400_0000;
 const NONE: usize = 0x3f;
 const NO_BANKS: u32 = 0x3f3f_3f3f;
 const PE1: usize = 85;
+/// Class of the commands that format RGB codes and store nothing.
+const CLS_FORMAT: u32 = 0x8;
+/// Colors of an RGB pixel, and lanes of a 3x3 patch of them.
+const RGB: usize = 3;
+const PATCH_LANES: usize = 9 * RGB;
 pub(crate) const SRAM_BYTES: usize = SRAM_BANKS * BANK_BYTES;
 pub(crate) const PREFIX_CHANNELS: usize = 4096;
 
@@ -24,6 +29,8 @@ pub(crate) const PREFIX_CHANNELS: usize = 4096;
 pub(crate) enum Kind {
     F32,
     I8,
+    /// Image bytes as the host sends them.
+    U8,
     Weight,
 }
 
@@ -65,6 +72,7 @@ pub(crate) struct Fetch {
 
 #[derive(Debug)]
 pub(crate) struct Prefix {
+    pub(crate) layer: usize,
     pub(crate) mem: usize,
     pub(crate) scale: usize,
     pub(crate) bias: usize,
@@ -157,6 +165,10 @@ pub(crate) struct Pe {
     pub(crate) outputs: usize,
     pub(crate) window: Window,
     pub(crate) residual: Option<usize>,
+    /// Pixels from one block of 64 input channels to the next. Rows that this PE does not read can lie between them.
+    pub(crate) in_stride: usize,
+    /// The same for the result, when the image keeps room for a row of the other PE.
+    pub(crate) out_stride: Option<usize>,
 }
 
 impl Pe {
@@ -190,6 +202,25 @@ pub(crate) struct Image {
     pub(crate) op: ImageOp,
 }
 
+/// One PE's operand and result for work that takes `count` items in order.
+#[derive(Debug)]
+pub(crate) struct Span {
+    pub(crate) source: usize,
+    pub(crate) dest: usize,
+    pub(crate) count: usize,
+}
+
+/// Rows of INT8 blocks copied from one PE's part of an image to the other's. Strides are in bytes.
+#[derive(Debug)]
+pub(crate) struct SramCopy {
+    pub(crate) source: usize,
+    pub(crate) source_stride: usize,
+    pub(crate) dest: usize,
+    pub(crate) dest_stride: usize,
+    pub(crate) blocks: usize,
+    pub(crate) bytes: usize,
+}
+
 #[derive(Debug)]
 pub(crate) enum Activation {
     None,
@@ -199,6 +230,7 @@ pub(crate) enum Activation {
 
 #[derive(Debug)]
 pub(crate) struct Dot {
+    pub(crate) layer: usize,
     pub(crate) pes: Vec<Pe>,
     pub(crate) kind: Kind,
     pub(crate) activation: Activation,
@@ -214,6 +246,13 @@ pub(crate) enum Compute {
     Sram(crate::sram::Alu),
     Dot(Dot),
     Image(Image),
+    /// UINT8 bytes to INT8 codes, `byte - 128`.
+    Bytes(Vec<Span>),
+    /// Packed RGB codes to one pixel per 64 lanes.
+    Pixels(Span),
+    /// RGB rows to one 3x3 patch per 64 lanes.
+    Patches(Vec<ImagePe>),
+    Copy(SramCopy),
 }
 
 #[derive(Debug)]
@@ -331,6 +370,7 @@ impl Words<'_> {
         }
         let (region, count) = match (self.high(word), kind) {
             (0x4001, Kind::F32) if self.limits.input_kind == Kind::F32 => (Region::Input, 1),
+            (0x4001, Kind::U8) if self.limits.input_kind == Kind::U8 => (Region::Input, 1),
             (cls @ 0x4001..=0x4fff, Kind::I8) if self.limits.input_kind == Kind::I8 => (Region::Input, cls & 0xfff),
             (0xc001, Kind::F32) => (Region::Output, 1),
             (cls @ 0xc001..=0xcfff, Kind::I8) => (Region::Output, cls & 0xfff),
@@ -425,7 +465,7 @@ impl Words<'_> {
         let size = ((count - 1) * stride + units) * UNIT;
         self.extent(word + 2, scale, size, self.limits.weights, "scale source")?;
         self.extent(word + 4, bias, size, self.limits.weights, "bias source")?;
-        Ok(Some(Prefix { mem, scale, bias, count, len: units * UNIT, stride: stride * UNIT }))
+        Ok(Some(Prefix { layer: self.high(2), mem, scale, bias, count, len: units * UNIT, stride: stride * UNIT }))
     }
 
     fn pwl(&self) -> Result<Function> {
@@ -838,7 +878,9 @@ impl Words<'_> {
         self.ensure(13, op & !0x7d0f == 0x1_0280, format!("unsupported linear/convolution flags {op:#x}"))?;
         let suffix = op & 0x10f;
         let int8 = kind == Kind::I8;
-        self.ensure(13, if int8 { matches!(suffix, 8 | 0x10e | 0x10f) } else { suffix == 0 }, "unexpected quantization flags")?;
+        // Bit 0 marks a partial last group on two PEs. With a residual, both PEs share one scale memory.
+        let known = if int8 { matches!(suffix, 8 | 0x10e | 0x10f) || (suffix == 9 && op & 0x4000 != 0) } else { suffix == 0 };
+        self.ensure(13, known, "unexpected quantization flags")?;
         if int8 {
             self.clamp()?;
         }
@@ -877,7 +919,7 @@ impl Words<'_> {
         if average.is_some() {
             self.ensure(11, pes.iter().all(|p| p.pixels() == self.u(11)), "global average PEs must each cover all pixels")?;
         }
-        Ok(Dot { pes, kind, activation, residual, average })
+        Ok(Dot { layer: self.high(2), pes, kind, activation, residual, average })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -934,7 +976,15 @@ impl Words<'_> {
         self.ensure(100 + b, padding.iter().all(|&v| v <= kernel / 2), "unsupported convolution padding")?;
         let stride = self.low(101 + b) & 0xf;
         self.ensure(101 + b, matches!(stride, 1 | 2), "unsupported stride")?;
-        self.expect(101 + b, (stride * 2) << 4 | stride)?;
+        // An image in SRAM can hold one more row than this PE reads.
+        let resident = kind == Kind::I8 && !average;
+        let skip = self.high(101 + b);
+        self.ensure(101 + b, skip == 0 || (resident && skip == input_w), "unsupported gap between input blocks")?;
+        self.expect(101 + b, skip << 16 | (stride * 2) << 4 | stride)?;
+        // A load packs its blocks, so only an image already in SRAM has gaps. PE1 can share PE0's input.
+        let input_pe = if input == NONE { 0 } else { b };
+        let loads = self.raw(if residual { 126 } else { 134 } + input_pe) != 0;
+        self.ensure(101 + b, skip == 0 || !loads, "a gap between input blocks that this command loads")?;
         let [top, bottom, left, right] = padding;
         self.ensure(
             95 + b,
@@ -948,8 +998,20 @@ impl Words<'_> {
         self.expect(pword + 1, pos)?;
         self.ensure(pword, pos * 32 + outputs <= PREFIX_CHANNELS, "tile exceeds scale memory")?;
         let int8 = kind == Kind::I8;
+        let (mut out_stride, mut out_offset) = (None, 0);
         if int8 {
-            self.expect(113 + b, 0x2000_0000)?;
+            if resident && self.raw(113 + b) != 0x2000_0000 {
+                // The result stays in SRAM and leaves room for one row of the other PE.
+                self.ensure(113 + b, px <= 0xffff, "too many pixels for a result with a stride")?;
+                self.expect(113 + b, 0x2000_0000 | px)?;
+                self.expect(114 + b, px + out_w)?;
+                self.ensure(125 + b, self.raw(125 + b) & 4 != 0, "a result with a stride must stay in SRAM")?;
+                out_offset = self.u(104 + b);
+                self.ensure(104 + b, out_offset == 0 || out_offset == out_w, "unsupported first row of a result in SRAM")?;
+                out_stride = Some(px + out_w);
+            } else {
+                self.expect(113 + b, 0x2000_0000)?;
+            }
             self.expect(116 + b, (if average { 1 } else { px }) * (outputs / 64))?;
             self.expect(118 + b, 0x1e00)?;
         } else {
@@ -970,10 +1032,16 @@ impl Words<'_> {
                 && (width > 0) == (self.raw(130 + b) != 0),
             "unsupported compute control flags",
         )?;
-        let input_bytes = channels.next_multiple_of(64) * input_h * input_w;
+        let in_px = input_h * input_w;
+        let in_stride = in_px + skip;
+        let input_bytes = ((channels.div_ceil(LANES) - 1) * in_stride + in_px) * LANES;
         let source = self.bank(120 + b, if input == NONE { first[0] } else { input }, input_bytes)?;
         let weights = self.bank(120 + b, if weight == NONE { first[1] } else { weight }, UNIT)?;
-        let dest = self.bank(120 + b, output, (if average { 1 } else { px }) * outputs * if int8 { 1 } else { 4 })?;
+        let dest = if let Some(stride) = out_stride {
+            self.bank(120 + b, output, stride * outputs)? + out_offset * LANES
+        } else {
+            self.bank(120 + b, output, (if average { 1 } else { px }) * outputs * if int8 { 1 } else { 4 })?
+        };
         let residual = if residual {
             Some(self.bank(120 + b, rbank, px * outputs)?)
         } else {
@@ -991,9 +1059,186 @@ impl Words<'_> {
             filter_channels,
             outputs,
             residual,
+            in_stride,
+            out_stride,
             window: Window { input_h, input_w, out_h, out_w, kernel, stride, padding, pad_code: (pad >> 24) as i8 },
         })
     }
+
+    /// Words of a PE1 that takes no part in an RGB command.
+    fn idle_pe1(&self) -> Result<()> {
+        for (w, v) in [(177, 0x8001_0000), (179, 0x40_0000), (187, 0x41_0000), (205, NO_BANKS as usize)] {
+            self.expect(w, v)?;
+        }
+        Ok(())
+    }
+
+    /// Output rows and pixels of one PE of an RGB command.
+    fn rgb_shape(&self, b: usize) -> Result<(usize, usize, usize)> {
+        let (rows, width, px) = (self.high(95 + b), self.low(95 + b), self.u(96 + b));
+        self.ensure(96 + b, px > 0 && px == rows * width, "invalid RGB pixel geometry")?;
+        Ok((rows, width, px))
+    }
+
+    /// The load, source and result banks of one PE of an RGB command.
+    fn rgb_banks(&self, b: usize, kind: Kind, input: usize, output: usize) -> Result<(Transfer, usize)> {
+        let load = self.main_load(134 + b, kind)?.ok_or_else(|| self.error(134 + b, "missing RGB input"))?;
+        let [source, weight, dest, extra] = self.banks(120 + b)?;
+        self.ensure(120 + b, weight == NONE && extra == NONE, "unexpected bank on an RGB command")?;
+        self.ensure(134 + b, load.count == 1 && load.total() == input, "load size differs from the RGB rows")?;
+        self.ensure(138 + b, load.sram == self.bank(120 + b, source, input)?, "load destination disagrees with operand bank")?;
+        Ok((load, self.bank(120 + b, dest, output)?))
+    }
+
+    /// The operands and results of both PEs, as (start, length), must not share SRAM.
+    fn rgb_apart(&self, areas: &[(usize, usize)]) -> Result<()> {
+        for (i, &(at, len)) in areas.iter().enumerate() {
+            let apart = areas[..i].iter().all(|&(other, size)| at + len <= other || other + size <= at);
+            self.ensure(120 + i / 2 * PE1, apart, "operands or results of an RGB command overlap")?;
+        }
+        Ok(())
+    }
+
+    /// UINT8 image bytes to INT8 codes. Every recorded graph subtracts 128, so other constants are refused.
+    fn image_bytes(&self, op: u32) -> Result<(Vec<Transfer>, Vec<Span>)> {
+        let (one, off) = (1f32.to_bits() as usize, (-128f32).to_bits() as usize);
+        self.expect(1, 0x0040_2000)?;
+        self.clamp()?;
+        self.expect(17, one)?;
+        self.expect(18, off)?;
+        let both = op == 0x188;
+        if both {
+            self.expect(16, off)?;
+            self.expect(21, one)?;
+        } else {
+            self.idle_pe1()?;
+        }
+        let (mut loads, mut spans) = (Vec::new(), Vec::new());
+        for &b in if both { &[0, PE1][..] } else { &[0] } {
+            let (rows, width, px) = self.rgb_shape(b)?;
+            let count = RGB * px;
+            self.ensure(95 + b, count.is_multiple_of(UNIT), "RGB rows do not fill 64-byte units")?;
+            self.ensure(95 + b, !both || (RGB * width).is_multiple_of(UNIT), "padded RGB rows are unsupported")?;
+            let units = count / UNIT;
+            for (w, v) in [
+                (83, px * 64),
+                (85, units << 16),
+                (92, 0x8001_0004),
+                (94, 0x40_0040),
+                (97, RGB << 16 | rows),
+                (98, width << 16),
+                (101, 0x21),
+                (102, 0x41_0000),
+                (113, 0x2000_0000),
+                (116, units),
+                (118, 0x1e00),
+                (119, (1 << 30) / width + 1),
+                (125, 1),
+            ] {
+                self.expect(w + b, v)?;
+            }
+            let (load, dest) = self.rgb_banks(b, Kind::U8, count, count)?;
+            spans.push(Span { source: load.sram, dest, count });
+            loads.push(load);
+        }
+        self.rgb_apart(&spans.iter().flat_map(|s| [(s.source, s.count), (s.dest, s.count)]).collect::<Vec<_>>())?;
+        Ok((loads, spans))
+    }
+
+    /// Packed RGB codes to one pixel per 64 lanes.
+    fn pixels(&self) -> Result<(Transfer, Span)> {
+        let (rows, width, px) = self.rgb_shape(0)?;
+        let bytes = RGB * px;
+        self.ensure(95, bytes.is_multiple_of(UNIT), "RGB rows do not fill 64-byte units")?;
+        for (w, v) in [
+            (1, 0x2000_0000),
+            (81, 0x8000_0000),
+            (92, 0x8001_0005),
+            (94, RGB << 16 | LANES),
+            (97, RGB << 16 | rows),
+            (98, width << 16),
+            (102, 0x41_0000),
+            (113, 0x2000_0000),
+            (116, px),
+            (125, 1),
+        ] {
+            self.expect(w, v)?;
+        }
+        self.idle_pe1()?;
+        let (load, dest) = self.rgb_banks(0, Kind::I8, bytes, px * LANES)?;
+        let source = load.sram;
+        self.rgb_apart(&[(source, bytes), (dest, px * LANES)])?;
+        Ok((load, Span { source, dest, count: px }))
+    }
+
+    /// RGB rows to the 3x3 patches of a stem with stride 2, the only patches in the recorded graphs.
+    fn patches(&self) -> Result<(Vec<Transfer>, Vec<ImagePe>)> {
+        self.expect(1, 0x2000_0000)?;
+        // The first command has no earlier result to store, and another class.
+        let first = self.raw(0) == CLS_FORMAT;
+        let (mut loads, mut pes) = (Vec::new(), Vec::new());
+        for b in [0, PE1] {
+            self.ensure(139 + b, (self.raw(139 + b) == 0) == first, "a patch command stores the patches of the one before it")?;
+            let (out_h, out_w, px) = self.rgb_shape(b)?;
+            self.ensure(96 + b, 2 * px <= 0xffff, "too many patches in one command")?;
+            let (input_h, input_w) = (self.low(97 + b), self.high(98 + b));
+            self.ensure(98 + b, input_h > 0 && input_w > 0, "empty RGB image")?;
+            self.ensure(98 + b, (RGB * input_w).is_multiple_of(UNIT), "padded RGB rows are unsupported")?;
+            let units = RGB * input_w / UNIT;
+            for (w, v) in [
+                (77, (0x8000 | units << 6 | (UNIT / 4)) << 16 | units << 5),
+                (79, px << 16 | (2 * px)),
+                (80, out_w << 16 | out_h),
+                (92, 0x8001_0007),
+                (94, if first { PATCH_LANES } else { LANES } << 16 | LANES),
+                (97, RGB << 16 | input_h),
+                (98, input_w << 16),
+                (99, RGB << 16 | 3 << 11 | 3 << 6),
+                (101, 0x42),
+                (102, 0x41_0000),
+                (113, 0x2000_0000),
+                (116, px),
+                (125, 1),
+            ] {
+                self.expect(w + b, v)?;
+            }
+            let pad = self.word(100 + b);
+            let padding = std::array::from_fn(|i| ((pad >> (6 * i)) & 0x3f) as usize);
+            let [top, bottom, left, right] = padding;
+            self.ensure(
+                100 + b,
+                padding.iter().all(|&p| p <= 1)
+                    && 2 * (out_w - 1) + 3 <= input_w + left + right
+                    && 2 * (out_h - 1) + 3 <= input_h + top + bottom,
+                "patches exceed the RGB rows and padding",
+            )?;
+            let (load, dest) = self.rgb_banks(b, Kind::I8, input_h * units * UNIT, px * LANES)?;
+            pes.push(ImagePe {
+                source: load.sram,
+                dest,
+                channels: RGB,
+                window: Window { input_h, input_w, out_h, out_w, kernel: 3, stride: 2, padding, pad_code: (pad >> 24) as i8 },
+            });
+            loads.push(load);
+        }
+        let areas = |pe: &ImagePe| [(pe.source, RGB * pe.window.input_pixels()), (pe.dest, LANES * pe.window.pixels())];
+        self.rgb_apart(&pes.iter().flat_map(areas).collect::<Vec<_>>())?;
+        Ok((loads, pes))
+    }
+
+    /// Blocks of INT8 rows copied inside SRAM.
+    fn sram_copy(&self) -> Result<SramCopy> {
+        let (blocks, units) = (self.high(134) & 0xff, self.low(134));
+        self.ensure(134, blocks > 0 && units > 0, "empty SRAM copy")?;
+        let (from, to) = (self.u(135), self.u(137));
+        self.ensure(135, from >= units, "source blocks of an SRAM copy overlap")?;
+        self.ensure(137, to >= units, "destination blocks of an SRAM copy overlap")?;
+        let span = |stride: usize| ((blocks - 1) * stride + units) * UNIT;
+        let (source, dest) = (self.sram(136, span(from))?, self.sram(138, span(to))?);
+        self.ensure(138, source + span(from) <= dest || dest + span(to) <= source, "source and destination of an SRAM copy overlap")?;
+        Ok(SramCopy { source, source_stride: from * UNIT, dest, dest_stride: to * UNIT, blocks, bytes: units * UNIT })
+    }
+
     fn reciprocal(&self, values: usize) -> Result<u32> {
         self.ensure(11, (1..=0x1_000000).contains(&values), "invalid average window size")?;
         let recip = ((1 << 24) + values / 2) / values;
@@ -1116,6 +1361,27 @@ pub(crate) fn decode(index: usize, cmd: &Command, limits: Limits) -> Result<Step
                 w.one_of(125 + b, &[0, 2])?;
             }
         }
+        0 if w.raw(134) >> 24 == 0xd0 => {
+            w.no_banks()?;
+            step.kind = "copy-sram";
+            output_kind = Kind::I8;
+            step.compute = Compute::Copy(w.sram_copy()?);
+        }
+        CLS_FORMAT => {
+            w.expect(13, 0)?;
+            output_kind = Kind::I8;
+            if w.raw(81) != 0 {
+                let (load, span) = w.pixels()?;
+                step.loads.push(load);
+                step.compute = Compute::Pixels(span);
+                step.kind = "format-rgb-pixels";
+            } else {
+                let (loads, pes) = w.patches()?;
+                step.loads = loads;
+                step.compute = Compute::Patches(pes);
+                step.kind = "format-rgb-patches";
+            }
+        }
         0 => {
             w.no_banks()?;
             step.kind = "prefetch";
@@ -1158,6 +1424,20 @@ pub(crate) fn decode(index: usize, cmd: &Command, limits: Limits) -> Result<Step
                     step.compute = Compute::Sram(w.alu(op)?);
                     step.kind = "sram-alu";
                     output_kind = Kind::F32;
+                }
+                (CLS_CONV_INT8, 0x88 | 0x188) if w.raw(1) == 0x0040_2000 => {
+                    output_kind = Kind::I8;
+                    let (loads, spans) = w.image_bytes(op)?;
+                    step.loads = loads;
+                    step.compute = Compute::Bytes(spans);
+                    step.kind = "convert-uint8-to-int8";
+                }
+                (CLS_CONV_INT8, 0) if w.raw(1) == 0x2000_0000 => {
+                    output_kind = Kind::I8;
+                    let (loads, pes) = w.patches()?;
+                    step.loads = loads;
+                    step.compute = Compute::Patches(pes);
+                    step.kind = "format-rgb-patches";
                 }
                 (CLS_INPUT_CONVERT, 0x60_0088 | 0x60_0188) => {
                     let a = w.main_load(134, Kind::F32)?.ok_or_else(|| w.error(134, "missing conversion input"))?;

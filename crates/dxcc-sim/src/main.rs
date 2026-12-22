@@ -48,7 +48,7 @@ fn input_order(graph: &Graph, order: Option<Order>) -> InputOrder {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run concatenated FP32 or INT8 input frames
+    /// Run concatenated FP32, INT8 or UINT8 image frames
     Run {
         graph: PathBuf,
         input: PathBuf,

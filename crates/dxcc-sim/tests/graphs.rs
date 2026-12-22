@@ -9,6 +9,7 @@ use dxcc_emit::Profile;
 use dxcc_sim::{Error, Graph};
 use dxcc_target::m1a::M1a;
 use dxcc_target::m1a_check::{Regions, check};
+use dxcc_target::m1a_cnn::Image;
 use dxcc_target::{ConvData, ConvSpec, MemRegion, NpuGraph, Target, m1a_conv};
 
 use support::probes;
@@ -387,6 +388,361 @@ fn compare_cnn(images: Vec<dxcc_target::m1a_cnn::Image>, ops: Vec<dxcc_target::m
         assert_eq!(a.to_bits(), b.to_bits(), "element {j}");
     }
     assert_eq!(actual.len(), expected.len());
+}
+
+/// A dense convolution with noise weights, scaled so that INT8 results spread over the codes without saturating.
+fn noise_conv(x: usize, y: usize, spec: ConvSpec, zp: f32, int8_out: bool) -> dxcc_target::m1a_cnn::Conv {
+    use dxcc_target::{m1a_cnn::Conv, m1a_conv::ConvAct};
+    let ConvSpec { c, n, k, .. } = spec;
+    let taps = c * k * k;
+    let scale = (0..n).map(|i| (1.0 + 0.01 * (i % 17) as f32) / (92.0 * (taps as f32).sqrt())).collect();
+    let bias = (0..n).map(|i| zp + (i % 5) as f32 * 0.75).collect();
+    Conv {
+        x,
+        y,
+        spec,
+        q: support::Linear::new(taps, n, 7 * y + 3, 8, support::zero_exact()).q,
+        scale,
+        bias,
+        act: ConvAct::None,
+        residual: None,
+        post_add: false,
+        int8_out,
+        gap: false,
+    }
+}
+
+fn image(c: usize, h: usize, w: usize, zp: f32) -> dxcc_target::m1a_cnn::Image {
+    dxcc_target::m1a_cnn::Image { c, h, w, scale: 0.125, zp, ..Default::default() }
+}
+
+/// The container of a CNN graph and its input shape.
+fn cnn_file(cnn: &dxcc_target::m1a_cnn::CnnGraph) -> (Dxnn, [usize; 4]) {
+    let mut g = dxcc_target::m1a_cnn::compile(cnn).unwrap();
+    let x0 = &cnn.images[0];
+    let i = match cnn.im2col {
+        Some(ic) => [1, ic.h, ic.w, 3],
+        None if cnn.rgb => [1, x0.h, x0.w, 3],
+        None if cnn.bytes_in => [1, x0.w / 3, 64, 3],
+        None => [1, x0.c, x0.h, x0.w],
+    };
+    let o = if cnn.outputs.is_empty() { vec![1, cnn.output().c, cnn.output().h, cnn.output().w] } else { g.output.shape_encoded.clone() };
+    if cnn.rgb {
+        // A stem can declare more channels than the three colors of the input.
+        g.input.shape_encoded = i.to_vec();
+    }
+    (support::container(&g, &i, &o, "Conv", &Profile::own()), i)
+}
+
+/// Each edited (command, word, value) must be refused at that command and word.
+fn assert_refused(cnn: &dxcc_target::m1a_cnn::CnnGraph, edits: &[(usize, usize, u32)]) {
+    let mut file = cnn_file(cnn).0;
+    let cmds = dxcc_command::decode(file.section(RMAP).unwrap()).unwrap();
+    for &(command, word, value) in edits {
+        let mut edited = cmds.clone();
+        edited[command].set(word, value);
+        file.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut edited, true));
+        let error = Graph::from_dxnn(&file).err().unwrap_or_else(|| panic!("command {command} word {word} = {value:#x} is accepted"));
+        assert!(matches!(error, Error::Command { command: at, word: found, .. } if at == command && found == word), "{word}: {error}");
+    }
+}
+
+/// Runs a graph of FP32 values or UINT8 bytes, compares every output word with the host model and returns the commands.
+fn run_cnn(cnn: &dxcc_target::m1a_cnn::CnnGraph) -> Vec<Command> {
+    let (file, i) = cnn_file(cnn);
+    assert_eq!(compiler_issues(&file), Vec::<String>::new());
+    let graph = Graph::from_dxnn(&file).unwrap();
+
+    let elements = i.iter().product::<usize>();
+    let (input, bytes): (Vec<f32>, Vec<u8>) = if cnn.rgb || cnn.bytes_in {
+        let bytes: Vec<u8> = (0..elements).map(|j| ((j * 97 + j / 7) % 256) as u8).collect();
+        (bytes.iter().map(|&b| f32::from(b)).collect(), bytes)
+    } else {
+        let x: Vec<f32> = (0..elements).map(|j| ((j * 97 % 139) as f32 - 69.5) / 47.0).collect();
+        let bytes = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        (x, bytes)
+    };
+    let trace = dxcc_target::m1a_cnn::emulate_trace(cnn, &input).unwrap();
+    let mut want = Vec::new();
+    for &y in &cnn.outputs {
+        let im = &cnn.images[y];
+        match (&trace.codes[y], &trace.fp32[y]) {
+            (Some(codes), _) => {
+                // The tests list only INT8 outputs of whole 64-channel blocks.
+                assert!(im.c.is_multiple_of(64));
+                for block in 0..im.c / 64 {
+                    want.extend(codes.v.chunks_exact(im.c).flat_map(|px| px[64 * block..64 * (block + 1)].iter().map(|&v| v as u8)));
+                }
+            }
+            (None, Some(values)) => want.extend(values.iter().flat_map(|v| v.to_le_bytes())),
+            _ => panic!("image {y} has no result"),
+        }
+    }
+    want.extend(trace.out.iter().flat_map(|v| v.to_le_bytes()));
+    let distinct: std::collections::BTreeSet<_> = want.as_chunks::<4>().0.iter().collect();
+    assert!(distinct.len() > (want.len() / 16).min(10_000), "the outputs must vary to tell pixels and channels apart");
+    let got = graph.run_bytes(&bytes, 1).unwrap();
+    assert_eq!(got.len(), want.len());
+    for (j, (a, b)) in got.as_chunks::<4>().0.iter().zip(want.as_chunks::<4>().0).enumerate() {
+        assert_eq!(a, b, "word {j}");
+    }
+    dxcc_command::decode(file.section(RMAP).unwrap()).unwrap()
+}
+
+fn cnn_graph(images: Vec<dxcc_target::m1a_cnn::Image>, convs: Vec<dxcc_target::m1a_cnn::Conv>) -> dxcc_target::m1a_cnn::CnnGraph {
+    dxcc_target::m1a_cnn::CnnGraph {
+        inv: 26.0,
+        off: images[0].zp,
+        images,
+        ops: convs.into_iter().map(|c| dxcc_target::m1a_cnn::Op::Conv(Box::new(c))).collect(),
+        rgb: false,
+        bytes_in: false,
+        im2col: None,
+        resident: false,
+        outputs: Vec::new(),
+    }
+}
+
+/// The table activation of a layer whose result has zero point `zp`: a different slope on each side of it.
+fn bent_table(zp: f32) -> dxcc_target::m1a_conv::ConvAct {
+    let mut t = dxcc_target::m1a_graph::Pwl::linear(1.0);
+    for (i, b) in t.breaks.iter_mut().enumerate() {
+        *b = zp + 8.0 * (i as f32 - 7.0);
+    }
+    for i in 0..16 {
+        t.slope[i] = if i < 8 { 0.25 } else { 0.875 };
+        t.icpt[i] = zp * (1.0 - t.slope[i]);
+    }
+    dxcc_target::m1a_conv::ConvAct::Table(t)
+}
+
+#[test]
+fn rgb_images_match_the_host_model_through_both_formatters() {
+    // Narrow images become one pixel per 64 lanes. The wide one forms patches in two commands per PE.
+    for (h, w, patches) in [(32, 32, false), (448, 128, true)] {
+        let spec = ConvSpec { c: 3, n: 64, h, w, k: 3, s: 2, depthwise: false };
+        let (ho, wo) = (h / 2, w / 2);
+        let last = ConvSpec { c: 64, n: 64, h: ho, w: wo, k: 1, s: 1, depthwise: false };
+        let mut cnn = cnn_graph(
+            vec![image(3, h, w, -11.0), image(64, ho, wo, -3.0), image(64, ho, wo, 0.0)],
+            vec![noise_conv(0, 1, spec, -3.0, true), noise_conv(1, 2, last, 0.0, false)],
+        );
+        (cnn.rgb, cnn.inv, cnn.off) = (true, 1.0, -128.0);
+        assert_eq!(dxcc_target::m1a_cnn::im2col_stem(&mut cnn), patches);
+        let cmds = run_cnn(&cnn);
+        let formats: Vec<_> = cmds.iter().filter(|c| c.get(0) == 8 || (c.get(0) == 0x808 && c.get(1) == 0x2000_0000)).collect();
+        assert_eq!(formats.iter().map(|c| c.get(81) != 0).collect::<Vec<_>>(), if patches { vec![false; 2] } else { vec![true] });
+
+        let format = cmds.iter().position(|c| c.get(0) == 8).unwrap();
+        // Other byte conversions, then a stride-1 patch or another pixel size.
+        let mut edits = vec![(0, 17, 2f32.to_bits()), (0, 18, 0), (0, 125, 5), (format, 13, 1), (format, 125, 5)];
+        edits.extend(if patches { [(format, 101, 0x21), (format, 77, 0)] } else { [(format, 81, 0x4000_0000), (format, 94, 0x4_0040)] });
+        assert_refused(&cnn, &edits);
+
+        // No operand or result of either PE may share SRAM with another. PE1's load moves with its bank.
+        let refused = |command: usize, words: &[(usize, u32)], at: usize| {
+            let mut file = cnn_file(&cnn).0;
+            let mut edited = cmds.clone();
+            for &(word, value) in words {
+                edited[command].set(word, value);
+            }
+            file.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut edited, true));
+            let error = Graph::from_dxnn(&file).err().expect("overlapping banks are accepted");
+            assert!(
+                matches!(&error, Error::Command { command: c, word, reason } if *c == command && *word == at && reason.contains("overlap")),
+                "{error}"
+            );
+        };
+        for command in [0, format] {
+            let (pe0, pe1) = (cmds[command].get(120), cmds[command].get(205));
+            refused(command, &[(120, pe0 & 0xff00_ffff | (pe0 & 0xff) << 16)], 120);
+            if patches {
+                refused(command, &[(205, pe1 & 0xffff_ff00 | pe0 & 0xff), (223, cmds[command].get(138))], 205);
+                refused(command, &[(205, pe1 & 0xff00_ffff | pe0 & 0x00ff_0000)], 205);
+                refused(command, &[(205, pe1 & 0xff00_ffff | (pe0 & 0xff) << 16)], 205);
+            }
+        }
+    }
+}
+
+/// The formatters define 3 or 27 lanes of a unit. A layer that gives the next lane a weight is refused.
+#[test]
+fn lanes_past_an_rgb_pixel_or_patch_are_unknown() {
+    for (size, patches, lanes) in [(32, false, 3), (128, true, 27)] {
+        for used in [lanes - 1, lanes] {
+            let half = size / 2;
+            let stem = ConvSpec { c: 3, n: 64, h: size, w: size, k: 3, s: 2, depthwise: false };
+            let last = ConvSpec { c: 64, n: 64, h: half, w: half, k: 1, s: 1, depthwise: false };
+            let mut cnn = cnn_graph(
+                vec![image(3, size, size, -11.0), image(64, half, half, -3.0), image(64, half, half, 0.0)],
+                vec![noise_conv(0, 1, stem, -3.0, true), noise_conv(1, 2, last, 0.0, false)],
+            );
+            (cnn.rgb, cnn.inv, cnn.off) = (true, 1.0, -128.0);
+            assert_eq!(dxcc_target::m1a_cnn::im2col_stem(&mut cnn), patches);
+            // Read all 64 lanes, with one weight per tap on the last lane in use.
+            cnn.images[0].c = 64;
+            let dxcc_target::m1a_cnn::Op::Conv(stem) = &mut cnn.ops[0] else { unreachable!() };
+            stem.spec.c = 64;
+            stem.q = vec![0; 64 * 64 * stem.spec.k * stem.spec.k];
+            for tap in stem.q.as_chunks_mut::<64>().0 {
+                tap[used] = 1;
+            }
+            let result = Graph::from_dxnn(&cnn_file(&cnn).0).unwrap().run_bytes(&vec![7; 3 * size * size], 1);
+            if used < lanes {
+                result.unwrap();
+            } else {
+                let reason = format!("input channel {lanes}");
+                assert!(matches!(&result, Err(Error::Command { word: 97, reason: r, .. }) if r.contains(&reason)), "{:?}", result.err());
+            }
+        }
+    }
+}
+
+#[test]
+fn image_bytes_and_a_flat_output_with_int8_blocks_match_the_host_model() {
+    let spec = ConvSpec { c: 64, n: 128, h: 4, w: 6, k: 1, s: 1, depthwise: false };
+    let mut codes = image(64, 4, 6, -3.0);
+    codes.parent = Some((0, 24));
+    let mut cnn = cnn_graph(
+        vec![image(64, 1, 48, 0.0), codes, image(128, 4, 6, -3.0), Image { fp32: true, ..image(64, 4, 6, 0.0) }],
+        vec![noise_conv(1, 2, spec, -3.0, true), noise_conv(2, 3, ConvSpec { c: 128, n: 64, ..spec }, 0.0, false)],
+    );
+    (cnn.bytes_in, cnn.inv, cnn.off, cnn.outputs) = (true, 1.0, -128.0, vec![2, 3]);
+    run_cnn(&cnn);
+}
+
+#[test]
+fn resident_3x3_chain_copies_boundary_rows_between_the_pes() {
+    // Two 3x3 layers read image 1 from SRAM. The one with stride 2 skips the row PE0 holds only for the other.
+    let (c, h, w) = (128, 8, 6);
+    let at = |k, s| ConvSpec { c, n: c, h, w, k, s, depthwise: false };
+    let mut cnn = cnn_graph(
+        vec![
+            image(c, h, w, -1.0),
+            image(c, h, w, -9.0),
+            image(c, h / 2, w / 2, 4.0),
+            image(c, h, w, 2.0),
+            Image { fp32: true, ..image(c, h, w, 0.0) },
+        ],
+        vec![
+            noise_conv(0, 1, at(1, 1), -9.0, true),
+            noise_conv(1, 2, at(3, 2), 4.0, true),
+            noise_conv(1, 3, at(3, 1), 2.0, true),
+            noise_conv(3, 4, at(1, 1), 0.0, false),
+        ],
+    );
+    (cnn.resident, cnn.outputs) = (true, vec![2, 4]);
+    let cmds = run_cnn(&cnn);
+    assert_eq!(cmds.iter().filter(|c| c.get(134) >> 16 == 0xd002).count(), 2, "one boundary copy per PE");
+    assert!(cmds.iter().any(|c| c.get(114) == ((h / 2 + 1) * w) as u32 && c.get(104) == 0 && c.get(189) == w as u32));
+    assert!(cmds.iter().any(|c| c.high(101) == w as u32));
+
+    // Each word of the layout has one accepted value.
+    let copy = cmds.iter().position(|c| c.get(134) >> 24 == 0xd0).unwrap();
+    let writer = cmds.iter().position(|c| c.get(189) != 0).unwrap();
+    let skipper = cmds.iter().position(|c| c.high(101) != 0).unwrap();
+    let edits = [
+        (copy, 134, 0xd000_0006),
+        (copy, 135, 1),
+        (copy, 137, 1),
+        (copy, 138, cmds[copy].get(136)),
+        (copy, 219, 0xd001_0006),
+        (writer, 103, w as u32),
+        (writer, 104, 1),
+        (writer, 114, cmds[writer].get(114) + 1),
+        (writer, 125, cmds[writer].get(125) & !4),
+        (writer, 189, 2 * w as u32),
+        (skipper, 101, 0x0001_0042),
+        (skipper, 101, 0x000c_0042),
+    ];
+    assert_refused(&cnn, &edits);
+
+    // A command that loads its input packs the blocks, so it cannot also have a gap between them.
+    let mut edited = cmds.clone();
+    edited[skipper].set(134, 0xc002_0018);
+    let mut file = cnn_file(&cnn).0;
+    file.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut edited, true));
+    let error = Graph::from_dxnn(&file).err().expect("a gap in a loaded input is accepted");
+    assert!(matches!(&error, Error::Command { command, word: 101, .. } if *command == skipper), "{error}");
+}
+
+#[test]
+fn fused_residual_with_a_table_and_a_partial_group_runs_on_two_pes() {
+    // A bottleneck whose last layer adds its residual after the table, or before it.
+    let (h, w) = (8, 6);
+    let at = |c, n, k| ConvSpec { c, n, h, w, k, s: 1, depthwise: false };
+    for (post_add, op) in [(true, 0x1_5289), (false, 0x1_7289)] {
+        for resident in [false, true] {
+            let mut middle = noise_conv(1, 2, at(32, 16, 3), -7.0, true);
+            middle.act = bent_table(-7.0);
+            let mut sum = noise_conv(2, 3, at(16, 32, 3), 5.0, true);
+            (sum.act, sum.residual, sum.post_add) = (bent_table(5.0), Some((1, 0.4375)), post_add);
+            let mut cnn = cnn_graph(
+                vec![image(64, h, w, -1.0), image(32, h, w, -9.0), image(16, h, w, -7.0), image(32, h, w, 5.0), image(64, h, w, 0.0)],
+                vec![noise_conv(0, 1, at(64, 32, 1), -9.0, true), middle, sum, noise_conv(3, 4, at(32, 64, 1), 0.0, false)],
+            );
+            cnn.resident = resident;
+            let cmds = run_cnn(&cnn);
+            let sum = cmds.iter().find(|c| c.get(13) == op).unwrap();
+            assert!(sum.get(205) >> 24 != 0x3f, "PE1 adds its own residual rows");
+            assert_eq!(cmds.iter().any(|c| c.get(134) >> 24 == 0xd0), resident);
+        }
+    }
+}
+
+/// DX-M1 recordings of YOLO11n return, past channel 80 of a flat FP32 output, the biases that an
+/// earlier layer left in scale memory. Without such a layer the lanes are unknown.
+#[test]
+fn lanes_past_the_last_channel_return_the_bias_left_in_scale_memory() {
+    let (h, w) = (4, 6);
+    let at = |c, n| ConvSpec { c, n, h, w, k: 1, s: 1, depthwise: false };
+    for wide in [128, 64] {
+        let first = noise_conv(0, 1, at(64, wide), -3.0, true);
+        let bias = first.bias.clone();
+        let mut cnn = cnn_graph(
+            vec![image(64, h, w, -1.0), image(wide, h, w, -3.0), Image { fp32: true, ..image(80, h, w, 0.0) }],
+            vec![first, noise_conv(1, 2, at(wide, 80), 0.0, false)],
+        );
+        cnn.outputs = vec![2];
+        let g = dxcc_target::m1a_cnn::compile(&cnn).unwrap();
+        let file = support::container(&g, &[1, 64, h, w], &g.output.shape_encoded.clone(), "Conv", &Profile::own());
+        let x: Vec<f32> = (0..64 * h * w).map(|j| ((j * 97 % 139) as f32 - 69.5) / 47.0).collect();
+        let got = Graph::from_dxnn(&file).unwrap().run(&x);
+        if wide == 64 {
+            assert!(matches!(got, Err(Error::Command { word: 141, .. })), "{got:?}");
+            continue;
+        }
+        let want = dxcc_target::m1a_cnn::emulate_trace(&cnn, &x).unwrap().fp32[2].clone().unwrap();
+        for (p, row) in got.unwrap().as_chunks::<128>().0.iter().enumerate() {
+            assert_eq!(row[..80], want[80 * p..80 * (p + 1)], "pixel {p}");
+            assert_eq!(row[80..], bias[80..], "pixel {p}");
+        }
+    }
+}
+
+/// Parts of 16 channels leave 48 unknown lanes in each block of a concatenation. A layer that
+/// gives them zero weights runs, and one that uses them is refused.
+#[test]
+fn unknown_lanes_between_concatenated_parts_need_zero_weights() {
+    let (h, w) = (4, 6);
+    let spec = |c, n| ConvSpec { c, n, h, w, k: 1, s: 1, depthwise: false };
+    let part = |block: usize| Image { parent: Some((1, (block * h * w) as u32)), ..image(16, h, w, -3.0) };
+    let mut last = noise_conv(1, 4, spec(80, 64), 0.0, false);
+    for row in last.q.as_chunks_mut::<80>().0 {
+        row[16..64].fill(0);
+    }
+    let mut cnn = cnn_graph(
+        vec![image(64, h, w, -1.0), image(80, h, w, -3.0), part(0), part(1), image(64, h, w, 0.0)],
+        vec![noise_conv(0, 2, spec(64, 16), -3.0, true), noise_conv(0, 3, spec(64, 16), -3.0, true), last],
+    );
+    run_cnn(&cnn);
+
+    let dxcc_target::m1a_cnn::Op::Conv(last) = &mut cnn.ops[2] else { unreachable!() };
+    last.q[20] = 1;
+    let g = dxcc_target::m1a_cnn::compile(&cnn).unwrap();
+    let shape = [1, 64, h, w];
+    let result = Graph::from_dxnn(&support::container(&g, &shape, &shape, "Conv", &Profile::own())).unwrap().run(&vec![0.5; 64 * h * w]);
+    assert!(matches!(&result, Err(Error::Command { word: 97, reason, .. }) if reason.contains("channel 20")), "{result:?}");
 }
 
 #[cfg(target_os = "macos")]

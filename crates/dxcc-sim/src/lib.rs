@@ -41,7 +41,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A checked DXNN graph with one FP32 or INT8 input and one logical FP32 output.
+/// A checked DXNN graph with one FP32, INT8 or UINT8 image input and one logical FP32 output.
 pub struct Graph {
     name: String,
     input: Io,
@@ -52,7 +52,7 @@ pub struct Graph {
     steps: Vec<Step>,
 }
 
-/// Byte order of an INT8 input frame. It has no effect on FP32 inputs.
+/// Byte order of an INT8 input frame. It has no effect on FP32 inputs and UINT8 images.
 ///
 /// When the channel count is a multiple of 64, as `dx_open_rt` requires, both orders have the same
 /// size and a file does not show which one it uses.
@@ -160,10 +160,13 @@ impl Graph {
         coverage
     }
 
-    /// Run one FP32 frame in logical shape order. Use [`Self::run_bytes`] for formatted INT8.
+    /// Run one FP32 frame in logical shape order. Use [`Self::run_bytes`] for INT8 codes and UINT8 images.
     pub fn run(&self, input: &[f32]) -> Result<Vec<f32>> {
         if self.input.kind == Kind::I8 {
             return Err(Error::Input("FORMATTED INT8 input takes INT8 codes (Graph::run_bytes)".into()));
+        }
+        if self.input.kind == Kind::U8 {
+            return Err(Error::Input("a UINT8 image input takes bytes (Graph::run_bytes)".into()));
         }
         if input.len() != self.input.elements() {
             return Err(Error::Input(format!(
@@ -184,8 +187,8 @@ impl Graph {
         self.input.kind == Kind::I8
     }
 
-    /// Run concatenated frames in logical shape order, unpadded little-endian FP32 or INT8 codes
-    /// according to the graph, and return logical little-endian FP32 output frames.
+    /// Run concatenated frames in logical shape order, unpadded little-endian FP32, INT8 codes or
+    /// UINT8 `[H][W][3]` images according to the graph, and return logical little-endian FP32 output frames.
     pub fn run_bytes(&self, input: &[u8], frames: usize) -> Result<Vec<u8>> {
         self.run_bytes_in(input, frames, InputOrder::Logical)
     }
@@ -195,7 +198,7 @@ impl Graph {
         let int8 = self.takes_int8();
         let one = match order {
             InputOrder::Blocked if int8 => self.input.size,
-            _ => self.input.elements() * if int8 { 1 } else { 4 },
+            _ => self.input.elements() * if self.input.kind == Kind::F32 { 4 } else { 1 },
         };
         if frames == 0 || one.checked_mul(frames) != Some(input.len()) {
             let order = if int8 { format!(" in {order:?} order") } else { String::new() };
@@ -212,14 +215,13 @@ impl Graph {
         }
         let mut output = Vec::new();
         for frame in input.chunks_exact(one) {
-            let values = if self.input.kind == Kind::I8 {
-                match order {
-                    InputOrder::Logical => self.execute(&self.input.block(frame))?,
-                    InputOrder::Blocked => self.execute(frame)?,
+            let values = match (self.input.kind, order) {
+                (Kind::I8, InputOrder::Logical) => self.execute(&self.input.block(frame))?,
+                (Kind::I8 | Kind::U8, _) => self.execute(frame)?,
+                _ => {
+                    let input: Vec<f32> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+                    self.run(&input)?
                 }
-            } else {
-                let input: Vec<f32> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
-                self.run(&input)?
             };
             output.extend(values.into_iter().flat_map(f32::to_le_bytes));
         }
