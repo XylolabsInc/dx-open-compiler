@@ -23,7 +23,7 @@ fn parse_k_split(value: &str) -> Result<KSplit, String> {
 }
 
 #[derive(Parser)]
-#[command(name = "dxcc", version, about = "Open-source compiler for DEEPX NPUs")]
+#[command(name = "dxcc", version = concat!(env!("CARGO_PKG_VERSION"), " (commit ", env!("DXCC_COMMIT"), ")"), about = "Open-source compiler for DEEPX NPUs")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
