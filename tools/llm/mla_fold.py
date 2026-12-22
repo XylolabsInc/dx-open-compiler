@@ -29,6 +29,8 @@ without `--k-split`; on the device a K above 6144 would be split inside the grap
 embeddings, not the hidden states the layer sees in the model, as in moe_experts.py.
 
     mla_fold.py check --ckpt DIR --layer 3 --dxcc BIN --out DIR [--bits 6] [--method rtn] [--json FILE]
+
+Tokenizing calibration text needs the Python package tokenizers<1: 1.0.0 has no Tokenizer.encode.
 """
 from __future__ import annotations
 

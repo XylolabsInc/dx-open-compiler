@@ -28,6 +28,8 @@ slots runs every test token's experts (its top-k, then the shared expert) as cal
 expert, plus `--random` calls of random table entries. `expert_slots_check` (an example of the
 dxcc crate) patches each call's entries into the slots and compares every slot with the table's
 own graph rebound to that entry, bit for bit.
+
+Tokenizing calibration text needs the Python package tokenizers<1: 1.0.0 has no Tokenizer.encode.
 """
 from __future__ import annotations
 
