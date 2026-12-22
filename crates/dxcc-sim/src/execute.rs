@@ -138,6 +138,15 @@ impl<'a> Machine<'a> {
             Compute::None => {}
             Compute::Convert(c) => self.convert(c)?,
             Compute::Vector(v) => self.vector(v)?,
+            Compute::Sram(op) => {
+                let rhs = op.rhs.map(|a| self.fp24_operand(a, op.repeat)).transpose()?.unwrap_or_default();
+                let mut out = op.eval(&self.fp24_operand(op.src, op.count)?, &rhs);
+                if out.iter().any(|x| !x.is_finite()) {
+                    return Err(self.error(13, "non-finite SRAM result"));
+                }
+                out.resize(out.len().next_multiple_of(16), 0.);
+                self.write_sram(op.dst, &out.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(), Kind::F32);
+            }
             Compute::Image(img) => {
                 let out = img.pes.iter().enumerate().map(|(i, pe)| self.image(&img.op, pe, 120 + 85 * i)).collect::<Result<Vec<_>>>()?;
                 for (pe, bytes) in img.pes.iter().zip(out) {
@@ -176,6 +185,13 @@ impl<'a> Machine<'a> {
         let all = self
             .sram
             .read(t.sram, t.total(), t.kind)
+            .or_else(|| {
+                // An FP32 row moves unchanged from the WEIGHT fetch of the previous command to this store.
+                self.tiles
+                    .get(&t.sram)
+                    .filter(|f| t.kind == Kind::F32 && f.bits == 8 && f.partial == 0 && f.len == t.total() && f.command + 1 == self.command)
+                    .and_then(|_| self.sram.read(t.sram, t.total(), Kind::Weight))
+            })
             .ok_or_else(|| self.error(t.word + 4, "store reads absent or differently typed SRAM data"))?;
         for (i, row) in all.chunks_exact(t.bytes).enumerate() {
             self.output.write(t.dram + i * t.stride, row, t.kind);
@@ -211,23 +227,35 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// FP32 values in SRAM, computed or fetched whole from the WEIGHT region, as the ALU reads them.
+    fn fp24_operand(&self, addr: usize, count: usize) -> Result<Vec<f32>> {
+        let bytes = self
+            .sram
+            .read(addr, 4 * count, Kind::F32)
+            .or_else(|| {
+                let fetch = self.tiles.get(&addr)?;
+                let whole = fetch.bits == 8 && fetch.partial == 0 && fetch.len == 4 * count;
+                whole.then(|| self.sram.read(addr, 4 * count, Kind::Weight)).flatten()
+            })
+            .ok_or_else(|| self.error(120, "uninitialized SRAM operand"))?;
+        Ok((0..count).map(|i| fp24::truncate(f32_at(bytes, i))).collect())
+    }
+
     fn vector(&mut self, v: &Vector) -> Result<()> {
         let compact = v.dest_row != 0;
         let in_count = if compact { v.count / v.dest_row * v.source_row } else { v.count };
         let in_bytes = in_count * if v.input_kind == Kind::I8 { 1 } else { 4 };
         let first = self.sram(v.source, in_bytes, v.input_kind, 120)?;
-        let second = v.second.map(|(at, kind)| self.sram(at, 4 * in_count, kind, 120)).transpose()?;
+        let second = v.second.map(|at| self.fp24_operand(at, in_count)).transpose()?;
         let mut dst = Vec::with_capacity(v.count * if v.output_kind == Kind::F32 { 4 } else { 1 });
         for i in 0..v.count {
             let at = if compact { i / v.dest_row * v.source_row + i % v.dest_row } else { i };
             let a = if v.input_kind == Kind::I8 { f32::from(first[at] as i8) } else { f32_at(first, at) };
-            let a = if v.truncate_input { fp24::truncate(a) } else { a };
-            let b = match (v.second, second) {
-                (Some((_, Kind::Weight)), Some(src)) => fp24::truncate(f32_at(src, at)),
-                (_, Some(src)) => f32_at(src, at),
-                _ => 0.0,
+            let a = if v.input_kind == Kind::I8 { a } else { fp24::truncate(a) };
+            let y = match &second {
+                Some(b) => v.function.eval(fp24::mul(a, v.scales.0), fp24::mul(b[at], v.scales.1)),
+                None => v.function.eval(a, 0.0),
             };
-            let y = v.function.eval(a, b);
             let y = if v.offset != 0.0 { fp24::add(y, v.offset) } else { y };
             if y.is_nan() || (v.output_kind == Kind::F32 && !y.is_finite()) {
                 return Err(self.error(13, "vector arithmetic produced a non-finite result"));

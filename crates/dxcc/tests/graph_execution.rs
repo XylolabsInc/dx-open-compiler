@@ -45,17 +45,17 @@ fn pwl(c: &Command, x: f32) -> f32 {
     scale * r15(r15(c.f32(39 + i) * x) + c.f32(55 + i))
 }
 
-// Model a balanced FP24 reduction tree. The stream gives the row length
-// and count, but the exact device order of the additions is unobserved.
+// DX-M1 adds each block of 64 values in a balanced FP24 tree, then the block sums in order.
 fn reduce_sum(bytes: &[u8], count: usize) -> f32 {
-    let mut partial: Vec<_> = (0..count).map(|i| fp(bytes, i)).collect();
-    while partial.len() > 1 {
-        for i in 0..partial.len().div_ceil(2) {
-            partial[i] = r15(partial[2 * i] + partial.get(2 * i + 1).copied().unwrap_or(0.));
+    let values: Vec<_> = (0..count).map(|i| fp(bytes, i)).collect();
+    let block = |v: &[f32]| {
+        let mut partial = v.to_vec();
+        while partial.len() > 1 {
+            partial = partial.chunks(2).map(|p| p.iter().copied().reduce(|a, b| r15(a + b)).unwrap()).collect();
         }
-        partial.truncate(partial.len().div_ceil(2));
-    }
-    partial[0]
+        partial[0]
+    };
+    values.chunks(64).map(block).reduce(|a, b| r15(a + b)).unwrap()
 }
 
 fn run_sram(c: &Command, ram: &mut [u8]) {

@@ -10,6 +10,7 @@ mod decode;
 mod execute;
 mod fp24;
 mod metadata;
+mod sram;
 
 pub mod golden;
 pub mod latency;

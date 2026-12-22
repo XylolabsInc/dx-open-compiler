@@ -432,37 +432,48 @@ fn existing_linear_silicon_recordings_are_bit_exact() {
 }
 
 #[test]
-fn rejects_unrecorded_compact_ops_ffn() {
+fn compact_ops_ffn_matches_the_default_form_bit_for_bit() {
     use dxcc_target::m1a_graph::{Pwl, TwoPlaneFfn, two_plane_ffn};
+
+    // Compact graphs scale an operand inside the add and multiply right after the activation. Outputs of
+    // published packs with these commands were recorded on DX-M1.
     let (d, f) = (64, 128);
-    let q13 = vec![1i8; 2 * f * d];
-    let q2 = vec![1i8; d * f];
-    let s13 = vec![0.01f32; 2 * f];
-    let s2 = vec![0.01f32; d];
-    let silu = Pwl::linear(1.0);
-    let g = two_plane_ffn(&TwoPlaneFfn {
-        d,
-        f,
-        k: 256.0,
-        inv_x: 10.0,
-        off_x: 0.0,
-        q13: &q13,
-        s13: &s13,
-        b13: None,
-        q2: &q2,
-        s2: &s2,
-        b2: None,
-        down_k_split: 1,
-        silu: &silu,
-        device_split: true,
-        one_plane_in: false,
-        one_plane_down: false,
-        wbits: [8, 8],
-        compact_ops: true,
-    })
-    .unwrap();
-    let dxnn = support::container(&g, &[1, d], &[1, d], "Gemm", &Profile::own());
-    assert!(Graph::from_dxnn(&dxnn).is_err(), "dxcc-sim must reject unrecorded compact 0x8080/scaled-binary commands");
+    let codes = |n: usize, step: usize| (0..n).map(|i| ((i * step + i / 7) % 255) as u8 as i8).collect::<Vec<_>>();
+    let (q13, q2) = (codes(2 * f * d, 37), codes(d * f, 91));
+    let s13: Vec<_> = (0..2 * f).map(|i| 2.0e-6 * (1.0 + i as f32 / 97.0)).collect();
+    let s2: Vec<_> = (0..d).map(|i| 3.0e-5 * (1.0 + i as f32 / 31.0)).collect();
+    let mut silu = Pwl::linear(1.0);
+    silu.slope[..8].fill(0.125);
+    let run = |compact_ops| {
+        let g = two_plane_ffn(&TwoPlaneFfn {
+            d,
+            f,
+            k: 256.0,
+            inv_x: 10.0,
+            off_x: 0.0,
+            q13: &q13,
+            s13: &s13,
+            b13: None,
+            q2: &q2,
+            s2: &s2,
+            b2: None,
+            down_k_split: 1,
+            silu: &silu,
+            device_split: true,
+            one_plane_in: false,
+            one_plane_down: false,
+            wbits: [8, 8],
+            compact_ops,
+        })
+        .unwrap();
+        let graph = Graph::from_dxnn(&support::container(&g, &[1, d], &[1, d], "Gemm", &Profile::own())).unwrap();
+        let x: Vec<f32> = (0..d).map(|i| (i as f32 * 0.7).sin() * 9.0).collect();
+        (graph.coverage().commands, graph.run(&x).unwrap())
+    };
+    let ((default_commands, want), (compact_commands, got)) = (run(false), run(true));
+    assert!(compact_commands < default_commands);
+    assert!(want.iter().filter(|&&v| v != 0.0).count() > d / 2, "the graph must do some arithmetic");
+    assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
 }
 
 #[test]
@@ -753,4 +764,67 @@ fn elementwise_scale_truncates_its_constant_to_fp24() {
     let y = graph.run(&x).unwrap();
     assert!(y.iter().zip(&x).all(|(&y, &x)| y == mul24(t15(x), t15(factor))));
     assert!(y.iter().zip(&x).any(|(&y, &x)| y != mul24(t15(x), factor)), "the inputs must tell the two constants apart");
+}
+
+fn norm_graph(gamma: &[f32]) -> Dxnn {
+    let g = dxcc_target::m1a_graph::rmsnorm(gamma, 1e-6).unwrap();
+    support::container(&g, &[1, gamma.len()], &[1, gamma.len()], "Gemm", &Profile::own())
+}
+
+#[test]
+fn rmsnorm_in_sram_follows_its_formula_over_all_input_ranges() {
+    for width in [64, 128, 1024] {
+        let gamma: Vec<f32> = (0..width).map(|i| 0.5 + (i % 13) as f32 / 8.0).collect();
+        let graph = Graph::from_dxnn(&norm_graph(&gamma)).unwrap();
+        // These reach all three tables of the root, each with and without an exponent shift.
+        for gain in [1.0e-2, 0.1, 1.0, 10.0, 3.0e2, 1.0e4, 1.0e5, 1.0e7] {
+            let x: Vec<f32> = (0..width).map(|i| gain * ((i * 29 % 101) as f32 / 50.0 - 1.0)).collect();
+            let mean = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / width as f64;
+            for ((&y, &x), &g) in graph.run(&x).unwrap().iter().zip(&x).zip(&gamma) {
+                let want = f64::from(x) * f64::from(g) / (mean + 1e-6).sqrt();
+                assert!((f64::from(y) - want).abs() <= 1e-3 * want.abs() + 1e-6, "width {width}, gain {gain}: {y} against {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn refuses_vector_forms_without_a_recording() {
+    let refused = |file: &Dxnn, pick: &dyn Fn(&Command) -> bool, word: usize, value: u32| {
+        let mut file = file.clone();
+        let mut commands = dxcc_command::decode(file.section(RMAP).unwrap()).unwrap();
+        let command = commands.iter_mut().find(|c| pick(c)).expect("the graph has no such command");
+        assert_ne!(command.get(word), value);
+        command.set(word, value);
+        file.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut commands, true));
+        match Graph::from_dxnn(&file) {
+            Err(Error::Command { reason, .. }) => reason,
+            other => panic!("word {word} = {value:#x} was accepted: {:?}", other.err()),
+        }
+    };
+    let norm = norm_graph(&[1.0; 1024]);
+    let sram = |op: u32| move |c: &Command| c.get(0) == 0x2020 && c.get(83) == 0 && c.get(13) == op;
+    let two = 2.0f32.to_bits();
+    assert!(refused(&norm, &sram(0), 121, 4 << 24 | 63 << 12 | 63).contains("no recording covers a sum"));
+    assert!(refused(&norm, &sram(0xa0), 17, two).contains("a square takes no factors"));
+    assert!(refused(&norm, &sram(0x1080), 71, 0).contains("expected 0x1"));
+
+    let wide = norm_graph(&[1.0; 2048]);
+    assert!(Graph::from_dxnn(&wide).err().unwrap().to_string().contains("no recording covers a sum"));
+
+    // A product takes no factors, with a DRAM operand or with a constant.
+    let mut g = dxcc_target::m1a_graph::GraphBuilder::new(64);
+    let y = g.output();
+    let (a, b) = (g.alloc_f32(64).unwrap(), g.alloc_f32(64).unwrap());
+    g.input_scaled(64, 1.0, a).unwrap();
+    g.mul_const(a, &[1.5; 64], b).unwrap();
+    g.binary(dxcc_target::m1a_graph::Binary::Mul, a, b, y).unwrap();
+    let products = support::container(&g.finish().unwrap(), &[1, 64], &[1, 64], "Gemm", &Profile::own());
+    assert!(Graph::from_dxnn(&products).is_ok());
+    for fetches in [true, false] {
+        let product = move |c: &Command| c.get(13) == 0xa080 && (c.get(130) != 0) == fetches;
+        for word in [17, 21] {
+            assert!(refused(&products, &product, word, two).contains("a product takes no operand factors"));
+        }
+    }
 }

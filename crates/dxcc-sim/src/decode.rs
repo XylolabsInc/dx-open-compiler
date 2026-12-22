@@ -112,8 +112,9 @@ pub(crate) struct Vector {
     pub(crate) dest: usize,
     pub(crate) count: usize,
     pub(crate) function: Function,
-    pub(crate) second: Option<(usize, Kind)>,
-    pub(crate) truncate_input: bool,
+    pub(crate) second: Option<usize>,
+    /// Factors of the first and second operand of an addition or product.
+    pub(crate) scales: (f32, f32),
     pub(crate) input_kind: Kind,
     pub(crate) output_kind: Kind,
     pub(crate) source_row: usize,
@@ -210,6 +211,7 @@ pub(crate) enum Compute {
     None,
     Convert(Convert),
     Vector(Vector),
+    Sram(crate::sram::Alu),
     Dot(Dot),
     Image(Image),
 }
@@ -525,6 +527,9 @@ impl Words<'_> {
         let (in_kind, out_kind) =
             (if is_dequant || is_requant { Kind::I8 } else { Kind::F32 }, if is_quant || is_requant { Kind::I8 } else { Kind::F32 });
         let (mut source_row, mut dest_row) = (0, 0);
+        let mut scales = (1.0, 1.0);
+        // A table may preload the multiplier of the next command into a bank it does not use.
+        let preload = op == 0x1080 && second.is_some();
         let offset;
         let (count, function) = if is_dequant || is_requant {
             self.expect(1, if is_dequant { 0x2080_2000 } else { 0x2040_2000 })?;
@@ -559,7 +564,6 @@ impl Words<'_> {
             self.clamp()?;
             self.expect(125, 1)?;
             self.expect(83, 0x41)?;
-            self.expect(17, 1.0f32.to_bits() as usize)?;
             let count = self.low(94);
             self.shape_vector(count)?;
             let u = count / 16;
@@ -570,11 +574,12 @@ impl Words<'_> {
             self.expect(118, 0x1e00)?;
             self.common_vector_pe(count / 64)?;
             if op == 0x60_1088 {
+                self.expect(17, 1.0f32.to_bits() as usize)?;
                 self.expect(87, 0x4_0000)?;
                 offset = 0.0;
                 (count, self.pwl()?)
             } else {
-                self.expect(21, 1.0f32.to_bits() as usize)?;
+                scales = self.binary_scales(op)?;
                 self.expect(87, 0x4_0001)?;
                 self.expect(88, 0x4_0000 | u)?;
                 self.expect(89, 0x1_0004)?;
@@ -610,12 +615,12 @@ impl Words<'_> {
                 self.expect(115, 1)?;
             }
             if matches!(op, 0x6080 | 0xa080) {
-                self.expect(21, 1.0f32.to_bits() as usize)?;
+                scales = self.binary_scales(op)?;
                 self.expect(87, 1)?;
                 self.expect(88, u << 16 | u)?;
                 self.expect(89, 0x1_0000)?;
             }
-            if op != 0x80 {
+            if op == 0x1080 {
                 self.expect(17, 1.0f32.to_bits() as usize)?;
             }
             let fnc = match op {
@@ -634,11 +639,25 @@ impl Words<'_> {
         let output_bytes = count * if out_kind == Kind::I8 { 1 } else { 4 };
         self.ensure(134, load.count == 1 && load.total() == input_bytes, "operand load size differs from vector shape")?;
         self.ensure(120, first_bank < SRAM_BANKS && weight == NONE, "unsupported vector operand banks")?;
-        let src_bank = if second.is_some() { extra } else { first_bank };
-        self.ensure(138, load.sram == self.bank(120, src_bank, input_bytes)?, "first operand loads into the wrong bank")?;
+        let source = self.bank(120, if second.is_some() && !preload { extra } else { first_bank }, input_bytes)?;
+        self.ensure(138, load.sram == source, "first operand loads into the wrong bank")?;
         let operand = match (binary, second, constant) {
             (false, None, None) => {
                 self.ensure(120, extra == NONE, "unexpected second operand bank")?;
+                None
+            }
+            (false, Some(b), None) if preload => {
+                let bank = b.sram / BANK_BYTES;
+                self.ensure(
+                    129,
+                    extra == NONE
+                        && b.count == 1
+                        && b.total() == input_bytes
+                        && b.sram.is_multiple_of(BANK_BYTES)
+                        && bank != first_bank
+                        && bank != out_bank,
+                    "preload overlaps the table operands",
+                )?;
                 None
             }
             (true, Some(b), None) => {
@@ -647,7 +666,7 @@ impl Words<'_> {
                     b.count == 1 && b.total() == input_bytes && b.sram == first_bank * BANK_BYTES,
                     "unsupported second-operand layout",
                 )?;
-                Some((b.sram, Kind::F32))
+                Some(b.sram)
             }
             (true, None, Some(f)) if op == 0xa080 => {
                 self.ensure(
@@ -655,23 +674,135 @@ impl Words<'_> {
                     f.len == input_bytes && f.dest == self.bank(120, extra, input_bytes)?,
                     "unsupported FP32 constant layout",
                 )?;
-                Some((f.dest, Kind::Weight))
+                Some(f.dest)
             }
             _ => return Err(self.error(126, "missing or unexpected second operand")),
         };
         Ok(Vector {
-            source: load.sram,
+            source,
             dest: self.bank(120, out_bank, output_bytes)?,
             count,
             function,
             second: operand,
-            truncate_input: matches!(load.region, Region::Input),
+            scales,
             input_kind: in_kind,
             output_kind: out_kind,
             source_row,
             dest_row,
             offset,
         })
+    }
+
+    fn alu(&self, op: u32) -> Result<crate::sram::Alu> {
+        use crate::sram::{Alu, MAX_SUM, Op, SUM_BLOCK};
+        let [a, weight, d, b] = self.banks(120)?;
+        self.ensure(120, weight == NONE && a != d && b != d && a != b, "conflicting ALU banks")?;
+        for (w, v) in [
+            (94, 0x40_0000),
+            (102, 0x41_0000),
+            (118, 4),
+            (125, 1),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+            (205, NO_BANKS as usize),
+        ] {
+            self.expect(w, v)?;
+        }
+        let units = self.u(116);
+        self.ensure(116, (1..=BANK_UNITS as usize).contains(&units), "invalid SRAM vector length")?;
+        let mut count = units * 16;
+        let mut row = 1;
+        let mut repeat = count;
+        let mut scale = 1.;
+        let mut other = 1.;
+        let mut bias = 0.;
+        let operation = if op == 0 {
+            self.expect(1, 0x4080_2000)?;
+            self.expect(92, 0x8001_000a)?;
+            self.expect(116, 1)?;
+            let n = self.u(121) & 0xfff;
+            let rows = self.low(122);
+            self.ensure(121, n > 0 && matches!(rows, 1 | 16) && n * rows <= BANK_UNITS as usize, "invalid reduction")?;
+            let width = n * 16;
+            self.ensure(
+                121,
+                width == 16 || width.is_multiple_of(SUM_BLOCK) && width <= MAX_SUM,
+                "no recording covers a sum of this width",
+            )?;
+            self.expect(121, (4 << 24) | (n << 12) | n)?;
+            self.expect(122, ((n * rows) << 16) | rows)?;
+            count = width * rows;
+            Op::Sum { width }
+        } else {
+            self.expect(1, 0x4000_0000)?;
+            self.expect(92, 0x8001_0004)?;
+            self.expect(85, units << 16)?;
+            scale = fp24::truncate(self.finite(17)?);
+            bias = fp24::truncate(self.finite(18)?);
+            if b != NONE || op == 0xa0 {
+                other = fp24::truncate(self.finite(21)?);
+            }
+            if b != NONE {
+                if self.raw(75) != 0 {
+                    row = self.low(75);
+                    self.ensure(
+                        75,
+                        row != 0 && row.is_multiple_of(16) && count.is_multiple_of(row) && count / row <= 16,
+                        "invalid broadcast",
+                    )?;
+                    self.expect(75, (1 << 24) | ((row / 16) << 16) | row)?;
+                    repeat = count / row;
+                } else if self.raw(87) != 0 {
+                    self.expect(87, 1)?;
+                    repeat = self.high(88) * 16;
+                    self.ensure(88, repeat != 0 && count.is_multiple_of(repeat), "invalid repeat")?;
+                    self.expect(88, (repeat / 16) << 16)?;
+                    self.expect(89, (count / repeat) << 16)?;
+                } else {
+                    self.expect(116, 1)?;
+                }
+            }
+            match op {
+                0x80 => Op::Affine,
+                0xa0 => {
+                    self.ensure(17, (scale, bias, other) == (1.0, 0.0, 1.0), "a square takes no factors")?;
+                    Op::Square
+                }
+                0x8080 => Op::Multiply,
+                0x1080 | 0x5080 => {
+                    // The range reduction of the reciprocal root: exponents move by 10, results by 5.
+                    self.expect(71, 1)?;
+                    self.expect(72, self.u(38) >> 8)?;
+                    self.expect(73, self.u(24) >> 8)?;
+                    self.expect(74, 0x0a05_f6fb)?;
+                    Op::Table(self.pwl()?)
+                }
+                _ => return Err(self.error(13, "unknown SRAM operation")),
+            }
+        };
+        self.ensure(120, (b != NONE) == matches!(op, 0x8080 | 0x5080), "wrong SRAM operand count")?;
+        Ok(Alu {
+            src: self.bank(120, a, count * 4)?,
+            dst: self.bank(120, d, units * 64)?,
+            count,
+            rhs: if b == NONE { None } else { Some(self.bank(120, b, repeat * 4)?) },
+            row,
+            repeat,
+            scale,
+            bias,
+            other,
+            op: operation,
+        })
+    }
+
+    /// Words 17 and 21 scale the operands in the first and last bank of word 120. An operation with
+    /// two DRAM operands loads its first one into the last bank.
+    /// Only additions of two DRAM operands have recordings with factors other than one.
+    fn binary_scales(&self, op: u32) -> Result<(f32, f32)> {
+        let (second, first) = (fp24::truncate(self.finite(17)?), fp24::truncate(self.finite(21)?));
+        self.ensure(17, op & 0xe000 == 0x6000 || (first, second) == (1.0, 1.0), "a product takes no operand factors")?;
+        Ok((first, second))
     }
 
     fn shape_vector(&self, count: usize) -> Result<()> {
@@ -989,19 +1120,45 @@ pub(crate) fn decode(index: usize, cmd: &Command, limits: Limits) -> Result<Step
             w.no_banks()?;
             step.kind = "prefetch";
             output_kind = Kind::F32;
+            // Vector prefetches load a row into bank 1 or 6. A second
+            // operand may come from OUTPUT or the raw gamma table in bank 4.
+            let vector = w.raw(134) != 0
+                && w.raw(144) == 0
+                && w.raw(150) == 0
+                && w.raw(215) == 0
+                && w.raw(126) == 0
+                && w.raw(211) == 0
+                && (w.raw(219) == 0
+                    || (w.raw(130) == 0 && w.raw(219) >> 16 == 0xc001 && w.raw(223) as usize == SRAM_BASE + 4 * BANK_UNITS as usize))
+                && (w.raw(130) == 0 || w.raw(133) as usize == SRAM_BASE + 4 * BANK_UNITS as usize)
+                && [1, 6].iter().any(|&b| w.raw(138) as usize == SRAM_BASE + b * BANK_UNITS as usize);
             for b in [0, PE1] {
                 w.one_of(125 + b, &[0, 0x40])?;
-                step.loads.extend(w.main_load(134 + b, Kind::I8)?);
-                step.loads.extend(w.second_load(126 + b, Kind::I8)?);
+                let kind = if vector { Kind::F32 } else { Kind::I8 };
+                step.loads.extend(w.main_load(134 + b, kind)?);
+                step.loads.extend(w.second_load(126 + b, kind)?);
                 step.fetches.extend(w.fetch(b, false)?);
             }
             step.prefixes.extend(w.prefix(144)?);
             step.prefixes.extend(w.prefix(150)?);
-            w.ensure(130, !step.fetches.is_empty() || !step.prefixes.is_empty(), "unsupported prefetch without weights or scales")?;
+            if vector {
+                step.kind = "prefetch-vector";
+                w.ensure(134, step.loads.iter().all(|l| l.count == 1 && l.bytes <= BANK_BYTES), "invalid vector prefetch")?;
+            }
+            w.ensure(
+                130,
+                vector || !step.fetches.is_empty() || !step.prefixes.is_empty(),
+                "unsupported prefetch without weights or scales",
+            )?;
         }
         CLS_INPUT_CONVERT | CLS_ELEMENTWISE | CLS_LINEAR | CLS_CONV_INT8 => {
             let op = w.word(13);
             match (class, op) {
+                (CLS_ELEMENTWISE, _) if w.raw(83) == 0 => {
+                    step.compute = Compute::Sram(w.alu(op)?);
+                    step.kind = "sram-alu";
+                    output_kind = Kind::F32;
+                }
                 (CLS_INPUT_CONVERT, 0x60_0088 | 0x60_0188) => {
                     let a = w.main_load(134, Kind::F32)?.ok_or_else(|| w.error(134, "missing conversion input"))?;
                     step.compute = Compute::Convert(w.convert(op, &a)?);

@@ -6,8 +6,8 @@ replay_recordings.py MANIFEST.tsv [--sim dxcc-sim] [--jobs N]
 
 Each manifest line has four tab-separated fields: a form name, the graph, a directory with
 x_<frame>.bin inputs, and a directory with the y_<frame>.bin files the card returned. Relative
-paths start at the manifest. Every recorded frame needs an input. Exit 0 means that every frame
-of every graph is identical.
+paths start at the manifest. Both directories must hold the same frames. Exit 0 means that every
+frame of every graph is identical.
 """
 
 import argparse
@@ -34,12 +34,13 @@ def replay(sim, graph, inputs, outputs):
     want, given = frames(outputs, "y"), frames(inputs, "x")
     if not want:
         return 0, 0, f"no recorded outputs in {outputs}"
-    if missing := sorted(want.keys() - given.keys()):
-        return 0, 0, f"no input for frame {missing[0]}"
+    if unpaired := sorted(want.keys() ^ given.keys()):
+        return 0, 0, f"frame {unpaired[0]} has no {'input' if unpaired[0] in want else 'recorded output'}"
     words = 0
     with tempfile.TemporaryDirectory() as tmp:
         got_path = pathlib.Path(tmp, "y.bin")
         for frame, path in sorted(want.items()):
+            got_path.unlink(missing_ok=True)
             run = subprocess.run([sim, "run", graph, given[frame], got_path], capture_output=True, text=True)
             if run.returncode:
                 return frame, words, " ".join(run.stderr.split())
