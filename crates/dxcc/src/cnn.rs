@@ -1195,6 +1195,16 @@ pub fn lower_with(
     lower_with_inputs(model, &samples, rgb, method, opts, cut)
 }
 
+/// Without a cut the graph writes one output, the last layer's. Refuse a model with several outputs
+/// instead of dropping the others.
+fn check_outputs(g: &Graph, cut: &Cut) -> Result<()> {
+    if cut.is_empty() && g.outputs.len() > 1 {
+        let names: Vec<_> = g.outputs.iter().map(|v| v.name.as_str()).collect();
+        bail!("the model has {} outputs; name the ones to keep with --outputs {}", names.len(), names.join(","));
+    }
+    Ok(())
+}
+
 /// Lower samples with one NCHW tensor for each ONNX input, in model input order.
 pub fn lower_with_inputs(
     model: &Path,
@@ -1219,6 +1229,7 @@ pub fn lower_with_inputs(
     }
     let multi_cut = Cut { outputs: g.outputs.iter().map(|v| v.name.clone()).collect(), ..Cut::default() };
     let cut = if multi { &multi_cut } else { cut };
+    check_outputs(&g, cut)?;
     let (input, ishape, ls) = layers(&g, cut)?;
     let mut names: Vec<String> = Vec::new();
     let mut exact: Vec<String> = Vec::new();
@@ -1910,6 +1921,16 @@ mod split_tests {
             Node::new("tail1", "Conv", &["p1", "tail"], &["z1"]),
         ];
         g
+    }
+
+    #[test]
+    fn several_outputs_must_be_named() {
+        let mut g = example(true);
+        let err = check_outputs(&g, &Cut::default()).unwrap_err().to_string();
+        assert!(err.contains("2 outputs") && err.contains("--outputs z0,z1"), "{err}");
+        check_outputs(&g, &Cut { outputs: vec!["z0".into()], ..Cut::default() }).unwrap();
+        g.outputs.pop();
+        check_outputs(&g, &Cut::default()).unwrap();
     }
 
     #[test]
