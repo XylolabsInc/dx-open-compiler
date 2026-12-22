@@ -44,7 +44,7 @@ diagonal (`dxcc compile --plus` for projections, the same per-row GPTQ for the f
 blocks, each expert on the calibration rows routed to it, with a down-projection smoothing folded
 into the up rows and a per-row bias correction), routed experts W4, the rest W6 (the shared expert shares its table's width). --bits-map overrides per graph ("*_experts=4,head=4,*=6" style globs, first match wins,
 or a JSON {"default": W, "groups": {...}}). Widths: 2, 4, 6 and 8; a W5 entry is refused (this
-compiler packs no 5-bit weights).
+builder has no W5 or W7 path yet).
 
 Calibration: --ncal sequences of --seqlen tokens of --wiki-train (a text file) or WikiText-2
 train from `datasets`. Every graph is quantized on its inputs with all earlier graphs already
@@ -259,7 +259,7 @@ def bits_map(spec, names):
     for n in names:
         out[n] = next(b for p, b in rules if fnmatch.fnmatchcase(n, p))
     if any(b == 5 for b in out.values()):
-        raise SystemExit("--bits-map: W5 needs the 5-bit packing, which this compiler does not have")
+        raise SystemExit("--bits-map: this builder has no W5 path yet")
     bad = {n: b for n, b in out.items() if b not in (2, 4, 6, 8)}
     if bad:
         raise SystemExit(f"--bits-map: widths must be 2, 4, 6 or 8: {bad}")
