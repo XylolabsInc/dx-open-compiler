@@ -15,6 +15,12 @@ use dxcc_target::{LinearSpec, Target};
 use serde_json::Value;
 
 /// One linear NPU graph read back from a DXNN file.
+/// Lower-case hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|x| format!("{x:02x}")).collect()
+}
+
 pub struct DecodedLinear {
     pub spec: LinearSpec,
     pub q: Vec<i8>,

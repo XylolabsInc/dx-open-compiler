@@ -94,6 +94,21 @@ impl Graph {
         })
     }
 
+    /// Rebind the WEIGHT region to `bytes`, as a request with a different WEIGHT base does on the
+    /// device. The extent must equal the graph's own WEIGHT section.
+    pub fn bind_weights(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != self.weights.len() {
+            return Err(Error::Input(format!("rebound WEIGHT region has {} bytes, the graph reads {}", bytes.len(), self.weights.len())));
+        }
+        self.weights.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Bytes in the graph's WEIGHT region.
+    pub fn weight_bytes(&self) -> usize {
+        self.weights.len()
+    }
+
     /// The graph name stored in the DXNN file.
     pub fn name(&self) -> &str {
         &self.name

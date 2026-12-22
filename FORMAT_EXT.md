@@ -59,6 +59,8 @@ A pack built by `tools/llm/qwen3_plus.py build --bits-map` or `--imatrix` also h
 
 `bits` names every projection group; a group maps to `<name>.dxnn` or to its shards `<name>00.dxnn`, `<name>01.dxnn`, ... (the LM head is `head00.dxnn` onwards). dx-open-runtime compares each named graph's weight fetches (width field, FORMAT.md section 3a) with this table and with the graph's own quant section before it loads the pack.
 
+A pack built with `--rotate-down search` carries `version` 3. Its `bits` table also lists the W2 rotation graphs, and a `down_rotation` record gives their widths, the input conversion, and the block size and graphs of each layer. Only a runtime with the down rotation loads it; see [quantization and calibration](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/quantization-and-calibration.md).
+
 ### 1.4 `io_hints` (`IoHints`)
 
 - `rgb_normalize`: `mean: [f32; 3]`, `std: [f32; 3]`, `scale: f32` (default `1/255`), `bgr: bool`, `output_layout` (`"nchw"` or `"nhwc"`), `nhwc_stride_bytes` (64-byte alignment fast path), optional `letterbox` (`target_width`, `target_height`, `pad_value`, `stride_align`).

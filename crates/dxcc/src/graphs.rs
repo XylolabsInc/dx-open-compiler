@@ -247,6 +247,102 @@ pub fn ffn2(
     Ok((m1a_graph::two_plane_ffn_until(&m, stop)?, m.d, m.f))
 }
 
+/// The `ffn2` graph of one expert prep directory, as [`expert_table`] builds it.
+pub fn expert_graph(dir: &Path, wbits: [u8; 2]) -> Result<NpuGraph> {
+    ffn2(dir, false, false, None, FfnStage::Out, None, false, wbits, false)
+        .map(|(g, _, _)| g)
+        .with_context(|| format!("expert {}", dir.display()))
+}
+
+/// One feed-forward graph for a set of same-shape experts, and the WEIGHT section of each.
+///
+/// Every directory is an `ffn2` prep directory (same `ffn2.json` k and inv_x, same SiLU table, same
+/// widths). The command streams must come out byte for byte equal, so that one graph runs any
+/// expert by pointing its WEIGHT base at that expert's section.
+pub fn expert_table(dirs: &[std::path::PathBuf], wbits: [u8; 2]) -> Result<(NpuGraph, Vec<Vec<u8>>)> {
+    ensure!(!dirs.is_empty(), "no expert directories");
+    let build = |dir: &Path| expert_graph(dir, wbits);
+    let first = build(&dirs[0])?;
+    let mut sections = Vec::with_capacity(dirs.len());
+    for dir in &dirs[1..] {
+        let g = build(dir)?;
+        ensure!(
+            g.rmap == first.rmap && g.memory == first.memory && g.input == first.input && g.output == first.output,
+            "{} compiles to a different command stream or layout than {}: experts must share k, inv_x, the SiLU \
+             table, shape and widths",
+            dir.display(),
+            dirs[0].display()
+        );
+        ensure!(g.weight.len() == first.weight.len(), "{}: WEIGHT section size differs", dir.display());
+        sections.push(g.weight);
+    }
+    sections.insert(0, first.weight.clone());
+    Ok((first, sections))
+}
+
+/// `experts.len()` copies of an expert graph (a graph of [`expert_table`]) in one command stream,
+/// over the whole expert table as WEIGHT. Every slot reads the graph's input; slot s reads table
+/// section `experts[s]` and writes its output at `s * D` of the `[1, slots * D]` output, with its
+/// own scratch behind all outputs. `dxcc_command::slots::patch_slot` chooses another section for a
+/// slot.
+pub fn expert_slots(block: &NpuGraph, table: Vec<u8>, stride: usize, experts: &[usize]) -> Result<NpuGraph> {
+    use dxcc_command::slots::{SlotLayout, build_slots};
+    let unit = dxcc_target::m1a::UNIT;
+    let region = |name| block.memory.iter().find(|r| r.name == name).map(|r| r.size).with_context(|| format!("no {name} region"));
+    let (output_bytes, input_bytes) = (region("OUTPUT")?, region("INPUT")?);
+    let out = &block.output;
+    ensure!(
+        out.region == "OUTPUT" && out.transpose.is_none() && out.formatted.is_none() && out.shape_encoded.len() == 2,
+        "expected a rank-2 FP32 expert output"
+    );
+    ensure!(out.size.is_multiple_of(unit) && output_bytes.is_multiple_of(unit) && out.size <= output_bytes, "unaligned OUTPUT layout");
+    let count = table.len() / stride.max(1);
+    ensure!(
+        stride.is_multiple_of(unit) && stride >= block.weight.len() && count * stride == table.len(),
+        "a table of {} bytes is not whole sections of stride {stride} for a {}-byte WEIGHT region",
+        table.len(),
+        block.weight.len()
+    );
+    ensure!(!experts.is_empty() && experts.iter().all(|&e| e < count), "expert ids {experts:?} outside a table of {count}");
+    let layout = SlotLayout {
+        slots: experts.len(),
+        output_units: (out.size / unit) as u64,
+        region_units: (output_bytes / unit) as u64,
+        stride_units: (stride / unit) as u64,
+    };
+    let mut commands = build_slots(&dxcc_command::decode(&block.rmap)?, &layout, experts)?;
+    let rmap = dxcc_command::encode(&mut commands, true);
+    let slots_output = layout.total_units() as usize * unit;
+    let regions = dxcc_target::m1a_check::Regions { weight: table.len() as u64, input: input_bytes as u64, output: slots_output as u64 };
+    let issues = dxcc_target::m1a_check::check(&commands, &regions);
+    ensure!(issues.is_empty(), "the slot graph fails the command checks:\n{}", issues.join("\n"));
+    let memory = block
+        .memory
+        .iter()
+        .map(|r| dxcc_target::MemRegion {
+            name: r.name,
+            size: match r.name {
+                "RMAP" => rmap.len(),
+                "WEIGHT" => table.len(),
+                "OUTPUT" => slots_output,
+                _ => r.size,
+            },
+        })
+        .collect();
+    let s = experts.len();
+    let output = dxcc_target::TensorLayout { shape_encoded: vec![1, s * out.shape_encoded[1]], size: s * out.size, ..out.clone() };
+    Ok(NpuGraph {
+        rmap,
+        weight: table,
+        memory,
+        layers: commands.iter().map(|c| c.high(2) as usize).max().unwrap_or(0) + 1,
+        commands: commands.len(),
+        input: block.input.clone(),
+        output,
+        own_lowering: block.own_lowering,
+    })
+}
+
 pub fn mega(args: &LayerArgs, fuse_add_rms: bool, no_final_norm: bool, until: &str) -> Result<NpuGraph> {
     let stop = match until {
         "o" => MegaStage::O,

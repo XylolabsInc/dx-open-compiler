@@ -251,6 +251,50 @@ enum Cmd {
         #[arg(long)]
         compact_ops: bool,
     },
+    /// Pack same-shape experts into one table and write the one feed-forward graph that runs them all
+    ExpertTable {
+        /// ffn2 prep directories, one per expert, in table order
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// The shared graph (the first expert's weights in its own WEIGHT section)
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Table file: every expert's WEIGHT section at a fixed 64-byte-aligned stride
+        #[arg(long)]
+        table: PathBuf,
+        /// Index JSON: stride, per-expert offset, bytes and SHA-256
+        #[arg(long)]
+        index: PathBuf,
+        /// Weight widths of the gate/up and down projections (W or W1,W2)
+        #[arg(long)]
+        bits: Option<String>,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Run several experts of an expert table in one graph: one copy of the table's graph per
+    /// slot, all over the whole table as WEIGHT, each reading its own section and writing its own
+    /// part of the output
+    ExpertSlots {
+        /// The ffn2 prep directory of any expert in the table (they all compile to the table's graph)
+        dir: PathBuf,
+        /// Index JSON written by expert-table
+        #[arg(long)]
+        index: PathBuf,
+        /// Table file written by expert-table
+        #[arg(long)]
+        table: PathBuf,
+        /// Table entries the slots run, in slot order
+        #[arg(long, value_delimiter = ',', required = true)]
+        experts: Vec<usize>,
+        /// The slot graph
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Weight widths of the gate/up and down projections (W or W1,W2)
+        #[arg(long)]
+        bits: Option<String>,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
     /// Normalize one FP32 vector in SRAM. Gamma defaults to all ones. (No per-graph parity record.)
     Rmsnorm {
         /// Channels, a multiple of 64 up to 32768
@@ -1121,6 +1165,72 @@ fn main() -> Result<()> {
                 stats
             };
             println!("{}: d={d} f={f} commands={commands} layers={layers} weight_bytes={bytes}", output.display());
+        }
+        Cmd::ExpertTable { dirs, output, table, index, bits, profile } => {
+            let wbits = two_widths(bits.as_deref())?;
+            let (g, sections) = graphs::expert_table(&dirs, wbits)?;
+            let bytes = sections[0].len();
+            let stride = bytes.next_multiple_of(64);
+            let mut blob = vec![0u8; stride * sections.len()];
+            let mut experts = Vec::with_capacity(sections.len());
+            for (i, (s, dir)) in sections.iter().zip(&dirs).enumerate() {
+                blob[i * stride..i * stride + bytes].copy_from_slice(s);
+                experts.push(serde_json::json!({
+                    "expert": i, "offset": i * stride, "bytes": bytes, "sha256": dxcc::sha256_hex(s),
+                    "source": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+                }));
+            }
+            std::fs::write(&table, &blob).with_context(|| format!("write {}", table.display()))?;
+            let commands = g.commands;
+            graphs::write("ffn2", g, &output, &profile)?;
+            let meta = serde_json::json!({
+                "version": 1, "kind": "expert-table", "graph": output.file_name().map(|n| n.to_string_lossy().into_owned()),
+                "bits": wbits, "count": sections.len(), "stride": stride, "weight_bytes": bytes,
+                "table_bytes": blob.len(), "commands": commands, "experts": experts,
+            });
+            std::fs::write(&index, serde_json::to_vec_pretty(&meta)?).with_context(|| format!("write {}", index.display()))?;
+            println!(
+                "{}: experts={} commands={commands} weight_bytes={bytes} stride={stride} table_bytes={}",
+                output.display(),
+                sections.len(),
+                blob.len()
+            );
+        }
+        Cmd::ExpertSlots { dir, index, table, experts, output, bits, profile } => {
+            let meta: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&index).with_context(|| format!("read {}", index.display()))?)
+                    .with_context(|| format!("parse {}", index.display()))?;
+            let field = |k: &str| meta[k].as_u64().map(|v| v as usize).with_context(|| format!("{}: no {k}", index.display()));
+            let (stride, bytes, count) = (field("stride")?, field("weight_bytes")?, field("count")?);
+            let blob = std::fs::read(&table).with_context(|| format!("read {}", table.display()))?;
+            anyhow::ensure!(blob.len() == field("table_bytes")?, "{} does not match {}", table.display(), index.display());
+            let block = graphs::expert_graph(&dir, two_widths(bits.as_deref())?)?;
+            // the table's own graph, next to the index
+            let shared = index.with_file_name(meta["graph"].as_str().context("index without a graph")?);
+            let d = Dxnn::read(&shared)?;
+            let name = d.header["data"]["compiled_data"]["M1A_4K"].as_object().and_then(|g| g.keys().next().cloned());
+            let rmap = name.and_then(|n| d.section(&["compiled_data", "M1A_4K", n.as_str(), "rmap"]).map(<[u8]>::to_vec));
+            anyhow::ensure!(
+                rmap.as_deref() == Some(&block.rmap[..]) && block.weight.len() == bytes,
+                "{} does not compile to the commands of {}",
+                dir.display(),
+                shared.display()
+            );
+            let single = decode(&block.rmap)?;
+            let g = graphs::expert_slots(&block, blob, stride, &experts)?;
+            let mut slots = decode(&g.rmap)?;
+            let words = dxcc_command::slots::differing_words(&single, &slots);
+            let patch = dxcc_command::slots::patch_slot(&mut slots, single.len(), 0, experts[0], (stride / 64) as u64)?;
+            let (commands, layers, out_bytes) = (g.commands, g.layers, g.memory.iter().find(|r| r.name == "OUTPUT").map_or(0, |r| r.size));
+            graphs::write("ffn2-slots", g, &output, &profile)?;
+            println!(
+                "{}: slots={} experts={experts:?} of {count} commands={commands} layers={layers} output_bytes={out_bytes} \
+                 patch_records_per_slot={:?} patch_words_per_slot={} words_differing_from_the_expert_graph={words:?}",
+                output.display(),
+                experts.len(),
+                patch.records,
+                patch.words,
+            );
         }
         Cmd::Cnn {
             model,
