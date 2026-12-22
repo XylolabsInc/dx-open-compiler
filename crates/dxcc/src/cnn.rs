@@ -2094,13 +2094,15 @@ mod gelu_tests {
             assert!((Act::Gelu { tanh: true }.f(x) - tanh).abs() < 5e-7, "{x}");
         }
         let act = Act::Gelu { tanh: false };
-        let (lo, hi, s_out, zp) = (-6.0, 6.0, (6.0 + 0.17) / 255.0, -121.0);
-        let t = fit_table(|x| act.f(x), lo, hi, s_out, zp);
-        for i in 0..=2000 {
-            let x = lo + (hi - lo) * f64::from(i) / 2000.0;
-            let k = t.breaks.iter().filter(|&&b| x >= f64::from(b)).count();
-            let y = f64::from(t.slope[k]) * x + f64::from(t.icpt[k]);
-            assert!((y - (act.f(x) / s_out + zp)).abs() < 0.5, "{x}");
+        // the whole curve, and a narrow range around its minimum near -0.75
+        for (lo, hi, s_out, zp) in [(-6.0, 6.0, (6.0 + 0.17) / 255.0, -121.0), (-2.0, 0.1, (0.17 + 0.054) / 255.0, 65.5)] {
+            let t = fit_table(|x| act.f(x), lo, hi, s_out, zp);
+            for i in 0..=2000 {
+                let x = lo + (hi - lo) * f64::from(i) / 2000.0;
+                let k = t.breaks.iter().filter(|&&b| x >= f64::from(b)).count();
+                let y = f64::from(t.slope[k]) * x + f64::from(t.icpt[k]);
+                assert!((y - (act.f(x) / s_out + zp)).abs() < 0.5, "{x} in {lo}..{hi}");
+            }
         }
     }
 
