@@ -875,14 +875,52 @@ def write_meta(a, cfg, bld, L, silu_err):
 
 
 # ------------------------------------------------------------------------------- check
+# The build emulates each device step in FP32 and then rounds to FP24, which rounds twice; the device
+# and dxcc-sim round once. The two differ by a unit in the last place now and then, so `check` has
+# its own arithmetic: every step in FP64, rounded once.
+def r24(x):
+    """FP64 rounded to the device's 15 mantissa bits, ties to even."""
+    u = np.ascontiguousarray(x, np.float64).view(np.uint64)
+    k = np.uint64(37)   # 52 - 15
+    one = np.uint64(1)
+    return ((u + (one << (k - one)) - one + ((u >> k) & one)) >> k << k).view(np.float64)
+
+
+def t24(x):
+    """FP32 operands truncated to 15 mantissa bits, as FP64."""
+    return ffn2.t15(np.asarray(x, np.float32)).astype(np.float64)
+
+
+def linear_once(q_in, q_w, s, b):
+    y = r24(t24(s)[None, :] * r24(q_in.astype(np.float64) @ q_w.T.astype(np.float64)))
+    return y if b is None else r24(y + t24(b)[None, :])
+
+
+def ffn_once(x, P):
+    """ffn2.emulate (host input split, one down slice) with single rounding."""
+    f, d, k = P["q13"].shape[0] // 2, x.shape[1], float(P["k"])
+    q = np.clip(np.rint(r24(t24(ffn2.split_host(x, P["inv_x"], P["k"])) * float(np.float32(P["inv_x"])))), -128, 127)
+    hi, lo = (linear_once(v, P["q13"], P["s13"], P.get("b13")) for v in (q[:, :d], q[:, d:]))
+    gu = r24(hi + r24(lo / k))
+    g, u = gu[:, :f], gu[:, f:]
+    br, sl, ic = (np.asarray(P["silu"][a:b], np.float64) for a, b in ((0, 15), (15, 31), (31, 47)))
+    seg = np.searchsorted(br, g, side="right")
+    p = r24(r24(r24(sl[seg] * g) + ic[seg]) * u)
+    ph = np.clip(np.rint(p), -128, 127)
+    pl = np.clip(np.rint(r24(k * r24(p - ph))), -128, 127)
+    y_hi, y_lo = (linear_once(v, P["q2"], P["s2"], P.get("b2")) for v in (ph, pl))
+    return r24(y_hi + r24(y_lo / k)).astype(np.float32)
+
+
 def projection_device(npu, x):
-    """The device input and output of a projection graph for host rows x (Npu without the gain)."""
+    """The device input and output of a projection graph for host rows x (Npu without the gain),
+    rounded once per step."""
     xs = x.float() * npu.in_scale
     gain = xs.abs().amax(1, keepdim=True).clamp_min(1e-8)
     xn = xs * (1.0 / gain)
-    t = r15(r15(t15(xn) * npu.inv) + npu.off)
-    acc = (torch.clamp(torch.round(t), -128, 127).double() @ npu.q.t()).float()
-    return xn, r15(r15(npu.S * r15(acc)) + npu.B)
+    t = r24(r24(t24(xn.numpy()) * npu.inv.double().numpy()) + npu.off.double().numpy())
+    q_in, q = np.clip(np.rint(t), -128, 127), npu.q.double().numpy()
+    return xn, torch.from_numpy(linear_once(q_in, q, npu.S.numpy(), npu.B.numpy()).astype(np.float32))
 
 
 def sim(binary, graph, x, frames, extra=()):
@@ -926,7 +964,7 @@ def check(a):
                          for k in parts[0]}
         else:
             P = ffn2.load_dir(out / meta["prep"])
-            ref = ffn2.emulate(x, P)
+            ref = ffn_once(x, P)
             frames = ffn2.split_host(x, P["inv_x"], P["k"])
             if meta["kind"] == "experts":
                 idx = json.loads((out / f"graphs/{name}/index.json").read_text())
@@ -938,7 +976,7 @@ def check(a):
                     ys = sim(a.sim, slots, frames, len(x))
                     d = ref.shape[1]
                     for e in range(ys.shape[1] // d):
-                        res[f"{name}/slot{e}"] = compare(ys[:, e * d:(e + 1) * d], ffn2.emulate(x, ffn2.load_dir(out / f"ffn/{name}/e{e:03}")))
+                        res[f"{name}/slot{e}"] = compare(ys[:, e * d:(e + 1) * d], ffn_once(x, ffn2.load_dir(out / f"ffn/{name}/e{e:03}")))
             else:
                 y = sim(a.sim, out / g["files"][0], frames, len(x))
             res[name] = compare(y[:, :ref.shape[1]], ref)
