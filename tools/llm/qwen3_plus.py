@@ -299,7 +299,11 @@ def bits_map(spec, layers):
         js = json.loads(Path(spec).read_text())
         table = js.get("bits") or js.get("groups") or {}
         out = {n: int(js.get("default", 8)) for n in names}
+        # a version-3 quant.json also lists its rotation graphs, which every build makes itself
+        rotation_graphs = (js.get("down_rotation") or {}).get("graph_widths") or {}
         for k, v in table.items():
+            if k in rotation_graphs:
+                continue
             k = canonical(k)
             if k not in out:
                 raise SystemExit(f"--bits-map: unknown group {k}")
@@ -679,7 +683,7 @@ def write_pack(a, m):
 def write_quant_json(a, m, out):
     """pack/quant.json: the weight width of every group (dx-open-runtime checks the graphs against it)."""
     shapes = {"qkv": (m.D, (m.H + 2 * m.KV) * m.hd), "o": (m.H * m.hd, m.D), "mlp_in": (m.D, 2 * m.F), "mlp_out": (m.F, m.D)}
-    widths = a.widths or {n: 8 for n in group_names(m.L)}
+    widths = dict(a.widths) if a.widths else {n: 8 for n in group_names(m.L)}
     params = nbytes = bits = 0
     for n, b in widths.items():
         k, nout = (m.D, m.V) if n == "head" else shapes[n.split("_", 1)[1]]
