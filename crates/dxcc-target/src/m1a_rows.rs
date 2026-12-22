@@ -268,8 +268,10 @@ fn linear(p: &RowPlan, t: usize, g: usize, parity: usize) -> Command {
     }
     let (at, block, first, input_region) = p.place.input;
     let cls = if input_region { DMA_BLOCKS_INPUT } else { DMA_BLOCKS_OUTPUT };
-    c.set_halves(134, cls | p.kc() as u32, px);
-    c.set(135, block as u32);
+    let blocks = p.kc() as u32;
+    c.set_halves(134, cls | blocks, px);
+    // A single block uses a contiguous transfer, even when the group starts partway through it.
+    c.set(135, if blocks == 1 { px } else { block as u32 });
     c.set(136, at + (first + p.group_start(g)) as u32);
     c.set(137, px);
     c.set(138, sram(inb));
