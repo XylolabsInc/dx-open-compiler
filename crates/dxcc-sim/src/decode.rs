@@ -555,7 +555,7 @@ impl Words<'_> {
         let [input, weight, output, extra] = self.banks(120)?;
         self.ensure(120, weight == NONE && extra == NONE && input * BANK_BYTES == load.sram, "unsupported conversion banks")?;
         let dest = self.bank(120, output, size)?;
-        Ok(Convert { pixels, pitch, source: load.sram, dest, function: Function::Affine(scale, offset) })
+        Ok(Convert { pixels, pitch, source: load.sram, dest, function: Function::Affine(fp24::truncate(scale), fp24::truncate(offset)) })
     }
 
     fn vector(&self, op: u32, load: &Transfer, second: Option<&Transfer>, constant: Option<&Fetch>) -> Result<Vector> {

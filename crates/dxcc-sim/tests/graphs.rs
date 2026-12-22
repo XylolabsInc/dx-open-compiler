@@ -1130,6 +1130,33 @@ fn elementwise_scale_truncates_its_constant_to_fp24() {
     assert!(y.iter().zip(&x).any(|(&y, &x)| y != mul24(t15(x), factor)), "the inputs must tell the two constants apart");
 }
 
+#[test]
+fn input_conversion_truncates_its_constants_to_fp24() {
+    use dxcc_target::m1a_cnn::{add24, mul24, t15};
+
+    let commands = |p: &support::Probe| dxcc_command::decode(p.model.section(RMAP).unwrap()).unwrap();
+    let mut p = probes().unwrap().into_iter().find(|p| commands(p)[0].get(13) == 0x60_0088).unwrap();
+    let mut cmds = commands(&p);
+    let (inv, off) = (f32::from_bits(cmds[0].get(17)), f32::from_bits(cmds[0].get(18)));
+    let mut run = |low: u32, x: &[f32]| {
+        for word in [17, 18] {
+            let kept = cmds[0].get(word) & 0xffff_ff00;
+            cmds[0].set(word, kept | low);
+        }
+        p.model.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut cmds, true));
+        Graph::from_dxnn(&p.model).unwrap().run(x).unwrap()
+    };
+    let code = |x: f32, low: u32| {
+        let c = |v: f32| f32::from_bits(v.to_bits() & 0xffff_ff00 | low);
+        add24(mul24(x, c(inv)), c(off)).round_ties_even().clamp(-128.0, 127.0)
+    };
+    // inputs whose code depends on the low bits of the constants
+    let told_apart: Vec<f32> = (1..4_000_000).map(|i| t15(i as f32 * 1e-6 / inv * 32.0)).filter(|&x| code(x, 0) != code(x, 0xc0)).collect();
+    assert!(!told_apart.is_empty(), "the inputs must tell the two constants apart");
+    let x: Vec<f32> = told_apart.iter().copied().cycle().take(p.input_shape.iter().product()).collect();
+    assert_eq!(run(0, &x), run(0xc0, &x));
+}
+
 fn norm_graph(gamma: &[f32]) -> Dxnn {
     let g = dxcc_target::m1a_graph::rmsnorm(gamma, 1e-6).unwrap();
     support::container(&g, &[1, gamma.len()], &[1, gamma.len()], "Gemm", &Profile::own())
