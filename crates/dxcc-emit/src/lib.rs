@@ -485,7 +485,7 @@ pub fn compile_graph_plus_with(
     compile_graph_plus_opts(target, graph, samples, method, profile, shard, linear, &dxcc_quant::plus::GroupOptions::default())
 }
 
-type SavedGroup = (dxcc_quant::plus::GroupResult, Vec<f32>, Vec<f32>);
+type SavedGroup = (dxcc_quant::plus::GroupResult, Vec<f32>, Vec<f32>, f32, f32);
 
 /// Read PREFIX.q.i8, PREFIX.S.f32, PREFIX.B.f32 and PREFIX.scales.json of an earlier `compile --plus` of the same layer.
 fn saved_group(prefix: &str, n: usize, k: usize, method: &str) -> Result<SavedGroup, EmitError> {
@@ -498,14 +498,15 @@ fn saved_group(prefix: &str, n: usize, k: usize, method: &str) -> Result<SavedGr
     };
     let q: Vec<i8> = read("q.i8")?.into_iter().map(|b| b as i8).collect();
     let meta: serde_json::Value = serde_json::from_slice(&read("scales.json")?).map_err(|e| bad(&e.to_string()))?;
-    let number = |key: &str| meta[key].as_f64().map(|v| v as f32).ok_or_else(|| bad(key));
+    let number = |key: &str| meta[key].as_f64().map(|v| v as f32).filter(|v| v.is_finite()).ok_or_else(|| bad(key));
     let in_scale: Vec<f32> =
         meta["in_scale"].as_array().ok_or_else(|| bad("in_scale"))?.iter().filter_map(|v| v.as_f64()).map(|v| v as f32).collect();
     if q.len() != n * k || in_scale.len() != k || meta["method"] != method {
         return Err(bad(&format!("the saved group is not a {method} group of {n} x {k}")));
     }
+    let (inv, off) = (number("inv")?, number("off")?);
     let r = dxcc_quant::plus::GroupResult { q, s_w: vec![], bias: vec![], in_scale, clip: number("clip")?, alpha: number("alpha")? };
-    Ok((r, floats("S.f32")?, floats("B.f32")?))
+    Ok((r, floats("S.f32")?, floats("B.f32")?, inv, off))
 }
 
 /// [`compile_graph_plus_with`] with a weight width and an importance vector for the quantizer
@@ -549,14 +550,28 @@ pub fn compile_graph_plus_opts(
         (INV_UNIT, OFF_UNIT)
     };
     // DXCC_PLUS_CODES=PREFIX: take the codes, scales and biases an earlier build wrote with --tensors and --scales
-    let saved = std::env::var("DXCC_PLUS_CODES").ok().map(|p| saved_group(&p, n, k, &format!("{method:?}").to_lowercase())).transpose()?;
+    let saved = std::env::var("DXCC_PLUS_CODES")
+        .ok()
+        .map(|p| saved_group(&p, n, k, &format!("{method:?}").to_lowercase()).map(|g| (p, g)))
+        .transpose()?;
     let (r, prefix) = match saved {
-        Some((r, s, b)) => (r, Some((s, b))),
+        Some((p, (r, s, b, inv, off))) => (r, Some((p, s, b, inv, off))),
         None => (quantize_group_with(samples, &Matrix::new(n, k, std::mem::take(weight)), method, inv0, off0, opts)?, None),
     };
     // the clip moves into the graph's input range; the host gain stays max|x * in_scale|
     let iq = if zero_exact { InputQuant::from_range(-r.clip * 128.0 / 127.0, r.clip)? } else { InputQuant::from_range(-r.clip, r.clip)? };
-    let (scale, bprefix) = prefix.unwrap_or_else(|| r.prefix(k, iq.inv, iq.off));
+    let (scale, bprefix) = match prefix {
+        Some((p, s, b, inv, off)) => {
+            if inv.to_bits() != iq.inv.to_bits() || off.to_bits() != iq.off.to_bits() {
+                return Err(EmitError::Graph(format!(
+                    "DXCC_PLUS_CODES {p}: saved input grid (inv={inv}, off={off}) differs from current (inv={}, off={}); DXCC_ZERO_EXACT must be the same as in the saved build",
+                    iq.inv, iq.off,
+                )));
+            }
+            (s, b)
+        }
+        None => r.prefix(k, iq.inv, iq.off),
+    };
     let flat = input.shape.len() == 2;
     let method_name = format!("{method:?}").to_lowercase();
     let size = shard.unwrap_or(n).max(1);
