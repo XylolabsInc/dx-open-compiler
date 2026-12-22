@@ -182,6 +182,25 @@ Qwen3-0.6B compiled with `dxcc` decoded
 on a DX-M1 with INT8 weights, a 128-token prompt and 128 greedy tokens.
 [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) has the other models.
 
+## Compared with DX-COM
+
+DX-COM is DEEPX's own compiler. The LLM rows use graphs from DX-COM 2.5.1; the vision rows use DEEPX's own Q-Lite and Q-Pro files.
+
+| Measurement | DX-COM | dxcc |
+| --- | ---: | ---: |
+| ResNet-50, 3 cores, frames/s | 1048.3 to 1077.0 (Q-Lite) | **1159.9 to 1163.4** |
+| ResNet-50, ImageNet top-1 | 81.06% (Q-Lite), 81.12% (Q-Pro) | 81.14% |
+| MobileNetV2, 3 cores, frames/s | 3479.4 to 3488.5 (Q-Lite) | **4001.4 to 4002.1** |
+| MobileNetV2, ImageNet top-1 | 72.64% (Q-Lite), 73.04% (Q-Pro) | 73.28% |
+| LFM3-1.7B decode, fused `dxcc` graphs, ms per token (lower is better) | 56.0 | **51.2** |
+| LFM3-1.7B prefill feed-forward block, 128 rows, 1 core, device ms (lower is better) | **4.80** | 10.77 |
+| Qwen3-0.6B whole pack, WikiText-2 KL to FP32 (lower is better) | 0.0446 | **0.0146** |
+| Qwen3-0.6B whole pack, chat KL to FP32 (lower is better) | **0.0314** | 0.0438 |
+| LFM3-1.7B whole pack, WikiText-2 KL to FP32 (lower is better) | 0.0480 | **0.0268** |
+| LFM3-1.7B whole pack, chat KL to FP32 (lower is better) | **0.0236** | 0.0655 |
+
+The frame rates compare whole stacks: DEEPX's files on its DX-RT runtime against `dxcc` files on dx-open-runtime. ImageNet top-1 is over 5,000 images. The decode row uses dx-open-runtime for both. Its `dxcc` build fuses the feed-forward and ShortConv blocks and keeps DX-COM's attention and LM head graphs. Whole packs compiled with `dxcc` decode at the same speed as DX-COM's. In the prefill row, `dxcc` runs the block as one graph with two input planes, which doubles the multiplies but moves 1.5 MB per call instead of 13.25 MB. DX-COM's time is for two separate graphs and leaves out the transfers and the host work between them. The whole `dxcc` packs were calibrated on WikiText, and DX-COM's LFM3 pack on chat text. [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) has the conditions, the fused builds' KL and the [layer coverage](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md); [docs/results.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/results.md) has the vision runs.
+
 ## Documentation
 
 [docs/README.md](docs/README.md) covers the compiler pipeline, the DXNN format,
