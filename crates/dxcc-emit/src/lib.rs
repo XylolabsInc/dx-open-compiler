@@ -485,6 +485,29 @@ pub fn compile_graph_plus_with(
     compile_graph_plus_opts(target, graph, samples, method, profile, shard, linear, &dxcc_quant::plus::GroupOptions::default())
 }
 
+type SavedGroup = (dxcc_quant::plus::GroupResult, Vec<f32>, Vec<f32>);
+
+/// Read PREFIX.q.i8, PREFIX.S.f32, PREFIX.B.f32 and PREFIX.scales.json of an earlier `compile --plus` of the same layer.
+fn saved_group(prefix: &str, n: usize, k: usize, method: &str) -> Result<SavedGroup, EmitError> {
+    let bad = |what: &str| EmitError::Graph(format!("DXCC_PLUS_CODES {prefix}: {what}"));
+    let read = |ext: &str| std::fs::read(format!("{prefix}.{ext}")).map_err(|e| bad(&format!("{ext}: {e}")));
+    let floats = |ext: &str| -> Result<Vec<f32>, EmitError> {
+        let raw = read(ext)?;
+        let v: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+        if raw.len() == 4 * n && v.iter().all(|x| x.is_finite()) { Ok(v) } else { Err(bad(&format!("{ext} is not {n} finite values"))) }
+    };
+    let q: Vec<i8> = read("q.i8")?.into_iter().map(|b| b as i8).collect();
+    let meta: serde_json::Value = serde_json::from_slice(&read("scales.json")?).map_err(|e| bad(&e.to_string()))?;
+    let number = |key: &str| meta[key].as_f64().map(|v| v as f32).ok_or_else(|| bad(key));
+    let in_scale: Vec<f32> =
+        meta["in_scale"].as_array().ok_or_else(|| bad("in_scale"))?.iter().filter_map(|v| v.as_f64()).map(|v| v as f32).collect();
+    if q.len() != n * k || in_scale.len() != k || meta["method"] != method {
+        return Err(bad(&format!("the saved group is not a {method} group of {n} x {k}")));
+    }
+    let r = dxcc_quant::plus::GroupResult { q, s_w: vec![], bias: vec![], in_scale, clip: number("clip")?, alpha: number("alpha")? };
+    Ok((r, floats("S.f32")?, floats("B.f32")?))
+}
+
 /// [`compile_graph_plus_with`] with a weight width and an importance vector for the quantizer
 /// ([`dxcc_quant::plus::GroupOptions`]). The graphs hold the codes as INT8 tiles; store them
 /// packed with `dxcc::pack_file` for widths below 8.
@@ -525,10 +548,15 @@ pub fn compile_graph_plus_opts(
     } else {
         (INV_UNIT, OFF_UNIT)
     };
-    let r = quantize_group_with(samples, &Matrix::new(n, k, std::mem::take(weight)), method, inv0, off0, opts)?;
+    // DXCC_PLUS_CODES=PREFIX: take the codes, scales and biases an earlier build wrote with --tensors and --scales
+    let saved = std::env::var("DXCC_PLUS_CODES").ok().map(|p| saved_group(&p, n, k, &format!("{method:?}").to_lowercase())).transpose()?;
+    let (r, prefix) = match saved {
+        Some((r, s, b)) => (r, Some((s, b))),
+        None => (quantize_group_with(samples, &Matrix::new(n, k, std::mem::take(weight)), method, inv0, off0, opts)?, None),
+    };
     // the clip moves into the graph's input range; the host gain stays max|x * in_scale|
     let iq = if zero_exact { InputQuant::from_range(-r.clip * 128.0 / 127.0, r.clip)? } else { InputQuant::from_range(-r.clip, r.clip)? };
-    let (scale, bprefix) = r.prefix(k, iq.inv, iq.off);
+    let (scale, bprefix) = prefix.unwrap_or_else(|| r.prefix(k, iq.inv, iq.off));
     let flat = input.shape.len() == 2;
     let method_name = format!("{method:?}").to_lowercase();
     let size = shard.unwrap_or(n).max(1);
