@@ -808,15 +808,6 @@ pub fn store_input_at(p: &ConvPlan, at: u32) -> Command {
     store_input_rows(p, (0, p.spec.h), 0, at)
 }
 
-/// The smallest power of two at least x.
-fn pow2_at_least(x: f64) -> usize {
-    let mut f = 1;
-    while (f as f64) < x {
-        f *= 2;
-    }
-    f
-}
-
 /// Word 1. A 1x1 kernel batches pixels; with an INT8 result DEEPX's compiler batches only 16-channel
 /// inputs with 64 outputs, by 4 (the other INT8-result 1x1 layers of our references do not batch).
 /// A fused addition into more than 64 outputs batches by 4 as well (a DX-M1 stalled on such a
@@ -883,9 +874,7 @@ fn mode_for(p: &ConvPlan, int8_out: bool, residual: bool) -> u32 {
 /// The pixel batch of a 1x1 kernel: 512 / C rounded up to a power of two, at most 16, and at
 /// most 16 x the PE's pixels / C [R].
 fn batch_1x1(p: &ConvPlan) -> usize {
-    let c = p.ce;
-    let cap = pow2_at_least(512.0 / c as f64).min(16);
-    cap.min(ceil_div(p.pixels(0) * 16, c))
+    crate::m1a::pixel_batch(p.ce, p.pixels(0))
 }
 
 /// What a convolution command does after the multiply in a graph of several layers.

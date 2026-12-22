@@ -678,6 +678,12 @@ fn split_load(p: &Plan, t: usize) -> bool {
     p.prefetched(t) && p.loads.iter().any(|l| l.tile == t && (p.wide || l.count == 2))
 }
 
+/// Pixel batch of a 1x1 kernel over `channels` inputs (word 1, bits 20 to 24): 512 / C rounded up to a power of
+/// two, at most 16, and at most 16 x the PE's pixels / C. Below 4 the command does not batch.
+pub(crate) fn pixel_batch(channels: usize, pixels: usize) -> usize {
+    512usize.div_ceil(channels).next_power_of_two().min(16).min(ceil_div(pixels * 16, channels))
+}
+
 fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Command {
     let mut c = Command::default();
     let Tile { t, parity, start, rows: px } = tile;
@@ -690,7 +696,13 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
     // a load split between prefetch and tile command leaves both PEs reading from position 0
     let (pos0, pos1) = if split_load(p, t) { (0, 0) } else { p.scale_pos[t] };
     c.set(0, CLS_LINEAR);
-    c.set(1, if p.k < 9 { 0x2040_2800 } else { 0x2000_0800 }); // OPAQUE (only K = 8 differs)
+    // K = 8 always batches pixels by 4. In prefill a narrow input batches as a 1x1 kernel does.
+    let batch = match batch_input {
+        Some(_) => pixel_batch(p.k, px as usize),
+        None if p.k < 9 => 4,
+        None => 0,
+    };
+    c.set(1, 0x2000_0800 | if batch >= 4 { 0x2000 | (batch as u32) << 20 } else { 0 });
     c.set_halves(2, p.layer(), index as u32);
     c.set(13, 0x1_0280); // OPAQUE op flags (FP32 output, per-channel scale/bias)
     c.set(83, 0x40 * px);
