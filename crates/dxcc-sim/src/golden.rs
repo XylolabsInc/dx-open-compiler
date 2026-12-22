@@ -7,11 +7,11 @@ use std::{fs, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::Graph;
+use crate::{Graph, InputOrder};
 
 /// Compare the files named `<output>_<frame>.bin` in `golden` with the same frames from `inputs`.
-/// Frame numbers start at zero and must be contiguous.
-pub fn check(graph: &Graph, inputs: &Path, golden: &Path) -> Result<usize> {
+/// Frame numbers start at zero and must be contiguous. `order` applies to INT8 inputs.
+pub fn check(graph: &Graph, inputs: &Path, golden: &Path, order: InputOrder) -> Result<usize> {
     for name in [graph.input_name(), graph.output_name()] {
         ensure!(Path::new(name).file_name().and_then(|p| p.to_str()) == Some(name), "tensor name {name:?} is not a single file name");
     }
@@ -24,7 +24,7 @@ pub fn check(graph: &Graph, inputs: &Path, golden: &Path) -> Result<usize> {
         let expected = golden.join(format!("{prefix}{frame}.bin"));
         let x = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
         let want = fs::read(&expected).with_context(|| format!("read {}", expected.display()))?;
-        let got = graph.run_bytes(&x, 1).with_context(|| format!("run frame {frame} from {}", input.display()))?;
+        let got = graph.run_bytes_in(&x, 1, order).with_context(|| format!("run frame {frame} from {}", input.display()))?;
         compare(&got, &want).with_context(|| format!("frame {frame} against {}", expected.display()))?;
     }
     Ok(frames.len())

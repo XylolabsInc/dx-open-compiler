@@ -68,6 +68,17 @@ impl Io {
     pub(crate) fn logical_index(&self, pixel: usize, channel: usize) -> usize {
         if self.transposed { channel * self.pixels + pixel } else { pixel * self.channels + channel }
     }
+
+    /// Place logical INT8 codes in the blocks of 64 channels the device reads. The channel count is a multiple of 64.
+    pub(crate) fn block(&self, codes: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; self.size];
+        for c in 0..self.channels {
+            for p in 0..self.pixels {
+                bytes[(c / LANES * self.pixels + p) * LANES + c % LANES] = codes[self.logical_index(p, c)];
+            }
+        }
+        bytes
+    }
 }
 
 pub(crate) struct Metadata<'a> {

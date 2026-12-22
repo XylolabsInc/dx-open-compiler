@@ -11,7 +11,7 @@ use std::{
 use dxcc::Lcg;
 use dxcc_container::{Dxnn, Kind};
 use dxcc_pack::{hex_digest, sha256_bytes};
-use dxcc_sim::Graph;
+use dxcc_sim::{Graph, InputOrder::Blocked};
 use dxcc_target::m1a_cnn::{quantize_input, r24};
 
 fn dxcc(dir: &Path, args: &[&str]) {
@@ -101,7 +101,7 @@ fn simulator_runs_host_encoded_rows() {
         let two_input = pack(&[hi, lo], k, rows);
 
         let frames = [single_input.as_slice(), &pack(&[lo], k, rows)].concat();
-        assert!(single.run_bytes(&frames, 2).unwrap() == [high.as_slice(), &low].concat(), "single plane {k}x{n}x{rows}");
+        assert!(single.run_bytes_in(&frames, 2, Blocked).unwrap() == [high.as_slice(), &low].concat(), "single plane {k}x{n}x{rows}");
 
         // The device rounds the scale to FP24 before the separately rounded add.
         let combine = |hi: &[u8], lo: &[u8]| {
@@ -118,16 +118,33 @@ fn simulator_runs_host_encoded_rows() {
         let expected = combine(&high, &low);
         let swapped = pack(&[lo, hi], k, rows);
         let frames = [two_input.as_slice(), &swapped].concat();
-        let actual = two.run_bytes(&frames, 2).unwrap();
+        let actual = two.run_bytes_in(&frames, 2, Blocked).unwrap();
         let (first, second) = actual.split_at(expected.len());
+        // Files for dx_open_rt hold the codes in the order of the shape [1, K, planes, rows].
+        let logical =
+            |planes: &[&[i8]]| (0..k).flat_map(|c| planes.iter().flat_map(move |p| &p[c * rows..][..rows])).map(|&q| q as u8).collect();
+        let (one_plane, both): (Vec<u8>, Vec<u8>) = (logical(&[hi.0]), logical(&[hi.0, lo.0]));
+        for (graph, file, blocks, want) in [(&single, one_plane, &single_input, &high), (&two, both, &two_input, &expected)] {
+            if k == padded_k {
+                assert!(graph.run_bytes(&file, 1).unwrap() == *want, "logical order {k}x{n}x{rows}");
+                // The same bytes in the other order have the same size and must not give the same result.
+                assert_eq!(file.len(), blocks.len());
+                if k > 64 && rows < 128 {
+                    assert!(graph.run_bytes(blocks, 1).unwrap() != *want, "blocked bytes read as logical {k}x{n}x{rows}");
+                    assert!(graph.run_bytes_in(&file, 1, Blocked).unwrap() != *want, "logical bytes read as blocks {k}x{n}x{rows}");
+                }
+            } else {
+                assert!(matches!(graph.run_bytes(&file, 1), Err(dxcc_sim::Error::Input(_))), "logical order without padding codes");
+            }
+        }
         assert!(first == expected, "two planes {k}x{n}x{rows}");
         assert!(first != second && second == combine(&low, &high), "swapped planes {k}x{n}x{rows}");
 
         for (graph, mut input, unmodified, byte) in [(&single, single_input, &high, 0), (&two, two_input, &expected, rows * 64)] {
             input[byte] ^= 0x80;
-            assert!(graph.run_bytes(&input, 1).unwrap() != *unmodified, "flipped input byte {k}x{n}x{rows}");
+            assert!(graph.run_bytes_in(&input, 1, Blocked).unwrap() != *unmodified, "flipped input byte {k}x{n}x{rows}");
             input.pop();
-            let err = graph.run_bytes(&input, 1).unwrap_err();
+            let err = graph.run_bytes_in(&input, 1, Blocked).unwrap_err();
             assert!(matches!(err, dxcc_sim::Error::Input(_)), "{err}");
         }
     }

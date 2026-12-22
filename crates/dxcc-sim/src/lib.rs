@@ -21,6 +21,7 @@ use std::{
 
 use dxcc_command::COMMAND_BYTES;
 use dxcc_container::Dxnn;
+use dxcc_target::m1a::LANES;
 
 use decode::{Kind, Limits, Step};
 use metadata::{Io, Metadata};
@@ -39,7 +40,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A checked DXNN graph with logical FP32 or device-formatted INT8 input and logical FP32 output.
+/// A checked DXNN graph with one FP32 or INT8 input and one logical FP32 output.
 pub struct Graph {
     name: String,
     input: Io,
@@ -48,6 +49,19 @@ pub struct Graph {
     output_bytes: usize,
     weights: Vec<u8>,
     steps: Vec<Step>,
+}
+
+/// Byte order of an INT8 input frame. It has no effect on FP32 inputs.
+///
+/// When the channel count is a multiple of 64, as `dx_open_rt` requires, both orders have the same
+/// size and a file does not show which one it uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputOrder {
+    /// Order of the graph's input shape `[1, K, planes, rows]`, as `dx_open_rt --inputs` reads files.
+    #[default]
+    Logical,
+    /// The INPUT region itself: `[ceil(K / 64)][planes][rows][64]`.
+    Blocked,
 }
 
 /// The command forms and packed weight widths present in a decoded graph.
@@ -148,7 +162,7 @@ impl Graph {
     /// Run one FP32 frame in logical shape order. Use [`Self::run_bytes`] for formatted INT8.
     pub fn run(&self, input: &[f32]) -> Result<Vec<f32>> {
         if self.input.kind == Kind::I8 {
-            return Err(Error::Input("FORMATTED INT8 input requires device bytes (Graph::run_bytes)".into()));
+            return Err(Error::Input("FORMATTED INT8 input takes INT8 codes (Graph::run_bytes)".into()));
         }
         if input.len() != self.input.elements() {
             return Err(Error::Input(format!(
@@ -164,18 +178,44 @@ impl Graph {
         self.execute_f32(input)
     }
 
-    /// Run concatenated frames and return logical little-endian FP32 output frames.
-    /// Each input frame is either unpadded logical little-endian FP32 or the exact
-    /// FORMATTED INT8 INPUT region, according to the graph.
+    /// True if the graph takes INT8 codes, whose byte order [`InputOrder`] describes.
+    pub fn takes_int8(&self) -> bool {
+        self.input.kind == Kind::I8
+    }
+
+    /// Run concatenated frames in logical shape order, unpadded little-endian FP32 or INT8 codes
+    /// according to the graph, and return logical little-endian FP32 output frames.
     pub fn run_bytes(&self, input: &[u8], frames: usize) -> Result<Vec<u8>> {
-        let one = if self.input.kind == Kind::I8 { self.input.size } else { 4 * self.input.elements() };
+        self.run_bytes_in(input, frames, InputOrder::Logical)
+    }
+
+    /// As [`Self::run_bytes`], with INT8 frames in the given byte order.
+    pub fn run_bytes_in(&self, input: &[u8], frames: usize, order: InputOrder) -> Result<Vec<u8>> {
+        let int8 = self.takes_int8();
+        let one = match order {
+            InputOrder::Blocked if int8 => self.input.size,
+            _ => self.input.elements() * if int8 { 1 } else { 4 },
+        };
         if frames == 0 || one.checked_mul(frames) != Some(input.len()) {
-            return Err(Error::Input(format!("got {} input bytes, expected {frames} positive frame(s) of {one} bytes each", input.len())));
+            let order = if int8 { format!(" in {order:?} order") } else { String::new() };
+            return Err(Error::Input(format!(
+                "got {} input bytes, expected {frames} positive frame(s) of {one} bytes each{order}",
+                input.len()
+            )));
+        }
+        if int8 && order == InputOrder::Logical && !self.input.channels.is_multiple_of(LANES) {
+            return Err(Error::Input(format!(
+                "logical INT8 input has no codes for the padding after channel {}, use blocked order",
+                self.input.channels
+            )));
         }
         let mut output = Vec::new();
         for frame in input.chunks_exact(one) {
             let values = if self.input.kind == Kind::I8 {
-                self.execute(frame)?
+                match order {
+                    InputOrder::Logical => self.execute(&self.input.block(frame))?,
+                    InputOrder::Blocked => self.execute(frame)?,
+                }
             } else {
                 let input: Vec<f32> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
                 self.run(&input)?
