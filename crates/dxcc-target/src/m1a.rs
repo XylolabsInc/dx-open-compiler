@@ -69,6 +69,25 @@ pub fn split_even(total: usize, parts: usize) -> Vec<usize> {
     (0..parts).map(|i| base + usize::from(i < extra)).collect()
 }
 
+/// An odd number of 64-channel output groups gives PE0 one extra group in the middle of a run.
+/// When two-segment scale loads are used, shift PE1's stride to match and back up the final
+/// segment so it never reads past the end of the scale/bias prefix into the INT8 weights.
+pub(crate) fn fix_odd_scale_loads(n: usize, pe0: &[usize], pe1: &[usize], loads: &mut [ScaleLoad], scale_pos: &mut [(usize, usize)]) {
+    if n.is_multiple_of(LANES) && (n / LANES) % 2 == 1 {
+        let p0: usize = pe0.iter().sum();
+        for load in loads.iter_mut().filter(|l| l.count == 2) {
+            let first = p0 + pe1[..load.tile].iter().sum::<usize>();
+            let src = first.min(n - load.len);
+            load.stride = src - load.src;
+            if src < first {
+                for (_, pos) in &mut scale_pos[load.tile..] {
+                    *pos += first - src;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub k: usize,
@@ -113,23 +132,7 @@ pub struct Placement {
 
 impl Plan {
     fn fix_odd_scale_loads(&mut self) {
-        // An odd number of 64-channel output groups gives PE0 one extra group
-        // in the middle of a run. When two-segment scale loads are used, shift
-        // PE1's stride to match and back up the final segment so it never reads
-        // past the end of the scale/bias prefix into the INT8 weights.
-        if self.n.is_multiple_of(LANES) && (self.n / LANES) % 2 == 1 {
-            let p0 = self.p0();
-            for load in self.loads.iter_mut().filter(|l| l.count == 2) {
-                let first = p0 + self.pe1[..load.tile].iter().sum::<usize>();
-                let src = first.min(self.n - load.len);
-                load.stride = src - load.src;
-                if src < first {
-                    for (_, pos) in &mut self.scale_pos[load.tile..] {
-                        *pos += first - src;
-                    }
-                }
-            }
-        }
+        fix_odd_scale_loads(self.n, &self.pe0, &self.pe1, &mut self.loads, &mut self.scale_pos);
     }
 
     fn place(&mut self, pixels: usize, place: Placement) {

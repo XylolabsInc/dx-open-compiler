@@ -35,7 +35,8 @@ fn pack(planes: &[(&[i8], i8)], k: usize, rows: usize) -> Vec<u8> {
 fn simulator_runs_host_encoded_rows() {
     const LOW_GAIN: f32 = 33.0 / 8192.0;
     let root = std::env::temp_dir().join(format!("dxcc-vla-row-sim-{}", std::process::id()));
-    for (k, n, rows) in [(64_usize, 128, 2), (65, 192, 7), (2048, 1280, 128)] {
+    // 6,208 outputs are an odd number of 64-channel groups, split into two-segment scale loads.
+    for (k, n, rows) in [(64_usize, 128, 2), (65, 192, 7), (2048, 1280, 128), (1024, 6208, 64)] {
         let dir = root.join(format!("{k}x{n}x{rows}"));
         fs::create_dir_all(&dir).unwrap();
         let padded_k = k.next_multiple_of(64);

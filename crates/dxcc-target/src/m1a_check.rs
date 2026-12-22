@@ -17,11 +17,15 @@
 //!   inside its memory region;
 //! - a weight fetch's width field (bits 4-7 of word 125 or 210) is at most 4, and a packed fetch
 //!   (2, 4 or 6 bits, see [`crate::m1a_pack`]) sits on a linear command, has equal length halves
-//!   and fetches exactly its tile: n x K x width / 8 bytes.
+//!   and fetches exactly its tile: n x K x width / 8 bytes;
+//! - in a layer that stores its scales in front of its biases, no scale load reads past the last
+//!   scale into the biases: a tile would then use another channel's values.
 //! - an unbatched PE0-only dense 1x1 row linear with strided FP32 output and stored K below 64
 //!   is refused for multiple pixels after a firmware timeout on that form.
 
-use crate::m1a::{BANK_UNITS, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, NONE4, SRAM_BANKS, UNIT};
+use crate::m1a::{
+    BANK_UNITS, CLS_ELEMENTWISE, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, NONE4, SCALE_BASES, SRAM_BANKS, UNIT,
+};
 use crate::m1a_pack::{width, width_field};
 use dxcc_command::Command;
 
@@ -204,6 +208,8 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
     if cmds.is_empty() {
         k.issues.push("empty command stream".into());
     }
+    // (layer, scale units, first scale unit) of the layer whose scales were loaded last
+    let mut scales: Option<(u32, u64, u64)> = None;
     for (i, c) in cmds.iter().enumerate() {
         k.i = i;
         let cls = c.get(0);
@@ -356,6 +362,22 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 let extent = count.saturating_sub(1) * stride + seg;
                 k.dram(if pe == 0 { "scale load" } else { "PE1 scale load" }, Region::Weight, c.get(base + 2), extent);
                 k.dram(if pe == 0 { "bias load" } else { "PE1 bias load" }, Region::Weight, c.get(base + 4), extent);
+                // The biases follow the scales, so their distance is the number of scale units. The
+                // first load of a layer starts at its first scale. Not covered: layers stored the
+                // other way round (some DX-COM graphs), and loads into the middle of scale memory
+                // after a prefetch, whose offsets follow DX-COM (FORMAT.md section 6).
+                let (at, bias) = (u64::from(c.get(base + 2)), u64::from(c.get(base + 4)));
+                if pe == 0 && bias > at && c.get(base + 3) == SCALE_BASES[0] {
+                    let (layer, len) = (c.high(2), bias - at);
+                    let first = match scales {
+                        Some((l, n, first)) if (l, n) == (layer, len) => first,
+                        _ => at,
+                    };
+                    scales = Some((layer, len, first));
+                    if at + extent > first + len {
+                        k.fail(format!("scale load ends {:#x} units past the layer's {len:#x} units of scales", at + extent - first - len));
+                    }
+                }
             }
         }
     }
@@ -443,6 +465,48 @@ mod tests {
         let g = two_plane_ffn_rows(&m, rows, 256, FfnStage::Out, RowsIo::Raw).unwrap();
         let r = Regions { weight: u64::MAX, input: (2 * rows * d - 64) as u64, output: u64::MAX };
         assert!(!check(&dxcc_command::decode(&g.rmap).unwrap(), &r).is_empty());
+    }
+
+    /// Outputs with an odd number of 64-channel groups in two-segment scale loads: every tile must
+    /// find its own channels in scale memory, and the uncorrected loads must fail the check.
+    #[test]
+    fn odd_group_row_scales_match_their_tiles() {
+        use crate::m1a::schedule_scales;
+        use crate::m1a_rows::{RowPlan, commands, plan_rows};
+        let sources = |p: &RowPlan| {
+            let mut memory = Vec::new();
+            let (mut channel0, mut channel1) = (0, p.pe0.iter().sum::<usize>());
+            let mut wrong = 0;
+            for t in 0..p.tiles() {
+                if let Some(l) = p.loads.iter().find(|l| l.tile == t) {
+                    memory = (0..l.count).flat_map(|i| (0..l.len).map(move |c| l.src + i * l.stride + c)).collect();
+                }
+                let (a, b) = p.scale_pos[t];
+                for (at, channel, n) in [(a, channel0, p.pe0[t]), (b, channel1, p.pe1[t])] {
+                    wrong += usize::from(!(0..n).all(|i| memory.get(at + i) == Some(&(channel + i))));
+                }
+                channel0 += p.pe0[t];
+                channel1 += p.pe1[t];
+            }
+            assert_eq!(channel1, p.n);
+            wrong
+        };
+        for (k, n, pixels) in [(1024, 6208, 128), (2560, 16320, 256), (4096, 12352, 256), (2048, 16448, 256), (2560, 19520, 256)] {
+            let mut p = plan_rows(k, n, pixels).unwrap();
+            let r = Regions { weight: (n * (8 + k)) as u64, input: 0, output: 1 << 40 };
+            let stream = |p: &RowPlan| {
+                let mut cmds = commands(p, 0);
+                for c in &mut cmds {
+                    c.seal();
+                }
+                cmds
+            };
+            assert_eq!((sources(&p), check(&stream(&p), &r)), (0, Vec::new()), "{k}x{n}");
+            (p.loads, p.scale_pos) = schedule_scales(n, &p.pe0, &p.pe1, &vec![false; p.tiles()]);
+            assert!(sources(&p) > 0, "{k}x{n}");
+            let issues = check(&stream(&p), &r);
+            assert!(!issues.is_empty() && issues.iter().all(|i| i.contains("scale load ends 0x4 units past")), "{k}x{n}: {issues:?}");
+        }
     }
 
     #[test]
