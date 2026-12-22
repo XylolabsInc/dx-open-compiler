@@ -6,8 +6,8 @@
 use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use dxcc_sim::{Graph, golden, latency::Calibration};
+use clap::{Parser, Subcommand, ValueEnum};
+use dxcc_sim::{Graph, InputOrder, golden, latency::Calibration};
 
 #[derive(Parser)]
 #[command(version, about = "Host simulator for documented DEEPX DX-M1 graphs")]
@@ -16,15 +16,43 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Order {
+    /// The graph's input shape order, which dx_open_rt --inputs reads
+    Logical,
+    /// The blocks of 64 channels in the device's INPUT region
+    Blocked,
+}
+
+impl From<Order> for InputOrder {
+    fn from(order: Order) -> Self {
+        match order {
+            Order::Logical => Self::Logical,
+            Order::Blocked => Self::Blocked,
+        }
+    }
+}
+
+/// Both orders usually have the same size, so say which one an INT8 input is read in.
+fn input_order(graph: &Graph, order: Option<Order>) -> InputOrder {
+    if order.is_none() && graph.takes_int8() {
+        eprintln!("INT8 input read in logical order, as dx_open_rt reads it (--input-order blocked for device blocks)");
+    }
+    order.map_or_else(InputOrder::default, Into::into)
+}
+
 #[derive(Subcommand)]
 enum Command {
-    /// Run concatenated logical FP32 or device-formatted INT8 input frames
+    /// Run concatenated FP32 or INT8 input frames
     Run {
         graph: PathBuf,
         input: PathBuf,
         output: PathBuf,
         #[arg(long, default_value_t = 1)]
         frames: usize,
+        /// Byte order of an INT8 input [default: logical]
+        #[arg(long, value_enum)]
+        input_order: Option<Order>,
         /// Read the WEIGHT region from this file instead of the graph (a rebound WEIGHT base)
         #[arg(long)]
         weights: Option<PathBuf>,
@@ -37,6 +65,9 @@ enum Command {
         graph: PathBuf,
         #[arg(long)]
         golden: PathBuf,
+        /// Byte order of an INT8 input [default: logical]
+        #[arg(long, value_enum)]
+        input_order: Option<Order>,
     },
     /// Describe the decoded command forms and weight widths
     Coverage { graph: PathBuf },
@@ -59,7 +90,7 @@ fn main() -> Result<()> {
     };
     let mut graph = Graph::read(path).with_context(|| format!("decode {}", path.display()))?;
     match &args.command {
-        Command::Run { input, output, frames, weights, weights_offset, .. } => {
+        Command::Run { input, output, frames, input_order: order, weights, weights_offset, .. } => {
             if let Some(file) = weights {
                 let region = fs::read(file).with_context(|| format!("read {}", file.display()))?;
                 let (at, len) = (*weights_offset, graph.weight_bytes());
@@ -73,13 +104,13 @@ fn main() -> Result<()> {
                 graph.bind_weights(&region[at..at + len])?;
             }
             let raw = fs::read(input).with_context(|| format!("read {}", input.display()))?;
-            let result = graph.run_bytes(&raw, *frames)?;
+            let result = graph.run_bytes_in(&raw, *frames, input_order(&graph, *order))?;
             fs::write(output, result).with_context(|| format!("write {}", output.display()))?;
         }
-        Command::Check { golden, .. } => {
+        Command::Check { golden, input_order: order, .. } => {
             let probe_inputs = path.with_extension("inputs");
             let inputs = if golden.join(format!("{}_0.bin", graph.input_name())).is_file() { golden } else { &probe_inputs };
-            let frames = golden::check(&graph, inputs, golden)?;
+            let frames = golden::check_in(&graph, inputs, golden, input_order(&graph, *order))?;
             println!("{frames} frame(s) match bit for bit");
         }
         Command::Time { legacy, work, .. } => {
@@ -111,4 +142,27 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(args: &[&str]) -> InputOrder {
+        match Cli::try_parse_from([&["dxcc-sim"], args].concat()).unwrap().command {
+            Command::Run { input_order, .. } | Command::Check { input_order, .. } => {
+                input_order.map_or_else(InputOrder::default, Into::into)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn int8_files_default_to_the_runtime_order() {
+        for args in [&["run", "g", "x", "y"][..], &["check", "g", "--golden", "d"]] {
+            assert_eq!(order(args), InputOrder::Logical);
+            assert_eq!(order(&[args, &["--input-order", "logical"]].concat()), InputOrder::Logical);
+            assert_eq!(order(&[args, &["--input-order", "blocked"]].concat()), InputOrder::Blocked);
+        }
+    }
 }

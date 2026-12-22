@@ -11,7 +11,7 @@ use std::{
 use dxcc::Lcg;
 use dxcc_container::{Dxnn, Kind};
 use dxcc_pack::{hex_digest, sha256_bytes};
-use dxcc_sim::Graph;
+use dxcc_sim::{Graph, InputOrder::Blocked};
 use dxcc_target::m1a_cnn::{quantize_input, r24};
 
 fn dxcc(dir: &Path, args: &[&str]) {
@@ -101,7 +101,7 @@ fn simulator_runs_host_encoded_rows() {
         let two_input = pack(&[hi, lo], k, rows);
 
         let frames = [single_input.as_slice(), &pack(&[lo], k, rows)].concat();
-        assert!(single.run_bytes(&frames, 2).unwrap() == [high.as_slice(), &low].concat(), "single plane {k}x{n}x{rows}");
+        assert!(single.run_bytes_in(&frames, 2, Blocked).unwrap() == [high.as_slice(), &low].concat(), "single plane {k}x{n}x{rows}");
 
         // The device rounds the scale to FP24 before the separately rounded add.
         let combine = |hi: &[u8], lo: &[u8]| {
@@ -118,16 +118,51 @@ fn simulator_runs_host_encoded_rows() {
         let expected = combine(&high, &low);
         let swapped = pack(&[lo, hi], k, rows);
         let frames = [two_input.as_slice(), &swapped].concat();
-        let actual = two.run_bytes(&frames, 2).unwrap();
+        let actual = two.run_bytes_in(&frames, 2, Blocked).unwrap();
         let (first, second) = actual.split_at(expected.len());
+        // Files for dx_open_rt hold the codes in the order of the shape [1, K, planes, rows].
+        // K is the padded width, so the padding channels carry each plane's pad code.
+        let code = |(plane, pad): (&[i8], i8), c: usize, row: usize| if c < k { plane[c * rows + row] } else { pad } as u8;
+        let logical = |planes: &[(&[i8], i8)]| {
+            let mut file = Vec::with_capacity(padded_k * planes.len() * rows);
+            for c in 0..padded_k {
+                for &plane in planes {
+                    file.extend((0..rows).map(|row| code(plane, c, row)));
+                }
+            }
+            file
+        };
+        let (one_plane, both) = (logical(&[hi]), logical(&[hi, lo]));
+        for (graph, file, blocks, want) in [(&single, one_plane, &single_input, &high), (&two, both, &two_input, &expected)] {
+            assert!(graph.run_bytes(&file, 1).unwrap() == *want, "logical order {k}x{n}x{rows}");
+            // The same bytes in the other order have the same size and must not give the same result.
+            assert_eq!(file.len(), blocks.len());
+            if k > 64 && rows < 128 {
+                assert!(graph.run_bytes(blocks, 1).unwrap() != *want, "blocked bytes read as logical {k}x{n}x{rows}");
+                assert!(graph.run_bytes_in(&file, 1, Blocked).unwrap() != *want, "logical bytes read as blocks {k}x{n}x{rows}");
+            }
+        }
+        if k != padded_k {
+            // vla-row never declares an unaligned K. Such a graph has no place for the pad codes in a logical file.
+            let mut d = Dxnn::read(dir.join("single.dxnn")).unwrap();
+            let path = ["compiled_data", "M1A_4K", "npu_0", "rmap_info"];
+            let mut info = d.section_json(&path).unwrap();
+            info["inputs"][0]["shape"][1] = k.into();
+            info["inputs"][0]["shape_encoded"][3] = k.into();
+            d.set_section(&path, Kind::Str, serde_json::to_vec(&info).unwrap());
+            let graph = Graph::from_dxnn(&d).unwrap();
+            assert!(graph.run_bytes_in(&single_input, 1, Blocked).unwrap() == high);
+            let err = graph.run_bytes(&vec![0; k * rows], 1).unwrap_err();
+            assert!(err.to_string().contains("padding after channel 65"), "{err}");
+        }
         assert!(first == expected, "two planes {k}x{n}x{rows}");
         assert!(first != second && second == combine(&low, &high), "swapped planes {k}x{n}x{rows}");
 
         for (graph, mut input, unmodified, byte) in [(&single, single_input, &high, 0), (&two, two_input, &expected, rows * 64)] {
             input[byte] ^= 0x80;
-            assert!(graph.run_bytes(&input, 1).unwrap() != *unmodified, "flipped input byte {k}x{n}x{rows}");
+            assert!(graph.run_bytes_in(&input, 1, Blocked).unwrap() != *unmodified, "flipped input byte {k}x{n}x{rows}");
             input.pop();
-            let err = graph.run_bytes(&input, 1).unwrap_err();
+            let err = graph.run_bytes_in(&input, 1, Blocked).unwrap_err();
             assert!(matches!(err, dxcc_sim::Error::Input(_)), "{err}");
         }
     }

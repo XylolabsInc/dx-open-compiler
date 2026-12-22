@@ -68,6 +68,17 @@ impl Io {
     pub(crate) fn logical_index(&self, pixel: usize, channel: usize) -> usize {
         if self.transposed { channel * self.pixels + pixel } else { pixel * self.channels + channel }
     }
+
+    /// Place logical INT8 codes in the blocks of 64 channels the device reads. The channel count is a multiple of 64.
+    pub(crate) fn block(&self, codes: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; self.size];
+        for c in 0..self.channels {
+            for p in 0..self.pixels {
+                bytes[(c / LANES * self.pixels + p) * LANES + c % LANES] = codes[self.logical_index(p, c)];
+            }
+        }
+        bytes
+    }
 }
 
 pub(crate) struct Metadata<'a> {
@@ -181,5 +192,33 @@ impl<'a> Metadata<'a> {
             return Err(format_error("graph_info and rmap_info tensor names differ"));
         }
         Ok(Self { graph: graph.clone(), input, output, input_bytes, output_bytes, commands: info.counts.cmd, rmap, weight })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_codes_move_into_blocks_of_64_channels() {
+        let (channels, pixels) = (128, 3);
+        let io = Io {
+            name: "x".into(),
+            shape: vec![1, channels, 1, pixels],
+            channels,
+            pixels,
+            row: channels,
+            size: channels * pixels,
+            offset: 0,
+            transposed: true,
+            kind: Kind::I8,
+        };
+        // Each code names its row and channel. The file holds one channel after another.
+        let code = |row: usize, channel: usize| (row * 80 + channel % 80) as u8;
+        let file: Vec<u8> = (0..channels).flat_map(|c| (0..pixels).map(move |p| code(p, c))).collect();
+        let device: Vec<u8> =
+            (0..channels / 64).flat_map(|b| (0..pixels).flat_map(move |p| (0..64).map(move |lane| code(p, 64 * b + lane)))).collect();
+        assert_ne!(file, device);
+        assert_eq!(io.block(&file), device);
     }
 }
