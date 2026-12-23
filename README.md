@@ -23,23 +23,43 @@ DEEPX DX-M1. It also simulates compiled linear layers on the host, checks
 command streams before they reach a card, packs weights to 7, 6, 5, 4 or 2 bits,
 and builds `.dxpack` bundles for [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
-## Quickstart
+## Quickstart for humans
 
-`dxcc` turns ONNX models into the DXNN files that dx-open-runtime runs on a
-DX-M1. Compiling, simulating and validating work on any Linux or macOS host;
-only running the output needs the card.
+On Linux x86-64 you need only curl and tar. This installs `dxcc` in `~/.local/bin`, makes a small test model, compiles it and compares the compiled file with the original on a simulated DX-M1:
 
 ```sh
-git clone --branch v0.3.1 --depth 1 https://github.com/XylolabsInc/dx-open-compiler.git
-cd dx-open-compiler
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/dx-open-compiler/main/scripts/install.sh | bash -s -- --prebuilt
+export PATH="$HOME/.local/bin:$PATH"
+dxcc testgen --k 64 --n 64 -o probe
+cd probe
+dxcc compile model.onnx --calib calib.npy --weights gptq -o linear.dxnn
+dxcc check model.onnx linear.dxnn --input inputs.npy
 ```
 
-1. `./scripts/install.sh --prebuilt` downloads the Linux x86-64 release binary, checks its SHA-256 sum and installs it in `~/.local/bin`. It needs Bash, curl, tar and `sha256sum` or `shasum`, and no Rust.
-2. `./scripts/install.sh` builds from source instead (Rust 1.98 or newer and a C compiler). `--prefix` changes the install location and `--check` also runs the workspace tests.
-3. `./scripts/quickstart.sh` runs the smoke test; its last line is `dxcc quickstart PASS`.
-4. [Compile and check a model](#compile-and-check-a-model) goes through the same steps by hand. [docs/README.md](docs/README.md) covers the pipeline, and [AGENTS.md](AGENTS.md) lists the test and lint commands.
+```text
+sample 0: cos(sim, fp32) 0.999978 rel_rms 7.282e-3
+sample 1: cos(sim, fp32) 0.999982 rel_rms 6.758e-3
+sample 2: cos(sim, fp32) 0.999945 rel_rms 1.059e-2
+sample 3: cos(sim, fp32) 0.999982 rel_rms 6.655e-3
+```
 
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has a prompt for coding agents, the host checks and the common failures.
+The cosine (`cos(sim, fp32)`) is 1 when the compiled model gives the same output as the float one, and `rel_rms` is the relative error. `linear.dxnn` is ready for the card; [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) runs it there.
+
+On macOS, or to build it yourself, install Rust 1.98 or newer and a C compiler, clone this repository and run `./scripts/install.sh`. [docs/README.md](docs/README.md) explains the pipeline.
+
+## Quickstart for agents
+
+Start Claude Code, Codex or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/dx-open-compiler for me.
+Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
+docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
+dxcc quickstart PASS
+Ask me before you use sudo, install a driver or open a card.
+```
+
+[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
 
 ## Compile and check a model
 
