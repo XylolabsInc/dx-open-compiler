@@ -3,8 +3,8 @@
 
 //! Approximate serial latency for one frame on one DX-M1 core.
 
-use crate::Graph;
 use crate::decode::{Compute, Step};
+use crate::{Graph, Program};
 use dxcc_target::m1a::LANES;
 
 /// Work counts for one frame. DMA counts include padded bytes and repeated transfers.
@@ -71,6 +71,27 @@ impl Graph {
     pub fn work(&self) -> Work {
         let input_bytes = self.inputs.iter().map(|io| io.size).sum();
         let output_bytes = self.outputs.iter().map(|io| io.size).sum();
+        self.program.work(input_bytes, output_bytes)
+    }
+
+    /// Estimate approximate device time and additional host/DMA time for one serial submission,
+    /// with the silicon calibration.
+    pub fn approximate_latency(&self) -> ApproximateLatency {
+        self.approximate_latency_with(Calibration::Silicon)
+    }
+
+    pub fn approximate_latency_with(&self, calibration: Calibration) -> ApproximateLatency {
+        self.program.estimate(self.work(), calibration)
+    }
+}
+
+impl Program {
+    /// Estimate serial latency with the silicon calibration. The host estimate uses the full region sizes.
+    pub fn approximate_latency(&self) -> ApproximateLatency {
+        self.estimate(self.work(self.limits.input, self.limits.output), Calibration::Silicon)
+    }
+
+    fn work(&self, input_bytes: usize, output_bytes: usize) -> Work {
         let mut work = Work { input_bytes, output_bytes, host_bytes: input_bytes + output_bytes, ..Work::default() };
         for step in &self.steps {
             work.commands += 1;
@@ -89,14 +110,7 @@ impl Graph {
         work
     }
 
-    /// Estimate approximate device time and additional host/DMA time for one serial submission,
-    /// with the silicon calibration.
-    pub fn approximate_latency(&self) -> ApproximateLatency {
-        self.approximate_latency_with(Calibration::Silicon)
-    }
-
-    pub fn approximate_latency_with(&self, calibration: Calibration) -> ApproximateLatency {
-        let work = self.work();
+    fn estimate(&self, work: Work, calibration: Calibration) -> ApproximateLatency {
         match calibration {
             Calibration::Silicon => ApproximateLatency {
                 npu_us: self.steps.iter().map(step_us).sum(),

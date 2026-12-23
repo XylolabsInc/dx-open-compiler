@@ -432,7 +432,7 @@ pub(crate) struct Step {
     pub(crate) compute: Compute,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     pub(crate) input: usize,
     pub(crate) input_kind: Kind,

@@ -328,11 +328,18 @@ fn host_rgb_row_padding_cannot_be_read_as_an_output() {
             transposed: false,
             kind: Kind::F32,
         }],
-        input_bytes: limits.input,
-        output_bytes: limits.output,
         weights: vec![],
-        steps: vec![step, decode(1, store.seal(), None, limits).unwrap()],
+        program: Program { limits, steps: vec![step, decode(1, store.seal(), None, limits).unwrap()] },
     };
+    let mut encoded = [128; 2 * UNIT];
+    encoded[12..UNIT].fill(0);
+    let raw = graph.program.run(&[], &encoded).unwrap();
+    assert_eq!(raw.bytes[..12], [0; 12]);
+    assert_eq!(raw.bytes[12..UNIT], [0xff; UNIT - 12]);
+    assert_eq!(raw.unknown[0], u64::MAX << 12);
+    let carried = graph.program.run_with_unknown_input(&[], &encoded, &[1, 0]).unwrap();
+    assert_eq!(carried.unknown[0], raw.unknown[0] | 1);
+    assert_eq!(carried.bytes[0], 0xff);
     let rgb = [128; 2 * 4 * 3];
     assert_eq!(graph.run_bytes(&rgb, 1).unwrap(), [0; 12]);
     graph.outputs[0].shape[1] = 4;

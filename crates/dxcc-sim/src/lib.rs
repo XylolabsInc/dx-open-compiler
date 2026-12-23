@@ -47,10 +47,34 @@ pub struct Graph {
     name: String,
     inputs: Vec<Io>,
     outputs: Vec<Io>,
-    input_bytes: usize,
-    output_bytes: usize,
     weights: Vec<u8>,
+    program: Program,
+}
+
+/// Encoding of the device's INPUT region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputKind {
+    F32,
+    I8,
+    /// RGB bytes. For padded rows, supply the width in pixels before 64-byte alignment.
+    U8 {
+        padded_rgb_width: Option<usize>,
+    },
+}
+
+/// A checked command stream with fixed INPUT, OUTPUT and WEIGHT extents.
+#[derive(Debug)]
+pub struct Program {
+    limits: Limits,
     steps: Vec<Step>,
+}
+
+/// The whole device OUTPUT region. Bit `i % 64` of `unknown[i / 64]` marks byte `i`.
+/// Unknown bytes contain `0xff`, which gives NaN for an unknown FP32 word.
+#[derive(Debug)]
+pub struct ProgramOutput {
+    pub bytes: Vec<u8>,
+    pub unknown: Vec<u64>,
 }
 
 /// Byte order of an INT8 input frame. It has no effect on FP32 inputs and UINT8 images.
@@ -75,36 +99,39 @@ pub struct Coverage {
     pub fields: BTreeMap<&'static str, BTreeSet<usize>>,
 }
 
-impl Graph {
-    /// Load one DXNN v9 file.
-    pub fn read(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_dxnn(&Dxnn::read(path)?)
+impl Program {
+    /// Decode command records from device memory. Sizes and input kind describe the encoded regions.
+    pub fn decode(commands: &[u8], input: InputKind, input_bytes: usize, output_bytes: usize, weight_bytes: usize) -> Result<Self> {
+        let (input_kind, padded_rgb_width) = match input {
+            InputKind::F32 => (Kind::F32, None),
+            InputKind::I8 => (Kind::I8, None),
+            InputKind::U8 { padded_rgb_width } => (Kind::U8, padded_rgb_width),
+        };
+        if let Some(width) = padded_rgb_width {
+            let row = width.checked_mul(3).and_then(|n| n.checked_next_multiple_of(LANES).filter(|&pitch| pitch > n));
+            if row.is_none_or(|pitch| !input_bytes.is_multiple_of(pitch)) {
+                return Err(Error::Input("padded RGB row pitch disagrees with INPUT size".into()));
+            }
+        }
+        Self::decode_stream(
+            commands,
+            Limits { input: input_bytes, input_kind, padded_rgb_width, output: output_bytes, weights: weight_bytes },
+            None,
+        )
     }
 
-    /// Decode one DXNN v9 file in memory.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::from_dxnn(&Dxnn::from_bytes(bytes)?)
-    }
-
-    /// Decode the executable command stream of a DXNN v9 container.
-    pub fn from_dxnn(file: &Dxnn) -> Result<Self> {
-        let m = Metadata::read(file)?;
-        let commands = dxcc_command::decode(m.rmap).map_err(|e| Error::Command {
-            command: m.rmap.len() / COMMAND_BYTES,
-            word: m.rmap.len() % COMMAND_BYTES / 4,
+    fn decode_stream(bytes: &[u8], limits: Limits, count: Option<usize>) -> Result<Self> {
+        let commands = dxcc_command::decode(bytes).map_err(|e| Error::Command {
+            command: bytes.len() / COMMAND_BYTES,
+            word: bytes.len() % COMMAND_BYTES / 4,
             reason: e.to_string(),
         })?;
-        if commands.is_empty() || m.commands != commands.len() {
-            return Err(Error::Format("rmap length disagrees with the declared command count or is empty".into()));
+        if commands.is_empty() {
+            return Err(Error::Format("the command stream is empty".into()));
         }
-        let input = &m.inputs[0];
-        let limits = Limits {
-            input: m.input_bytes,
-            input_kind: input.kind,
-            padded_rgb_width: (input.kind == Kind::U8 && input.size != input.elements()).then(|| input.shape[2]),
-            output: m.output_bytes,
-            weights: m.weight.len(),
-        };
+        if count.is_some_and(|n| n != commands.len()) {
+            return Err(Error::Format("rmap length disagrees with the declared command count".into()));
+        }
         let mut steps =
             commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, commands.get(i + 1), limits)).collect::<Result<Vec<_>>>()?;
         decode::check_softmax(&steps, &commands)?;
@@ -119,15 +146,34 @@ impl Graph {
                 }
             }
         }
-        Ok(Self {
-            name: m.graph,
-            inputs: m.inputs,
-            outputs: m.outputs,
-            input_bytes: m.input_bytes,
-            output_bytes: m.output_bytes,
-            weights: m.weight.to_vec(),
-            steps,
-        })
+        Ok(Self { limits, steps })
+    }
+}
+
+impl Graph {
+    /// Load one DXNN v9 file.
+    pub fn read(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_dxnn(&Dxnn::read(path)?)
+    }
+
+    /// Decode one DXNN v9 file in memory.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_dxnn(&Dxnn::from_bytes(bytes)?)
+    }
+
+    /// Decode the executable command stream of a DXNN v9 container.
+    pub fn from_dxnn(file: &Dxnn) -> Result<Self> {
+        let m = Metadata::read(file)?;
+        let input = &m.inputs[0];
+        let limits = Limits {
+            input: m.input_bytes,
+            input_kind: input.kind,
+            padded_rgb_width: (input.kind == Kind::U8 && input.size != input.elements()).then(|| input.shape[2]),
+            output: m.output_bytes,
+            weights: m.weight.len(),
+        };
+        let program = Program::decode_stream(m.rmap, limits, Some(m.commands))?;
+        Ok(Self { name: m.graph, inputs: m.inputs, outputs: m.outputs, weights: m.weight.to_vec(), program })
     }
 
     /// Rebind the WEIGHT region to `bytes`, as a request with a different WEIGHT base does on the
@@ -181,9 +227,13 @@ impl Graph {
     }
 
     pub fn coverage(&self) -> Coverage {
-        let mut coverage =
-            Coverage { commands: self.steps.len(), kinds: BTreeMap::new(), weight_fetches: BTreeMap::new(), fields: BTreeMap::new() };
-        for step in &self.steps {
+        let mut coverage = Coverage {
+            commands: self.program.steps.len(),
+            kinds: BTreeMap::new(),
+            weight_fetches: BTreeMap::new(),
+            fields: BTreeMap::new(),
+        };
+        for step in &self.program.steps {
             *coverage.kinds.entry(step.kind).or_default() += 1;
             coverage.fields.entry(step.kind).or_default().extend(&step.fields);
             for f in step.fetches.iter().filter(|f| !f.float) {
@@ -389,13 +439,14 @@ mod tests {
             name: "split".into(),
             inputs: vec![io("in", 32, 128, 0)],
             outputs: vec![io("last", 2, 64, 128), io("first", 3, 64, 0)],
-            input_bytes: 128,
-            output_bytes: 192,
             weights: vec![],
-            steps: vec![
-                step(0, vec![transfer(134, Region::Input, 0, 0, 128)], vec![]),
-                step(1, vec![], vec![transfer(139, Region::Output, 128, 64, 64), transfer(224, Region::Output, 0, 0, 64)]),
-            ],
+            program: Program {
+                limits: Limits { input: 128, input_kind: Kind::F32, padded_rgb_width: None, output: 192, weights: 0 },
+                steps: vec![
+                    step(0, vec![transfer(134, Region::Input, 0, 0, 128)], vec![]),
+                    step(1, vec![], vec![transfer(139, Region::Output, 128, 64, 64), transfer(224, Region::Output, 0, 0, 64)]),
+                ],
+            },
         };
         let frame = |values: &[f32]| values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
         let input = frame(&(0..64).map(|v| v as f32).collect::<Vec<_>>());
@@ -403,7 +454,7 @@ mod tests {
         assert_eq!(actual, [("last", frame(&[16., 17., 48., 49.])), ("first", frame(&[0., 1., 2., 32., 33., 34.]))]);
         assert_eq!(graph.work().output_bytes, 128);
         assert!(graph.run_bytes(&input, 2).unwrap_err().to_string().contains("[\"last\", \"first\"]"));
-        graph.steps[1].stores.pop();
+        graph.program.steps[1].stores.pop();
         let error = graph.run_named_outputs_bytes_in(&[("in", &input)], 2, InputOrder::Logical).unwrap_err();
         assert!(error.to_string().contains("output \"first\" is not fully written"), "{error}");
     }
@@ -425,10 +476,11 @@ mod tests {
             name: "int8".into(),
             inputs: vec![tensor("x", Kind::I8, 64)],
             outputs: vec![tensor("y", Kind::F32, 256)],
-            input_bytes: 64,
-            output_bytes: 256,
             weights: Vec::new(),
-            steps: Vec::new(),
+            program: Program {
+                limits: Limits { input: 64, input_kind: Kind::I8, padded_rgb_width: None, output: 256, weights: 0 },
+                steps: Vec::new(),
+            },
         };
         for (order, layout) in [(InputOrder::Logical, "logical INT8 byte order"), (InputOrder::Blocked, "blocked INT8 byte order")] {
             let error = graph.run_bytes_in(&[0], 1, order).unwrap_err().to_string();

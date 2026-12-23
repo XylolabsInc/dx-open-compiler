@@ -12,7 +12,7 @@ use crate::decode::{
 };
 use crate::metadata::Io;
 use crate::sram::Alu;
-use crate::{Error, Graph, Result, fp24};
+use crate::{Error, Graph, Program, ProgramOutput, Result, fp24};
 
 fn buffer<T: Clone>(value: T, size: usize) -> Result<Vec<T>> {
     let mut v = Vec::new();
@@ -83,6 +83,56 @@ impl Memory {
         self.lanes[at / UNIT..at / UNIT + lanes.len()].copy_from_slice(lanes);
     }
 
+    fn mark_rgb_padding(&mut self, at: usize, len: usize, width: usize) {
+        let active = width * 3;
+        let pitch = active.div_ceil(UNIT);
+        for unit in self.lanes[at / UNIT..(at + len) / UNIT].iter_mut().skip(pitch - 1).step_by(pitch) {
+            *unit &= live_lanes(active % UNIT);
+        }
+    }
+
+    fn mark_unknown_input(&mut self, kind: Kind, unknown: &[u64]) {
+        if kind == Kind::F32 {
+            for (bytes, &mask) in self.bytes.chunks_mut(UNIT).zip(unknown).filter(|&(_, &mask)| mask != 0) {
+                for (i, word) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    if mask >> (i * 4) & 0xf != 0 {
+                        *word = f32::NAN.to_le_bytes();
+                    }
+                }
+            }
+        } else {
+            for (lanes, &mask) in self.lanes.iter_mut().zip(unknown) {
+                *lanes &= !mask;
+            }
+        }
+    }
+
+    fn into_output(mut self) -> Result<ProgramOutput> {
+        let mut unknown = buffer(0, self.tags.len())?;
+        for (unit, (bytes, mask)) in self.bytes.chunks_mut(UNIT).zip(&mut unknown).enumerate() {
+            *mask = match self.tags[unit] {
+                Some(Kind::F32) => {
+                    let excluded = self.excluded.get(&unit).copied().unwrap_or(0);
+                    bytes.as_chunks::<4>().0.iter().enumerate().fold(0, |m, (i, &word)| {
+                        if f32::from_le_bytes(word).is_nan() || excluded >> i & 1 != 0 { m | (0xf << (4 * i)) } else { m }
+                    })
+                }
+                Some(Kind::I8 | Kind::U8) => !self.lanes[unit],
+                _ => KNOWN,
+            } & live_lanes(bytes.len());
+            if *mask == live_lanes(bytes.len()) {
+                bytes.fill(0xff);
+                continue;
+            }
+            let mut pending = *mask;
+            while pending != 0 {
+                bytes[pending.trailing_zeros() as usize] = 0xff;
+                pending &= pending - 1;
+            }
+        }
+        Ok(ProgramOutput { bytes: self.bytes, unknown })
+    }
+
     fn exclusions(&self, at: usize, len: usize) -> impl Iterator<Item = (usize, u64)> + '_ {
         let start = at / UNIT;
         self.excluded.range(start..(at + len).div_ceil(UNIT)).map(move |(&unit, &mask)| (unit - start, mask))
@@ -126,31 +176,66 @@ fn io_at(io: &Io, pixel: usize, channel: usize) -> usize {
 
 impl Graph {
     pub(crate) fn execute(&self, inputs: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<Vec<Vec<f32>>> {
+        let m = self.program.execute(&self.weights, |input| {
+            for (io, bytes) in self.inputs.iter().zip(inputs) {
+                input.write(io.offset, bytes.as_ref(), io.kind);
+                if io.kind == Kind::U8 && io.size != io.elements() {
+                    input.mark_rgb_padding(io.offset, io.size, io.shape[2]);
+                }
+            }
+        })?;
+        self.outputs.iter().map(|io| m.read_output(io)).collect()
+    }
+}
+
+impl Program {
+    /// Run one encoded INPUT frame using borrowed WEIGHT bytes. Both slices must match the decoded extents.
+    ///
+    /// Every run starts with an unwritten OUTPUT region, so earlier contents of that memory are unknown to it.
+    /// The caller keeps the three regions disjoint. A NaN in FP32 INPUT counts as unknown.
+    pub fn run(&self, weights: &[u8], input: &[u8]) -> Result<ProgramOutput> {
+        self.run_with_unknown_input(weights, input, &[])
+    }
+
+    /// As [`Self::run`], with unknown bytes carried from a previous execution.
+    /// The mask is empty or has one word per 64 input bytes, in [`ProgramOutput::unknown`] order.
+    pub fn run_with_unknown_input(&self, weights: &[u8], input: &[u8], unknown: &[u64]) -> Result<ProgramOutput> {
+        let limits = self.limits;
+        for (name, actual, expected) in [("INPUT", input.len(), limits.input), ("WEIGHT", weights.len(), limits.weights)] {
+            if actual != expected {
+                return Err(Error::Input(format!("{name} has {actual} bytes, expected {expected}")));
+            }
+        }
+        if !unknown.is_empty() && unknown.len() != input.len().div_ceil(UNIT) {
+            return Err(Error::Input("unknown byte mask disagrees with INPUT size".into()));
+        }
+        let m = self.execute(weights, |memory| {
+            memory.write(0, input, limits.input_kind);
+            memory.mark_unknown_input(limits.input_kind, unknown);
+            if let Some(width) = limits.padded_rgb_width {
+                memory.mark_rgb_padding(0, input.len(), width);
+            }
+        })?;
+        m.output.into_output()
+    }
+
+    fn execute<'a>(&'a self, weights: &'a [u8], fill: impl FnOnce(&mut Memory)) -> Result<Machine<'a>> {
         let mut m = Machine {
-            input: Memory::new(self.input_bytes)?,
-            output: Memory::new(self.output_bytes)?,
+            input: Memory::new(self.limits.input)?,
+            output: Memory::new(self.limits.output)?,
             sram: Memory::new(SRAM_BYTES)?,
-            weights: &self.weights,
+            weights,
             tiles: BTreeMap::new(),
             vector_padding: BTreeMap::new(),
             prefix: std::array::from_fn(|_| vec![None; PREFIX_CHANNELS]),
             wrapped: false,
             command: 0,
         };
-        for (io, bytes) in self.inputs.iter().zip(inputs) {
-            if io.kind == Kind::U8 && io.size != io.elements() {
-                let tail = live_lanes(io.shape[2] * 3 % UNIT);
-                let pitch = io.row / UNIT;
-                let lanes: Vec<_> = (1..=io.size / UNIT).map(|i| if i % pitch == 0 { tail } else { KNOWN }).collect();
-                m.input.write_lanes(io.offset, bytes.as_ref(), io.kind, &lanes);
-            } else {
-                m.input.write(io.offset, bytes.as_ref(), io.kind);
-            }
-        }
+        fill(&mut m.input);
         for step in &self.steps {
             m.run(step)?;
         }
-        self.outputs.iter().map(|io| m.read_output(io)).collect()
+        Ok(m)
     }
 }
 

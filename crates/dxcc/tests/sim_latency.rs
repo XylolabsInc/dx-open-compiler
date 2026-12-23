@@ -8,8 +8,9 @@
 use dxcc::{Lcg, pack_file};
 use dxcc_container::Dxnn;
 use dxcc_emit::{LinearLayer, Profile, emit_linear};
-use dxcc_sim::Graph;
 use dxcc_sim::latency::{CALL_US, Calibration, ISSUE_US, LEGACY_COMMAND_US};
+use dxcc_sim::{Graph, InputKind, Program};
+use dxcc_target::m1a::compile_linear_batched;
 use dxcc_target::m1a_pack::{Width, Widths};
 use std::path::Path;
 
@@ -67,6 +68,19 @@ fn decode_layers_estimate_within_ten_percent_of_silicon() {
 fn wide_layer_estimate_within_ten_percent_of_silicon() {
     let t = Graph::from_dxnn(&linear(8192, 1024, 8, &mut Lcg::new(12))).unwrap().approximate_latency();
     assert!(within(t.npu_us, 262.0, 0.10), "{:.1} µs estimated, 262 µs on silicon", t.npu_us);
+}
+
+/// Kits `w3a` and `w3b`: the arrays go over the weights once per 32 pixels of a PE.
+#[test]
+fn layers_with_128_rows_estimate_within_fifteen_percent_of_silicon() {
+    for (k, n, silicon) in [(2048, 2048, 312.0), (1024, 2048, 169.0), (4096, 2048, 720.0)] {
+        let data = dxcc_target::LinearData { q: &vec![1; k * n], scale: &vec![0.01; n], bias: &vec![0.0; n], inv: 120.0, off: 0.0 };
+        let g = compile_linear_batched(dxcc_target::LinearSpec { k, n, flat_input: false }, 128, &data).unwrap();
+        let size = |name| g.memory.iter().find(|m| m.name == name).unwrap().size;
+        let program = Program::decode(&g.rmap, InputKind::F32, size("INPUT"), size("OUTPUT"), g.weight.len()).unwrap();
+        let us = program.approximate_latency().npu_us;
+        assert!(within(us, silicon, 0.15), "{k} x {n}: {us:.1} µs estimated, {silicon} µs on silicon");
+    }
 }
 
 #[test]

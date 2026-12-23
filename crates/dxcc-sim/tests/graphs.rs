@@ -6,7 +6,7 @@ mod support;
 use dxcc_command::Command;
 use dxcc_container::{Dxnn, Kind};
 use dxcc_emit::Profile;
-use dxcc_sim::{Error, Graph};
+use dxcc_sim::{Error, Graph, InputKind, Program};
 use dxcc_target::m1a::M1a;
 use dxcc_target::m1a_check::{Regions, check};
 use dxcc_target::m1a_cnn::Image;
@@ -42,6 +42,73 @@ fn probes_execute_and_pass_compiler_validation() {
         for (i, x) in p.inputs.iter().enumerate() {
             let y = graph.run(x).unwrap_or_else(|e| panic!("{} frame {i}: {e}", p.name));
             assert_eq!(y.len(), p.output_shape.iter().product::<usize>());
+        }
+    }
+}
+
+#[test]
+fn device_program_matches_flat_graphs() {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Program>();
+
+    let mut tested = 0;
+    for p in probes().unwrap().into_iter().filter(|p| p.input_shape.len() == 2 && p.output_shape.len() == 2) {
+        let graph = Graph::from_dxnn(&p.model).unwrap();
+        let meta = p.model.section_json(META).unwrap();
+        let size = |name| meta["memory"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["size"].as_u64().unwrap() as usize;
+        let (input_bytes, output_bytes) = (size("INPUT"), size("OUTPUT"));
+        let commands = p.model.section(RMAP).unwrap();
+        let weights = p.model.section(WEIGHT).unwrap();
+        let program = Program::decode(commands, InputKind::F32, input_bytes, output_bytes + 64, weights.len()).unwrap();
+        assert_eq!(program.approximate_latency().npu_us, graph.approximate_latency().npu_us);
+        for x in p.inputs {
+            let mut input: Vec<_> = x.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let expected = graph.run_bytes(&input, 1).unwrap();
+            input.resize(input_bytes, 0);
+            let out = program.run(weights, &input).unwrap();
+            assert_eq!(out.bytes.len(), output_bytes + 64);
+            assert_eq!(&out.bytes[..expected.len()], expected, "{}", p.name);
+            assert!((0..expected.len()).all(|i| out.unknown[i / 64] >> (i % 64) & 1 == 0), "{}", p.name);
+            assert_eq!(out.unknown[output_bytes / 64], u64::MAX);
+            assert_eq!(out.bytes[output_bytes..], [0xff; 64]);
+        }
+        assert!(program.run(weights, &[]).unwrap_err().to_string().contains("INPUT"));
+        assert!(program.run(&[], &vec![0; input_bytes]).unwrap_err().to_string().contains("WEIGHT"));
+        assert!(program.run(weights, &vec![0; input_bytes + 64]).unwrap_err().to_string().contains("INPUT"));
+        assert!(program.run(&[weights, &[0; 64]].concat(), &vec![0; input_bytes]).unwrap_err().to_string().contains("WEIGHT"));
+        let mask = vec![0; input_bytes.div_ceil(64) + 1];
+        assert!(program.run_with_unknown_input(weights, &vec![0; input_bytes], &mask).unwrap_err().to_string().contains("mask"));
+        tested += 1;
+    }
+    assert!(tested > 1);
+}
+
+#[test]
+fn unknown_fp32_input_byte_makes_the_result_word_unknown() {
+    let mut builder = dxcc_target::m1a_graph::GraphBuilder::new(64);
+    let out = builder.output();
+    let other = builder.alloc_f32(64).unwrap();
+    builder.set_total_input(128).unwrap();
+    builder.input_copy_slice(4, 64, 1.0, other).unwrap();
+    builder.input_add_slice(0, other, out).unwrap();
+    let file = support::container(&builder.finish().unwrap(), &[1, 128], &[1, 64], "Add", &Profile::own());
+    let meta = file.section_json(META).unwrap();
+    let size = |name| meta["memory"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["size"].as_u64().unwrap() as usize;
+    let program = Program::decode(file.section(RMAP).unwrap(), InputKind::F32, size("INPUT"), size("OUTPUT"), size("WEIGHT")).unwrap();
+    let weights = file.section(WEIGHT).unwrap();
+    let mut input: Vec<_> = (0..128).flat_map(|v| (v as f32).to_le_bytes()).collect();
+    input.resize(size("INPUT"), 0);
+    let clean = program.run(weights, &input).unwrap();
+    let known = |out: &dxcc_sim::ProgramOutput, i: usize| out.unknown[i / 64] >> (i % 64) & 1 == 0;
+    assert!((0..256).all(|i| known(&clean, i)));
+    // one byte in the middle of value 5, then of value 64 + 17
+    for (byte, word) in [(5 * 4 + 2, 5), ((64 + 17) * 4 + 1, 17)] {
+        let mut mask = vec![0; input.len().div_ceil(64)];
+        mask[byte / 64] = 1 << (byte % 64);
+        let carried = program.run_with_unknown_input(weights, &input, &mask).unwrap();
+        for i in 0..256 {
+            assert_eq!(known(&carried, i), i / 4 != word, "byte {i}");
+            assert_eq!(carried.bytes[i], if i / 4 == word { 0xff } else { clean.bytes[i] }, "byte {i}");
         }
     }
 }
@@ -158,6 +225,10 @@ fn rejects_unknown_words_and_commands_with_coordinates() {
     edited[0].set(17, 1);
     file.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut edited, false));
     assert!(matches!(Graph::from_dxnn(&file), Err(Error::Command { command: 0, word: 237, .. })));
+    let layout = file.section_json(META).unwrap();
+    let size = |name| layout["memory"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["size"].as_u64().unwrap() as usize;
+    let bad = Program::decode(file.section(RMAP).unwrap(), InputKind::F32, size("INPUT"), size("OUTPUT"), size("WEIGHT"));
+    assert!(matches!(bad, Err(Error::Command { command: 0, word: 237, .. })));
 }
 
 #[test]
