@@ -17,30 +17,41 @@ pub fn check(graph: &Graph, inputs: &Path, golden: &Path) -> Result<usize> {
 
 /// As [`check`], with INT8 inputs in the given byte order.
 pub fn check_in(graph: &Graph, inputs: &Path, golden: &Path, order: InputOrder) -> Result<usize> {
-    for name in [graph.input_name(), graph.output_name()] {
+    for name in graph.inputs().map(|(name, _)| name).chain([graph.output_name()]) {
         ensure!(Path::new(name).file_name().and_then(|p| p.to_str()) == Some(name), "tensor name {name:?} is not a single file name");
     }
     let prefix = format!("{}_", graph.output_name());
-    let frames = frame_indices(golden, &prefix)?;
-    let input_frames = frame_indices(inputs, &format!("{}_", graph.input_name()))?;
-    ensure!(frames == input_frames, "input and golden frame sets differ");
+    let frames = frame_indices(golden, graph.output_name())?;
+    for (name, _) in graph.inputs() {
+        let input_frames = frame_indices(inputs, name)?;
+        ensure!(frames == input_frames, "input {name:?} and golden frame sets differ");
+    }
     for &frame in &frames {
-        let input = inputs.join(format!("{}_{frame}.bin", graph.input_name()));
         let expected = golden.join(format!("{prefix}{frame}.bin"));
-        let x = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
+        let raw = graph
+            .inputs()
+            .map(|(name, _)| {
+                let path = inputs.join(format!("{name}_{frame}.bin"));
+                let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+                Ok((name, bytes))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let named: Vec<_> = raw.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
         let want = fs::read(&expected).with_context(|| format!("read {}", expected.display()))?;
-        let got = graph.run_bytes_in(&x, 1, order).with_context(|| format!("run frame {frame} from {}", input.display()))?;
+        let got = graph.run_named_bytes_in(&named, 1, order).with_context(|| format!("run frame {frame} from {}", inputs.display()))?;
         compare(&got, &want).with_context(|| format!("frame {frame} against {}", expected.display()))?;
     }
     Ok(frames.len())
 }
 
-fn frame_indices(dir: &Path, prefix: &str) -> Result<Vec<usize>> {
+fn frame_indices(dir: &Path, name: &str) -> Result<Vec<usize>> {
     let mut frames = Vec::new();
     for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
         let file = entry.file_name();
-        let Some(idx) = file.to_str().and_then(|s| s.strip_prefix(prefix)).and_then(|s| s.strip_suffix(".bin")) else {
+        let Some((_, idx)) =
+            file.to_str().and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.rsplit_once('_')).filter(|&(tensor, _)| tensor == name)
+        else {
             continue;
         };
         let frame = idx.parse::<usize>().with_context(|| format!("invalid golden frame name {}", entry.path().display()))?;
@@ -50,7 +61,7 @@ fn frame_indices(dir: &Path, prefix: &str) -> Result<Vec<usize>> {
     frames.sort_unstable();
     ensure!(
         !frames.is_empty() && frames.iter().copied().eq(0..frames.len()),
-        "expected contiguous {prefix} frames starting at 0 in {}",
+        "expected contiguous {name}_ frames starting at 0 in {}",
         dir.display()
     );
     Ok(frames)

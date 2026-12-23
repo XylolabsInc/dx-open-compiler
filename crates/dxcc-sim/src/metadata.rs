@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+use std::collections::BTreeSet;
+
 use dxcc_container::Dxnn;
 use dxcc_target::{m1a::LANES, m1a_graph::FORMATTED_SCALE_BIAS};
 use serde::Deserialize;
@@ -69,6 +71,29 @@ impl Io {
         if self.transposed { channel * self.pixels + pixel } else { pixel * self.channels + channel }
     }
 
+    pub(crate) fn encode_f32(&self, values: &[f32]) -> Result<Vec<u8>> {
+        if values.len() != self.elements() {
+            return Err(Error::Input(format!(
+                "got {} FP32 inputs for {:?}, expected {} for shape {:?}",
+                values.len(),
+                self.name,
+                self.elements(),
+                self.shape
+            )));
+        }
+        if let Some(i) = values.iter().position(|v| !v.is_finite()) {
+            return Err(Error::Input(format!("input {:?} value {i} is not finite", self.name)));
+        }
+        let mut bytes = vec![0; self.size];
+        for p in 0..self.pixels {
+            for c in 0..self.channels {
+                let at = 4 * (p * self.row + c);
+                bytes[at..at + 4].copy_from_slice(&values[self.logical_index(p, c)].to_le_bytes());
+            }
+        }
+        Ok(bytes)
+    }
+
     /// Place logical INT8 codes in the blocks of 64 channels the device reads. The channel count is a multiple of 64.
     pub(crate) fn block(&self, codes: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0; self.size];
@@ -83,7 +108,7 @@ impl Io {
 
 pub(crate) struct Metadata<'a> {
     pub(crate) graph: String,
-    pub(crate) input: Io,
+    pub(crate) inputs: Vec<Io>,
     pub(crate) output: Io,
     pub(crate) input_bytes: usize,
     pub(crate) output_bytes: usize,
@@ -96,12 +121,11 @@ fn format_error(reason: impl Into<String>) -> Error {
     Error::Format(reason.into())
 }
 
-fn io(mut tensors: Vec<Tensor>, region: &str, region_bytes: usize) -> Result<Io> {
-    if tensors.len() != 1 {
-        return Err(format_error(format!("expected one {region} tensor, found {}", tensors.len())));
-    }
-    let t = tensors.pop().unwrap();
+fn io(t: Tensor, region: &str, region_bytes: usize) -> Result<Io> {
     let bad = |reason| format_error(format!("{region} tensor {:?}: {reason}", t.name));
+    if t.name.is_empty() {
+        return Err(bad("empty tensor name"));
+    }
     let kind = if region == "INPUT" && t.layout == "FORMATTED" {
         let (scale, bias) = FORMATTED_SCALE_BIAS;
         if t.dtype != "FLOAT32" || t.dtype_encoded != "INT8" || t.scale != Some(scale) || t.bias != Some(bias) {
@@ -161,6 +185,30 @@ fn io(mut tensors: Vec<Tensor>, region: &str, region_bytes: usize) -> Result<Io>
     Ok(Io { name: t.name, shape: t.shape, channels, pixels, row, size: t.memory.size, offset: t.memory.offset, transposed, kind })
 }
 
+fn inputs(tensors: Vec<Tensor>, size: usize) -> Result<Vec<Io>> {
+    if tensors.is_empty() {
+        return Err(format_error("expected at least one INPUT tensor"));
+    }
+    let inputs = tensors.into_iter().map(|t| io(t, "INPUT", size)).collect::<Result<Vec<_>>>()?;
+    let mut names = BTreeSet::new();
+    let mut ranges = Vec::new();
+    for input in &inputs {
+        if !names.insert(&input.name) {
+            return Err(format_error(format!("duplicate INPUT tensor {:?}", input.name)));
+        }
+        ranges.push((input.offset, input.offset + input.size));
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(format_error("INPUT tensor memory ranges overlap"));
+    }
+    Ok(inputs)
+}
+
+fn same_names(value: &Value, inputs: &[Io]) -> bool {
+    value.as_array().is_some_and(|names| names.len() == inputs.len() && inputs.iter().all(|io| names.iter().any(|name| name == &io.name)))
+}
+
 impl<'a> Metadata<'a> {
     pub(crate) fn read(d: &'a Dxnn) -> Result<Self> {
         let h = &d.header;
@@ -202,12 +250,14 @@ impl<'a> Metadata<'a> {
         if info.memory.len() != 5 || region("TEMP")? != 0 || region("RMAP")? != rmap.len() || region("WEIGHT")? != weight.len() {
             return Err(format_error("unsupported memory regions or section sizes"));
         }
-        let input = io(info.inputs, "INPUT", input_bytes)?;
-        let output = io(info.outputs, "OUTPUT", output_bytes)?;
-        if gi["inputs"] != serde_json::json!([input.name]) || gi["outputs"] != serde_json::json!([output.name]) {
+        let inputs = inputs(info.inputs, input_bytes)?;
+        let [output] =
+            info.outputs.try_into().map_err(|v: Vec<Tensor>| format_error(format!("expected one OUTPUT tensor, found {}", v.len())))?;
+        let output = io(output, "OUTPUT", output_bytes)?;
+        if !same_names(&gi["inputs"], &inputs) || gi["outputs"] != serde_json::json!([output.name]) {
             return Err(format_error("graph_info and rmap_info tensor names differ"));
         }
-        Ok(Self { graph: graph.clone(), input, output, input_bytes, output_bytes, commands: info.counts.cmd, rmap, weight })
+        Ok(Self { graph: graph.clone(), inputs, output, input_bytes, output_bytes, commands: info.counts.cmd, rmap, weight })
     }
 }
 

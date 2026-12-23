@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-//! Execute a documented M1A_4K command stream on the host with one input and one FP32 output.
+//! Execute an M1A_4K command stream on the host with one logical FP32 output.
 //! The graph is decoded once. Each run starts with fresh DRAM and SRAM state.
 
 #![forbid(unsafe_code)]
@@ -16,6 +16,7 @@ pub mod golden;
 pub mod latency;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
@@ -41,10 +42,10 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A checked DXNN graph with one FP32, INT8 or UINT8 image input and one logical FP32 output.
+/// A checked DXNN graph with named inputs and one logical FP32 output.
 pub struct Graph {
     name: String,
-    input: Io,
+    inputs: Vec<Io>,
     output: Io,
     input_bytes: usize,
     output_bytes: usize,
@@ -96,11 +97,11 @@ impl Graph {
         if commands.is_empty() || m.commands != commands.len() {
             return Err(Error::Format("rmap length disagrees with the declared command count or is empty".into()));
         }
-        let limits = Limits { input: m.input_bytes, input_kind: m.input.kind, output: m.output_bytes, weights: m.weight.len() };
-        let steps = commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, limits)).collect::<Result<_>>()?;
+        let limits = Limits { input: m.input_bytes, input_kind: m.inputs[0].kind, output: m.output_bytes, weights: m.weight.len() };
+        let steps = commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, limits)).collect::<Result<Vec<_>>>()?;
         Ok(Self {
             name: m.graph,
-            input: m.input,
+            inputs: m.inputs,
             output: m.output,
             input_bytes: m.input_bytes,
             output_bytes: m.output_bytes,
@@ -129,16 +130,23 @@ impl Graph {
         &self.name
     }
 
+    /// Shape of the first input in the graph's metadata.
     pub fn input_shape(&self) -> &[usize] {
-        &self.input.shape
+        &self.inputs[0].shape
     }
 
     pub fn output_shape(&self) -> &[usize] {
         &self.output.shape
     }
 
+    /// Name of the first input in the graph's metadata.
     pub fn input_name(&self) -> &str {
-        &self.input.name
+        &self.inputs[0].name
+    }
+
+    /// Input names and logical shapes in metadata order.
+    pub fn inputs(&self) -> impl ExactSizeIterator<Item = (&str, &[usize])> {
+        self.inputs.iter().map(|io| (io.name.as_str(), io.shape.as_slice()))
     }
 
     pub fn output_name(&self) -> &str {
@@ -160,31 +168,33 @@ impl Graph {
         coverage
     }
 
-    /// Run one FP32 frame in logical shape order. Use [`Self::run_bytes`] for INT8 codes and UINT8 images.
+    fn single_input(&self) -> Result<&Io> {
+        match self.inputs.as_slice() {
+            [io] => Ok(io),
+            _ => Err(self.input_name_error("this graph takes multiple inputs (Graph::run_named_bytes)")),
+        }
+    }
+
+    fn input_name_error(&self, reason: impl std::fmt::Display) -> Error {
+        let names: Vec<_> = self.inputs().map(|(name, _)| name).collect();
+        Error::Input(format!("{reason} (expected input names {names:?})"))
+    }
+
+    /// Run one FP32 frame in logical shape order for a single-input graph.
     pub fn run(&self, input: &[f32]) -> Result<Vec<f32>> {
-        if self.input.kind == Kind::I8 {
+        let io = self.single_input()?;
+        if io.kind == Kind::I8 {
             return Err(Error::Input("FORMATTED INT8 input takes INT8 codes (Graph::run_bytes)".into()));
         }
-        if self.input.kind == Kind::U8 {
+        if io.kind == Kind::U8 {
             return Err(Error::Input("a UINT8 image input takes bytes (Graph::run_bytes)".into()));
         }
-        if input.len() != self.input.elements() {
-            return Err(Error::Input(format!(
-                "got {} FP32 inputs, expected {} for shape {:?}",
-                input.len(),
-                self.input.elements(),
-                self.input.shape
-            )));
-        }
-        if let Some(i) = input.iter().position(|v| !v.is_finite()) {
-            return Err(Error::Input(format!("input value {i} is not finite")));
-        }
-        self.execute_f32(input)
+        self.execute([io.encode_f32(input)?])
     }
 
     /// True if the graph takes INT8 codes, whose byte order [`InputOrder`] describes.
     pub fn takes_int8(&self) -> bool {
-        self.input.kind == Kind::I8
+        self.inputs.iter().any(|input| input.kind == Kind::I8)
     }
 
     /// Run concatenated frames in logical shape order, unpadded little-endian FP32, INT8 codes or
@@ -195,36 +205,120 @@ impl Graph {
 
     /// As [`Self::run_bytes`], with INT8 frames in the given byte order.
     pub fn run_bytes_in(&self, input: &[u8], frames: usize, order: InputOrder) -> Result<Vec<u8>> {
-        let int8 = self.takes_int8();
-        let one = match order {
-            InputOrder::Blocked if int8 => self.input.size,
-            _ => self.input.elements() * if self.input.kind == Kind::F32 { 4 } else { 1 },
-        };
-        if frames == 0 || one.checked_mul(frames) != Some(input.len()) {
-            let order = if int8 { format!(" in {order:?} order") } else { String::new() };
-            return Err(Error::Input(format!(
-                "got {} input bytes, expected {frames} positive frame(s) of {one} bytes each{order}",
-                input.len()
-            )));
+        self.single_input()?;
+        self.run_ordered_bytes(&[input], frames, order)
+    }
+
+    /// Run frames supplied by input name. Each buffer holds the same number of logical frames.
+    pub fn run_named_bytes(&self, inputs: &[(&str, &[u8])], frames: usize) -> Result<Vec<u8>> {
+        self.run_named_bytes_in(inputs, frames, InputOrder::Logical)
+    }
+
+    /// As [`Self::run_named_bytes`], with INT8 frames in the given byte order.
+    pub fn run_named_bytes_in(&self, inputs: &[(&str, &[u8])], frames: usize, order: InputOrder) -> Result<Vec<u8>> {
+        let mut supplied = BTreeMap::new();
+        for &(name, bytes) in inputs {
+            if supplied.insert(name, bytes).is_some() {
+                return Err(self.input_name_error(format_args!("input {name:?} supplied twice")));
+            }
         }
-        if int8 && order == InputOrder::Logical && !self.input.channels.is_multiple_of(LANES) {
-            return Err(Error::Input(format!(
-                "logical INT8 input has no codes for the padding after channel {}, use blocked order",
-                self.input.channels
-            )));
+        let ordered = self
+            .inputs
+            .iter()
+            .map(|io| supplied.remove(io.name.as_str()).ok_or_else(|| self.input_name_error(format_args!("missing input {:?}", io.name))))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some((name, _)) = supplied.first_key_value() {
+            return Err(self.input_name_error(format_args!("unknown input {name:?}")));
         }
-        let mut output = Vec::new();
-        for frame in input.chunks_exact(one) {
-            let values = match (self.input.kind, order) {
-                (Kind::I8, InputOrder::Logical) => self.execute(&self.input.block(frame))?,
-                (Kind::I8 | Kind::U8, _) => self.execute(frame)?,
-                _ => {
-                    let input: Vec<f32> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
-                    self.run(&input)?
+        self.run_ordered_bytes(&ordered, frames, order)
+    }
+
+    fn run_ordered_bytes(&self, inputs: &[&[u8]], frames: usize, order: InputOrder) -> Result<Vec<u8>> {
+        let sizes = self
+            .inputs
+            .iter()
+            .zip(inputs)
+            .map(|(io, bytes)| {
+                let int8 = io.kind == Kind::I8;
+                let size = match order {
+                    InputOrder::Blocked if int8 => io.size,
+                    _ => io.elements() * if io.kind == Kind::F32 { 4 } else { 1 },
+                };
+                if frames == 0 || size.checked_mul(frames) != Some(bytes.len()) {
+                    let layout = match (io.kind, order) {
+                        (Kind::I8, InputOrder::Logical) => " in logical INT8 byte order [1, K, planes, rows]",
+                        (Kind::I8, InputOrder::Blocked) => " in blocked INT8 byte order [ceil(K/64)][planes][rows][64]",
+                        _ => "",
+                    };
+                    return Err(Error::Input(format!(
+                        "input {:?} has {} bytes, expected {frames} positive frame(s) of {size} bytes each{layout}",
+                        io.name,
+                        bytes.len()
+                    )));
                 }
-            };
+                if int8 && order == InputOrder::Logical && !io.channels.is_multiple_of(LANES) {
+                    return Err(Error::Input(format!(
+                        "logical INT8 input has no codes for the padding after channel {}, use blocked order",
+                        io.channels
+                    )));
+                }
+                Ok(size)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut output = Vec::new();
+        for index in 0..frames {
+            let encoded = self
+                .inputs
+                .iter()
+                .zip(inputs.iter().zip(&sizes))
+                .map(|(io, (bytes, &size))| {
+                    let frame = &bytes[index * size..(index + 1) * size];
+                    match (io.kind, order) {
+                        (Kind::I8, InputOrder::Logical) => Ok(Cow::Owned(io.block(frame))),
+                        (Kind::I8 | Kind::U8, _) => Ok(Cow::Borrowed(frame)),
+                        _ => {
+                            let values: Vec<_> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+                            Ok(Cow::Owned(io.encode_f32(&values)?))
+                        }
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let values = self.execute(encoded)?;
             output.extend(values.into_iter().flat_map(f32::to_le_bytes));
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn int8_size_errors_name_the_byte_order() {
+        let tensor = |name: &str, kind, size| Io {
+            name: name.into(),
+            shape: vec![1, 64, 1, 1],
+            channels: 64,
+            pixels: 1,
+            row: 64,
+            size,
+            offset: 0,
+            transposed: true,
+            kind,
+        };
+        let graph = Graph {
+            name: "int8".into(),
+            inputs: vec![tensor("x", Kind::I8, 64)],
+            output: tensor("y", Kind::F32, 256),
+            input_bytes: 64,
+            output_bytes: 256,
+            weights: Vec::new(),
+            steps: Vec::new(),
+        };
+        for (order, layout) in [(InputOrder::Logical, "logical INT8 byte order"), (InputOrder::Blocked, "blocked INT8 byte order")] {
+            let error = graph.run_bytes_in(&[0], 1, order).unwrap_err().to_string();
+            assert!(error.contains("64 bytes each") && error.contains(layout), "{error}");
+        }
     }
 }

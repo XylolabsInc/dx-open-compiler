@@ -46,11 +46,23 @@ fn input_order(graph: &Graph, order: Option<Order>) -> InputOrder {
     chosen(order)
 }
 
+fn named_files(input: &str) -> Result<Vec<(&str, &str)>> {
+    input
+        .split(',')
+        .map(|pair| {
+            pair.split_once('=')
+                .filter(|(name, path)| !name.is_empty() && !path.is_empty())
+                .with_context(|| format!("expected name=path, found {pair:?}"))
+        })
+        .collect()
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run concatenated FP32, INT8 or UINT8 image frames
     Run {
         graph: PathBuf,
+        /// Input file, or comma-separated name=path pairs for a graph with multiple inputs
         input: PathBuf,
         output: PathBuf,
         #[arg(long, default_value_t = 1)]
@@ -108,13 +120,24 @@ fn main() -> Result<()> {
                 }
                 graph.bind_weights(&region[at..at + len])?;
             }
-            let raw = fs::read(input).with_context(|| format!("read {}", input.display()))?;
-            let result = graph.run_bytes_in(&raw, *frames, input_order(&graph, *order))?;
+            let order = input_order(&graph, *order);
+            let result = if graph.inputs().len() == 1 {
+                let raw = fs::read(input).with_context(|| format!("read {}", input.display()))?;
+                graph.run_bytes_in(&raw, *frames, order)?
+            } else {
+                let input = input.to_str().context("expected UTF-8 name=path input pairs")?;
+                let files = named_files(input)?;
+                let raw =
+                    files.iter().map(|&(_, path)| fs::read(path).with_context(|| format!("read {path}"))).collect::<Result<Vec<_>>>()?;
+                let named: Vec<_> = files.iter().zip(&raw).map(|(&(name, _), bytes)| (name, bytes.as_slice())).collect();
+                graph.run_named_bytes_in(&named, *frames, order)?
+            };
             fs::write(output, result).with_context(|| format!("write {}", output.display()))?;
         }
         Command::Check { golden, input_order: order, .. } => {
             let probe_inputs = path.with_extension("inputs");
-            let inputs = if golden.join(format!("{}_0.bin", graph.input_name())).is_file() { golden } else { &probe_inputs };
+            let inputs =
+                if graph.inputs().all(|(name, _)| golden.join(format!("{name}_0.bin")).is_file()) { golden } else { &probe_inputs };
             let frames = golden::check_in(&graph, inputs, golden, input_order(&graph, *order))?;
             println!("{frames} frame(s) match bit for bit");
         }
@@ -135,7 +158,11 @@ fn main() -> Result<()> {
         }
         Command::Coverage { .. } => {
             let coverage = graph.coverage();
-            println!("{} · {:?} → {:?}", graph.name(), graph.input_shape(), graph.output_shape());
+            if graph.inputs().len() == 1 {
+                println!("{} · {:?} → {:?}", graph.name(), graph.input_shape(), graph.output_shape());
+            } else {
+                println!("{} · {:?} → {:?}", graph.name(), graph.inputs().collect::<Vec<_>>(), graph.output_shape());
+            }
             println!("{} decoded commands", coverage.commands);
             for (kind, count) in coverage.kinds {
                 let words = coverage.fields[kind].iter().map(usize::to_string).collect::<Vec<_>>().join(" ");
@@ -166,6 +193,14 @@ mod tests {
             assert_eq!(order(args), InputOrder::Logical);
             assert_eq!(order(&[args, &["--input-order", "logical"]].concat()), InputOrder::Logical);
             assert_eq!(order(&[args, &["--input-order", "blocked"]].concat()), InputOrder::Blocked);
+        }
+    }
+
+    #[test]
+    fn named_input_paths_use_the_first_equals_sign() {
+        assert_eq!(named_files("image=one.bin,calib=version=2.bin").unwrap(), [("image", "one.bin"), ("calib", "version=2.bin")]);
+        for input in ["x.bin", "=x.bin", "x=", "x=one.bin,"] {
+            assert!(named_files(input).is_err());
         }
     }
 }

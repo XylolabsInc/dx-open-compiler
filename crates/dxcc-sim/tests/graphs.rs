@@ -179,6 +179,97 @@ fn rejects_missing_frames_and_incorrect_transfer_regions() {
     assert!(matches!(Graph::from_dxnn(&p.model), Err(Error::Command { command: 0, word: 136, .. })));
 }
 
+#[test]
+fn named_input_frames_use_their_own_shapes_and_offsets() {
+    use std::{fs, path::Path};
+
+    use dxcc_target::m1a_graph::GraphBuilder;
+    use serde_json::json;
+
+    let mut builder = GraphBuilder::new(64);
+    let out = builder.output();
+    let other = builder.alloc_f32(64).unwrap();
+    builder.set_total_input(128).unwrap();
+    builder.input_copy_slice(4, 64, 1.0, other).unwrap();
+    builder.input_add_slice(0, other, out).unwrap();
+    let mut file = support::container(&builder.finish().unwrap(), &[1, 128], &[1, 64], "Add", &Profile::own());
+    let mut meta = file.section_json(META).unwrap();
+    let mut image = meta["inputs"][0].clone();
+    image["name"] = json!("input");
+    image["shape"] = json!([1, 2, 2, 2]);
+    image["transpose"] = json!("CHANNEL_FIRST_TO_LAST");
+    image["align_unit"] = json!(16);
+    image["memory"]["size"] = json!(256);
+    image["shape_encoded"] = json!([1, 2, 2, 2]);
+    let mut bias = meta["inputs"][0].clone();
+    bias["name"] = json!("input_1");
+    bias["shape"] = json!([1, 2]);
+    bias["shape_encoded"] = json!([1, 2]);
+    bias["memory"]["size"] = json!(256);
+    bias["memory"]["offset"] = json!(256);
+    meta["inputs"] = json!([bias, image]);
+    file.set_section(META, Kind::Str, serde_json::to_vec(&meta).unwrap());
+    let mut info = file.section_json(&["graph_info"]).unwrap();
+    info["inputs"] = json!(["input", "input_1"]);
+    file.set_section(&["graph_info"], Kind::Str, serde_json::to_vec(&info).unwrap());
+    let graph = Graph::from_bytes(&file.to_bytes()).unwrap();
+    assert_eq!(graph.inputs().map(|(name, _)| name).collect::<Vec<_>>(), ["input_1", "input"]);
+
+    let frames = |data: &[f32]| data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+    let x = frames(&[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15., 16.]);
+    let bias = frames(&[20., 30., 40., 50.]);
+    let (x, bias) = (x.as_slice(), bias.as_slice());
+    let result = graph.run_named_bytes(&[("input", x), ("input_1", bias)], 2).unwrap();
+    let mut expected = [0.0; 128];
+    for (i, a, b) in
+        [(0, 21., 35.), (16, 2., 6.), (32, 3., 7.), (48, 4., 8.), (64, 49., 63.), (80, 10., 14.), (96, 11., 15.), (112, 12., 16.)]
+    {
+        expected[i..i + 2].copy_from_slice(&[a, b]);
+    }
+    assert_eq!(result, frames(&expected));
+    let names = "expected input names [\"input_1\", \"input\"]";
+    assert!(matches!(graph.run_bytes(x, 2), Err(Error::Input(reason)) if reason.contains(names)));
+    for (provided, reason) in [
+        (&[("input", x)][..], "missing input \"input_1\""),
+        (&[("input", x), ("input", x)][..], "supplied twice"),
+        (&[("input", x), ("input_1", bias), ("spare", &[])][..], "unknown input \"spare\""),
+    ] {
+        let error = graph.run_named_bytes(provided, 2).unwrap_err().to_string();
+        assert!(error.contains(reason) && error.contains(names), "{error}");
+    }
+    assert!(graph.run_named_bytes(&[("input", x), ("input_1", &bias[..8])], 2).is_err());
+
+    let records = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("named-inputs-{}", std::process::id()));
+    fs::create_dir_all(&records).unwrap();
+    for (name, bytes, size) in [("input", x, 32), ("input_1", bias, 8), (graph.output_name(), &result, 256)] {
+        for (i, frame) in bytes.chunks_exact(size).enumerate() {
+            fs::write(records.join(format!("{name}_{i}.bin")), frame).unwrap();
+        }
+    }
+    assert_eq!(dxcc_sim::golden::check(&graph, &records, &records).unwrap(), 2);
+    fs::write(records.join("input_01.bin"), []).unwrap();
+    assert!(dxcc_sim::golden::check(&graph, &records, &records).unwrap_err().to_string().contains("invalid golden frame name"));
+    fs::remove_dir_all(records).unwrap();
+
+    for (ptr, value, expected) in [
+        ("/inputs/0/memory/offset", json!(64), "overlap"),
+        ("/inputs/0/name", json!("input"), "duplicate"),
+        ("/inputs/0/name", json!(""), "empty tensor name"),
+        ("/outputs/0/name", json!(""), "empty tensor name"),
+    ] {
+        let (mut file, mut meta) = (file.clone(), meta.clone());
+        *meta.pointer_mut(ptr).unwrap() = value;
+        file.set_section(META, Kind::Str, serde_json::to_vec(&meta).unwrap());
+        assert!(matches!(Graph::from_dxnn(&file), Err(Error::Format(reason)) if reason.contains(expected)), "{ptr}");
+    }
+    for (key, names) in [("inputs", json!(["input", "input"])), ("inputs", json!(["input", "spare"])), ("outputs", json!(["spare"]))] {
+        let mut info = info.clone();
+        info[key] = names;
+        file.set_section(&["graph_info"], Kind::Str, serde_json::to_vec(&info).unwrap());
+        assert!(matches!(Graph::from_dxnn(&file), Err(Error::Format(reason)) if reason.contains("tensor names differ")), "{key}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn recorded_silicon_is_bit_exact() {
