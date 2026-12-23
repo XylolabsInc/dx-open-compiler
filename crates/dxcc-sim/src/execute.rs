@@ -369,13 +369,7 @@ impl<'a> Machine<'a> {
                 }
                 self.write_sram_lanes(s.dest, &out, Kind::I8, &vec![(1 << 3) - 1; s.count]);
             }
-            Compute::Int8View { span, live } => {
-                let (bytes, lanes) = self.sram_lanes(span.source, *live, Kind::I8, 120)?;
-                let (mut bytes, mut lanes) = (bytes.to_vec(), lanes.to_vec());
-                bytes.resize(span.count, 0);
-                lanes.resize(span.count / UNIT, 0);
-                self.write_sram_lanes(span.dest, &bytes, Kind::I8, &lanes);
-            }
+            Compute::Blank(at, len) => self.write_sram_lanes(*at, &vec![0; *len], Kind::I8, &vec![0; len / UNIT]),
             Compute::Patches(pes) => {
                 let out = pes.iter().enumerate().map(|(i, pe)| self.patches(pe, 120 + 85 * i)).collect::<Result<Vec<_>>>()?;
                 for (pe, bytes) in pes.iter().zip(out) {
@@ -425,8 +419,9 @@ impl<'a> Machine<'a> {
         if t.sram_stride == t.bytes {
             self.write_sram_lanes(t.sram, &rows, kind, &lanes);
         } else {
-            let mut block = vec![0; t.sram_stride];
-            let mut masks = vec![0; t.sram_stride / UNIT];
+            let len = t.block_bytes();
+            let mut block = vec![0; len];
+            let mut masks = vec![0; len / UNIT];
             for (i, (row, known)) in rows.chunks_exact(t.bytes).zip(lanes.chunks_exact(t.bytes / UNIT)).enumerate() {
                 block[..row.len()].copy_from_slice(row);
                 masks[..known.len()].copy_from_slice(known);
@@ -477,9 +472,13 @@ impl<'a> Machine<'a> {
         let channels = p.len / 4;
         for i in 0..p.count {
             let s = p.scale + i * p.stride;
-            let b = p.bias + i * p.stride;
             for ch in 0..channels {
-                self.prefix[p.mem][i * channels + ch] = Some((f32_at(&self.weights[s..], ch), f32_at(&self.weights[b..], ch), p.layer));
+                let slot = &mut self.prefix[p.mem][i * channels + ch];
+                let bias = match p.bias {
+                    Some(b) => f32_at(&self.weights[b + i * p.stride..], ch),
+                    None => slot.map_or(f32::NAN, |(_, old, _)| old),
+                };
+                *slot = Some((f32_at(&self.weights[s..], ch), bias, p.layer));
             }
         }
     }
@@ -835,9 +834,11 @@ impl<'a> Machine<'a> {
     ///
     /// A lane past the weights can find the values of an earlier layer at its place in scale memory.
     /// Recorded YOLO11n outputs show that the card then returns the old bias. They show it only for
-    /// FP32 results without an activation or residual, so such lanes of other results are unknown.
+    /// FP32 results with biases and without an activation or residual, so such lanes of other results
+    /// are unknown.
     fn coefficients(&self, op: &Dot, pe: &Pe, groups: &[(usize, Vec<i8>)]) -> Result<Vec<Option<(f32, f32)>>> {
-        let returns_bias = op.kind == Kind::F32
+        let returns_bias = op.biased
+            && op.kind == Kind::F32
             && matches!(pe.window.kernel, [1, 1] | [3, 3])
             && matches!(op.activation, Activation::None)
             && op.residual.is_none();
@@ -846,7 +847,7 @@ impl<'a> Machine<'a> {
             for l in 0..LANES {
                 let channel = g * LANES + l;
                 let ch = pe.scale_pos + channel;
-                let loaded = self.prefix[pe.prefix_mem][ch];
+                let loaded = self.prefix[pe.prefix_mem][ch].map(|(s, b, layer)| (s, if op.biased { b } else { 0.0 }, layer));
                 let padded_depthwise = pe.filter_channels == 1 && channel >= pe.channels;
                 let weighted = l < *lanes && weights.chunks_exact(*lanes).any(|row| row[l] != 0);
                 if loaded.map_or(weighted && !padded_depthwise, |(s, b, _)| !s.is_finite() || !b.is_finite()) {
@@ -1041,6 +1042,7 @@ fn average_code(sum: i32, recip: u32) -> i8 {
 
 #[cfg(test)]
 mod tests {
+    mod layouts;
     mod speech;
 
     use super::*;
@@ -1340,6 +1342,38 @@ mod tests {
         };
         m.run(&step).unwrap();
         assert_eq!((m.sram.lanes[OUT / UNIT], m.sram.lanes[OUT / UNIT + 2]), (without(5), without(6)));
+    }
+
+    /// DX-COM moves two blocks through one scratch block in a command.
+    #[test]
+    fn prefetch_channels_share_a_scratch_block() {
+        let mut cmd = command(&[
+            (120, NONE),
+            (125, 0x40),
+            (126, 0x341_0001),
+            (127, 1),
+            (128, BASE + 2),
+            (129, BASE),
+            (130, 0x5001),
+            (131, 0x1_0001),
+            (132, BASE),
+            (133, BASE + 8),
+            (134, 0xd001_0001),
+            (135, 1),
+            (136, BASE + 3),
+            (137, 1),
+            (138, BASE),
+        ]);
+        let step = decoded(&mut cmd).unwrap();
+        let mut m = machine();
+        m.write_sram_lanes(2 * UNIT, &[2; UNIT], Kind::I8, &[KNOWN]);
+        m.write_sram_lanes(3 * UNIT, &[3; UNIT], Kind::I8, &[KNOWN]);
+        m.run(&step).unwrap();
+        assert_eq!(m.sram.read(8 * UNIT, UNIT, Kind::I8).unwrap(), &[2; UNIT]);
+        assert_eq!(m.sram.read(0, UNIT, Kind::I8).unwrap(), &[3; UNIT]);
+        // the second channel copies another block, or only a part
+        rejects(&cmd, &[(132, BASE + 1)], 136, "SRAM copy destinations overlap");
+        rejects(&cmd, &[(126, 0x342_0001)], 136, "SRAM copy destinations overlap");
     }
 
     #[test]
@@ -1645,7 +1679,12 @@ mod tests {
             (179, 0x40_0000),
             (187, 0x41_0000),
         ]);
-        rejects_words(&copy, &[(116, 3, "expected 0x30003"), (120, 0x3f01_3f01, "FP32 copy operands overlap")]);
+        rejects(&copy, &[(120, 0x3f01_3f01)], 120, "copy operands overlap");
+        for value in [3, 0x2_0003, 0x3_0002] {
+            let mut wrong = copy.clone();
+            wrong.set(116, value);
+            assert!(decoded(&mut wrong).is_err());
+        }
         let copy = decoded(&mut copy).unwrap();
         assert_eq!(copy.writes(), [(2 * BANK_BYTES, 3 * UNIT)]);
         let mut pad = vector_command(
@@ -2071,6 +2110,7 @@ mod tests {
                 average: None,
                 affine: None,
                 tensor_weights: false,
+                biased: true,
             },
         )
     }
@@ -2530,6 +2570,22 @@ mod tests {
         decoded_before(&mut cmd, Some(tile.seal())).unwrap();
         tile.set(104, 10);
         assert!(matches!(decoded_before(&mut cmd, Some(tile.seal())), Err(Error::Command { word: 125, .. })));
+        // another MAC that keeps its result in a bank of its own
+        let output = cmd.get(120).to_le_bytes()[2];
+        let banks = |bank: u8| {
+            let mut b = cmd.get(120).to_le_bytes();
+            b[2] = bank;
+            u32::from_le_bytes(b)
+        };
+        let mut mac = tile.clone();
+        mac.set(125, 5);
+        mac.set(120, banks(output + 1));
+        decoded_before(&mut cmd.clone(), Some(mac.seal())).unwrap();
+        for (word, value) in [(125, 1), (13, 0x88), (120, banks(output)), (120, banks(0x3f)), (2, 0x1_0001)] {
+            let mut wrong = mac.clone();
+            wrong.set(word, value);
+            assert!(matches!(decoded_before(&mut cmd.clone(), Some(wrong.seal())), Err(Error::Command { word: 125, .. })));
+        }
     }
 
     #[test]
@@ -2942,7 +2998,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_int8_view_counts_units_in_groups_of_four() {
+    fn a_scale_of_zero_leaves_a_blank_area() {
         let mut cmd = command(&[
             (0, 0x2008),
             (1, 0x2080_2000),
@@ -2965,18 +3021,18 @@ mod tests {
         rejects_words(
             &cmd,
             &[
-                (116, 5, "INT8 view takes groups of four"),
+                (17, 0x3f80_0000, "expected 0x0"),
+                (116, 5, "groups of four"),
                 (85, 0x0004_0001, "expected 0x10001"),
-                (210, 0, "expected 0x4"),
-                (120, 0x3f00_3f00, "INT8 view operands overlap"),
+                (210, 1, "unsupported value"),
+                (120, 0x3f00_3f00, "operands of a blank dequantization overlap"),
             ],
         );
+        // It needs no source values and hides what the area held before.
         let mut m = machine();
-        m.write_sram(0, &[0; 4 * UNIT], Kind::F32);
-        assert!(matches!(m.run(&step), Err(Error::Command { word: 120, .. })));
-        m.write_sram(0, &[0xac; 4 * UNIT], Kind::I8);
+        m.write_sram(OUT, &[9; 4 * UNIT], Kind::I8);
         m.run(&step).unwrap();
-        assert_eq!(m.sram.read(BANK_BYTES, 4 * UNIT, Kind::I8).unwrap(), [0xac; 4 * UNIT]);
+        assert_eq!(m.sram_lanes(OUT, 4 * UNIT, Kind::I8, 120).unwrap().1, [0; 4]);
     }
 
     #[test]

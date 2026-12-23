@@ -480,6 +480,8 @@ fn common_affine_precedes_the_mac_table_or_clamp() {
             rejects(&cmd, &[(25, 0)], 25, "out of order");
         } else {
             rejects(&cmd, &[(19, ONE)], 19, "expected");
+            // left over from a table that this command does not use
+            set(&mut cmd, &[(25, ONE), (39, ONE), (70, ONE)]);
         }
         rejects(&cmd, &[(17, f32::INFINITY.to_bits())], 17, "finite FP32");
         let step = decoded(&mut cmd).unwrap();
@@ -572,13 +574,13 @@ fn output_prefetch_marks_the_padding_of_each_int8_block_unknown() {
         &cmd,
         &[
             (135, 4, "expected 0x3"),
-            (137, 65, "expected 0x40"),
+            (137, 2, "overlap"),
             (136, 3, "OUTPUT range"),
             (125, 4, "expected 0"),
             (138, BASE + (SRAM_BYTES / UNIT - 67) as u32, "padded SRAM load"),
         ],
     );
-    for (pitch, word, reason) in [(64, 130, "unsupported prefetch"), (65, 137, "expected 0x40")] {
+    for (pitch, word, reason) in [(64, 130, "unsupported prefetch"), (63, 137, "overlap")] {
         let mut aligned = cmd.clone();
         set(&mut aligned, &[(134, 0xc002_0040), (135, 64), (137, pitch)]);
         assert!(
@@ -597,46 +599,20 @@ fn output_prefetch_marks_the_padding_of_each_int8_block_unknown() {
         assert_eq!(m.sram.read_lanes(unit * UNIT, UNIT, Kind::I8).unwrap().1, [0]);
     }
     assert_eq!(m.sram.read(128 * UNIT, UNIT, Kind::I8).unwrap(), &[9; UNIT]);
-}
-
-#[test]
-fn wide_int8_view_infers_only_the_tail_from_its_update_and_store() {
-    let mut cmd = command(&[
-        (0, 0x2008),
-        (1, 0x2080_2000),
-        (13, 0x80),
-        (83, 1),
-        (85, 0x10_0001),
-        (92, 0x8001_0004),
-        (94, 0x40_0000),
-        (102, 0x41_0000),
-        (116, 64),
-        (118, 4),
-        (120, 0x3f01_3f00),
-        (125, 5),
-        (177, 0x8001_0000),
-        (179, 0x40_0000),
-        (187, 0x41_0000),
-        (210, 4),
-    ]);
-    let mut view = decoded(&mut cmd).unwrap();
-    let mut next = command(&[(120, NONE), (134, 0xc001_0003), (135, 3), (137, 3), (138, BASE + 0x800)]);
-    let mut last = command(&[(0, 0x800), (120, NONE), (125, 2), (139, 0x4001_0040), (140, 64), (142, 64), (143, BASE + 0x800)]);
-    let next = decoded(&mut next).unwrap();
-    let last = decode_tensor(&mut last, None).unwrap();
-    let mut m = machine();
-    m.write_sram(0, &[7; 3 * UNIT], Kind::I8);
-    m.write_sram(OUT, &[9; 64 * UNIT], Kind::I8);
-    view.bind_int8_view(&next, None);
-    assert!(m.run(&view).is_err());
-    let mut bound = decoded(&mut cmd).unwrap();
-    bound.bind_int8_view(&next, Some(&last));
-    assert_eq!(bound.writes(), [(OUT, 64 * UNIT)]);
-    m.run(&bound).unwrap();
-    assert_eq!(m.sram.read(OUT, 3 * UNIT, Kind::I8).unwrap(), &[7; 3 * UNIT]);
-    assert_eq!(m.sram_lanes(OUT + 3 * UNIT, UNIT, Kind::I8, 120).unwrap().1, [0]);
-    m.write_sram(2 * UNIT, &[7; UNIT], Kind::F32);
-    assert!(m.run(&bound).is_err());
+    // A wider pitch leaves only the rest of the last group unknown.
+    cmd.set(137, 65);
+    let step = decoded(&mut cmd).unwrap();
+    assert_eq!(step.writes(), [(0, 64 * UNIT), (65 * UNIT, 64 * UNIT)]);
+    m.write_sram(0, &[9; 129 * UNIT], Kind::I8);
+    m.run(&step).unwrap();
+    assert_eq!([2, 3, 63, 64].map(|unit| m.sram.read_lanes(unit * UNIT, UNIT, Kind::I8).unwrap().1[0]), [KNOWN, 0, 0, KNOWN]);
+    // A shorter gap belongs to earlier copies.
+    cmd.set(137, 4);
+    let step = decoded(&mut cmd).unwrap();
+    assert_eq!(step.writes(), [(0, 3 * UNIT), (4 * UNIT, 3 * UNIT)]);
+    m.write_sram(0, &[9; 8 * UNIT], Kind::I8);
+    m.run(&step).unwrap();
+    assert_eq!(m.sram.read(0, 8 * UNIT, Kind::I8).unwrap(), [[1; 3 * UNIT].as_slice(), &[9; UNIT], &[2; 3 * UNIT], &[9; UNIT]].concat());
 }
 
 #[test]
@@ -781,7 +757,6 @@ fn wide_constant_add_checks_bank_extents_and_uses_both_operands() {
     for (edits, word) in [
         (&[(133, BASE + 0x1800), (120, 0x0303_3f00)][..], 120),
         (&[(130, 0), (131, 0), (133, 0), (125, 1)], 116),
-        (&[(134, 0), (135, 0), (137, 0), (138, 0)], 134),
         (&[(131, 0x1_0001)], 131),
         (&[(134, 0x4001_0000 | units)], 134),
         (&[(17, 2f32.to_bits())], 17),
@@ -790,6 +765,8 @@ fn wide_constant_add_checks_bank_extents_and_uses_both_operands() {
     ] {
         assert!(matches!(check(edits), Err(Error::Command { word: n, .. }) if n == word), "{edits:?}");
     }
+    // the sum can also read a resident tensor
+    let resident = check(&[(134, 0), (135, 0), (137, 0), (138, 0), (125, 0x45)]).unwrap();
     let mut m = machine();
     let bytes = units as usize * UNIT;
     let constant = 5f32.to_le_bytes().repeat(bytes / 4);
@@ -799,6 +776,10 @@ fn wide_constant_add_checks_bank_extents_and_uses_both_operands() {
     m.run(&step).unwrap();
     let out = m.sram.read(3 * BANK_BYTES, bytes, Kind::F32).unwrap();
     assert_eq!((f32_at(out, 0), f32_at(out, bytes / 4 - 1)), (4., 4.));
+    m.write_sram(0, &(-2f32).to_le_bytes().repeat(bytes / 4), Kind::F32);
+    m.run(&resident).unwrap();
+    let out = m.sram.read(3 * BANK_BYTES, bytes, Kind::F32).unwrap();
+    assert_eq!((f32_at(out, 0), f32_at(out, bytes / 4 - 1)), (3., 3.));
 }
 
 #[test]

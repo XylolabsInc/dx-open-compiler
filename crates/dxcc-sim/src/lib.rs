@@ -141,9 +141,6 @@ impl Program {
             let (previous, next) = steps.split_at_mut(i);
             if commands[i - 1].high(2) == commands[i].high(2) {
                 previous[i - 1].bind_split_prefetch(&next[0])?;
-                if commands.get(i + 1).is_some_and(|c| c.high(2) == commands[i].high(2)) {
-                    previous[i - 1].bind_int8_view(&next[0], next.get(1));
-                }
             }
         }
         Ok(Self { limits, steps })
