@@ -51,6 +51,20 @@ fn sum(row: &[f32]) -> f32 {
         .unwrap()
 }
 
+/// The value of a zero after [`unshift`] by -5.
+pub(crate) const WRAPPED: f32 = f32::from_bits(251 << 23);
+
+/// Undo the range reduction of a table: scale the result by 2^`shift`.
+///
+/// A recorded RMSNorm returns infinities for inputs above its only table, where the table gives zero.
+/// An explanation that fits: the device adds `shift` to the exponent field, and the field of a zero
+/// wraps to 2^124. Any other large positive number would explain the infinities as well. Below the
+/// table the same rule would turn a zero into 2^-122. No recording shows that, and the zero stays a
+/// zero here.
+fn unshift(y: f32, shift: i32) -> f32 {
+    if y == 0.0 && shift < 0 { WRAPPED.copysign(y) } else { y * 2f32.powi(shift) }
+}
+
 impl Alu {
     pub fn eval(&self, a: &[f32], b: &[f32]) -> Vec<f32> {
         if let Op::Sum { width } = self.op {
@@ -71,8 +85,13 @@ impl Alu {
                             Function::Table(t) if y >= t.breaks[14] => -10,
                             _ => 0,
                         };
-                        let value = table.eval(y * 2f32.powi(shift), 0.) * 2f32.powi(shift / 2);
-                        if self.rhs.is_some() { add(value, z()) } else { value }
+                        let value = unshift(table.eval(y * 2f32.powi(shift), 0.), shift / 2);
+                        match self.rhs {
+                            // No recording adds a wrapped zero to another table.
+                            Some(_) if value.abs() == WRAPPED => f32::NAN,
+                            Some(_) => add(value, z()),
+                            None => value,
+                        }
                     }
                     Op::Sum { .. } => unreachable!(),
                 }
@@ -104,6 +123,12 @@ mod tests {
         let mut row = vec![0.0; 256];
         (row[0], row[64], row[128], row[192]) = (1.0, small, -1.0, small);
         assert_eq!(sum(&row), small);
+    }
+
+    #[test]
+    fn a_zero_from_a_shifted_table_wraps_its_exponent() {
+        assert_eq!((unshift(0.0, -5), WRAPPED), (2f32.powi(124), 2f32.powi(124)));
+        assert_eq!([unshift(0.0, 0), unshift(0.0, 5), unshift(3.0, -5), unshift(3.0, 5)], [0.0, 0.0, 0.093_75, 96.0]);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::decode::{
     Transfer, Vector, Window,
 };
 use crate::metadata::Io;
+use crate::sram::{Alu, Op, WRAPPED};
 use crate::{Error, Graph, Result, fp24};
 
 fn buffer<T: Clone>(value: T, size: usize) -> Result<Vec<T>> {
@@ -93,6 +94,8 @@ struct Machine<'a> {
     tiles: BTreeMap<usize, &'a Fetch>,
     /// Scale, bias and the layer that loaded them.
     prefix: [Vec<Option<(f32, f32, usize)>>; 2],
+    /// A table has returned a zero whose exponent wrapped, so later products may overflow.
+    wrapped: bool,
     command: usize,
 }
 
@@ -125,6 +128,7 @@ impl Graph {
             weights: &self.weights,
             tiles: BTreeMap::new(),
             prefix: std::array::from_fn(|_| vec![None; PREFIX_CHANNELS]),
+            wrapped: false,
             command: 0,
         };
         m.input.write(self.input.offset, input, self.input.kind);
@@ -198,17 +202,7 @@ impl<'a> Machine<'a> {
             Compute::None => {}
             Compute::Convert(c) => self.convert(c)?,
             Compute::Vector(v) => self.vector(v)?,
-            Compute::Sram(op) => {
-                let rhs = op.rhs.map(|a| self.fp24_operand(a, op.repeat)).transpose()?.unwrap_or_default();
-                let lhs = self.fp24_operand(op.src, op.count)?;
-                let unknown = lhs.iter().chain(&rhs).any(|x| x.is_nan());
-                let mut out = op.eval(&lhs, &rhs);
-                if out.iter().any(|x| !x.is_finite() && !(unknown && x.is_nan())) {
-                    return Err(self.error(13, "non-finite SRAM result"));
-                }
-                out.resize(out.len().next_multiple_of(16), 0.);
-                self.write_sram(op.dst, &out.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(), Kind::F32);
-            }
+            Compute::Sram(op) => self.alu(op)?,
             Compute::Image(img) => {
                 let out = img.pes.iter().enumerate().map(|(i, pe)| self.image(&img.op, pe, 120 + 85 * i)).collect::<Result<Vec<_>>>()?;
                 for (pe, (bytes, lanes)) in img.pes.iter().zip(out) {
@@ -320,7 +314,13 @@ impl<'a> Machine<'a> {
             for p in 0..c.pixels {
                 for lane in 0..LANES {
                     let x = fp24::truncate(f32_at(src, p * c.pitch + block * LANES + lane));
+                    if x.is_infinite() {
+                        return Err(self.error(13, "no recording covers an infinite operand of a conversion"));
+                    }
                     let y = c.function.eval(x, 0.0);
+                    if !x.is_nan() && !y.is_finite() {
+                        return Err(self.error(13, "a conversion overflows"));
+                    }
                     let at = (block * c.pixels + p) * LANES + lane;
                     dst[at] = fp24::code(y) as u8;
                     mark(&mut lanes, at, !x.is_nan());
@@ -331,18 +331,38 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    fn alu(&mut self, op: &Alu) -> Result<()> {
+        let rhs = op.rhs.map(|a| self.fp24_operand(a, op.repeat)).transpose()?.unwrap_or_default();
+        let lhs = self.fp24_operand(op.src, op.count)?;
+        let unknown = lhs.iter().chain(&rhs).any(|x| x.is_nan());
+        let mut out = op.eval(&lhs, &rhs);
+        self.wrapped |= matches!(op.op, Op::Table(_)) && out.iter().any(|v| v.abs() == WRAPPED);
+        // A recorded RMSNorm ends in infinities. Products that overflow after a wrapped table explain them.
+        let product = self.wrapped && matches!(op.op, Op::Multiply);
+        if out.iter().any(|x| if x.is_nan() { !unknown } else { x.is_infinite() && !product }) {
+            return Err(self.error(13, "non-finite SRAM result"));
+        }
+        out.resize(out.len().next_multiple_of(16), 0.);
+        self.write_sram(op.dst, &out.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(), Kind::F32);
+        Ok(())
+    }
+
     /// FP32 values in SRAM, computed or fetched whole from the WEIGHT region, as the ALU reads them.
     fn fp24_operand(&self, addr: usize, count: usize) -> Result<Vec<f32>> {
+        if let Some(bytes) = self.sram.read(addr, 4 * count, Kind::F32) {
+            return Ok((0..count).map(|i| fp24::truncate(f32_at(bytes, i))).collect());
+        }
         let bytes = self
-            .sram
-            .read(addr, 4 * count, Kind::F32)
-            .or_else(|| {
-                let fetch = self.tiles.get(&addr)?;
-                let whole = fetch.bits == 8 && fetch.partial == 0 && fetch.len == 4 * count;
-                whole.then(|| self.sram.read(addr, 4 * count, Kind::Weight)).flatten()
-            })
+            .tiles
+            .get(&addr)
+            .filter(|f| f.bits == 8 && f.partial == 0 && f.len == 4 * count)
+            .and_then(|_| self.sram.read(addr, 4 * count, Kind::Weight))
             .ok_or_else(|| self.error(120, "uninitialized SRAM operand"))?;
-        Ok((0..count).map(|i| fp24::truncate(f32_at(bytes, i))).collect())
+        let values: Vec<f32> = (0..count).map(|i| fp24::truncate(f32_at(bytes, i))).collect();
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(self.error(120, "a constant operand is not finite"));
+        }
+        Ok(values)
     }
 
     fn vector(&mut self, v: &Vector) -> Result<()> {
@@ -361,12 +381,15 @@ impl<'a> Machine<'a> {
                 _ => fp24::truncate(f32_at(first, at)),
             };
             let unknown = a.is_nan() || second.as_ref().is_some_and(|b| b[at].is_nan());
+            if a.is_infinite() || second.as_ref().is_some_and(|b| b[at].is_infinite()) {
+                return Err(self.error(13, "no recording covers an infinite vector operand"));
+            }
             let y = match &second {
                 Some(b) => v.function.eval(fp24::mul(a, v.scales.0), fp24::mul(b[at], v.scales.1)),
                 None => v.function.eval(a, 0.0),
             };
             let y = if v.offset != 0.0 { fp24::add(y, v.offset) } else { y };
-            if !unknown && (y.is_nan() || (v.output_kind == Kind::F32 && !y.is_finite())) {
+            if !unknown && !y.is_finite() {
                 return Err(self.error(13, "vector arithmetic produced a non-finite result"));
             }
             if v.output_kind == Kind::I8 {
@@ -660,6 +683,7 @@ mod tests {
             weights: &[],
             tiles: BTreeMap::new(),
             prefix: std::array::from_fn(|_| vec![None; PREFIX_CHANNELS]),
+            wrapped: false,
             command: 0,
         }
     }
@@ -683,6 +707,82 @@ mod tests {
         m.write_sram(0, &values(), Kind::F32);
         m.convert(&Convert { pixels: 1, pitch: 64, source: 0, dest: OUT, function: Function::Affine(1.0, 0.0) }).unwrap();
         assert_eq!(m.sram.lanes[OUT / UNIT], without(5));
+    }
+
+    #[test]
+    fn infinite_operands_and_results_are_refused() {
+        let fill = |v: f32| [1.0, v].into_iter().chain([1.0; 62]).flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        let load = |first: f32, second: f32| {
+            let mut m = machine();
+            m.write_sram(0, &fill(first), Kind::F32);
+            m.write_sram(RESIDUAL, &fill(second), Kind::F32);
+            m
+        };
+        let convert = |scale| Convert { pixels: 1, pitch: 64, source: 0, dest: OUT, function: Function::Affine(scale, 0.0) };
+        load(3e38, 1.0).convert(&convert(1.0)).unwrap();
+        load(f32::INFINITY, 1.0).convert(&convert(1.0)).unwrap_err();
+        load(3e38, 1.0).convert(&convert(2.0)).unwrap_err();
+
+        for output_kind in [Kind::I8, Kind::F32] {
+            let add = Vector {
+                source: 0,
+                dest: OUT,
+                count: 64,
+                function: Function::Add,
+                second: Some(RESIDUAL),
+                scales: (1.0, 1.0),
+                input_kind: Kind::F32,
+                output_kind,
+                source_row: 0,
+                dest_row: 0,
+                offset: 0.0,
+            };
+            load(3e38, 1.0).vector(&add).unwrap();
+            for (a, b) in [(f32::INFINITY, 1.0), (1.0, f32::INFINITY), (3e38, 3e38)] {
+                load(a, b).vector(&add).unwrap_err();
+            }
+        }
+    }
+
+    #[test]
+    fn sram_products_overflow_only_after_a_wrapped_table() {
+        let alu = |op, rhs| Alu { src: 0, dst: OUT, count: 64, rhs, row: 1, repeat: 64, scale: 1.0, bias: 0.0, other: 1.0, op };
+        let load = |v: f32| {
+            let mut m = machine();
+            m.write_sram(0, &v.to_le_bytes().repeat(64), Kind::F32);
+            m
+        };
+        // breakpoints up to 1, and zeros outside
+        let mut table = dxcc_target::m1a_graph::Pwl::linear(0.0);
+        table.breaks = std::array::from_fn(|i| 2f32.powi(i as i32 - 14));
+        let table = || Op::Table(Function::Table(Box::new(table.clone())));
+
+        load(1e30).alu(&alu(Op::Multiply, Some(0))).unwrap_err();
+        for op in [Op::Affine, Op::Square, Op::Sum { width: 64 }, table()] {
+            let mut m = load(f32::INFINITY);
+            m.wrapped = true;
+            m.alu(&alu(op, None)).unwrap_err();
+        }
+
+        let mut m = load(3000.0);
+        m.alu(&alu(table(), None)).unwrap();
+        assert!(m.wrapped);
+        m.write_sram(0, &1e30f32.to_le_bytes().repeat(64), Kind::F32);
+        m.alu(&alu(Op::Multiply, Some(OUT))).unwrap();
+        assert_eq!(f32_at(m.sram(OUT, 256, Kind::F32, 0).unwrap(), 0), f32::INFINITY);
+        // no recording adds a wrapped zero to another table
+        load(3000.0).alu(&alu(table(), Some(0))).unwrap_err();
+    }
+
+    #[test]
+    fn constants_from_the_weights_are_finite() {
+        let fetch = Fetch { command: 0, word: 130, source: 0, dest: 0, len: 256, bits: 8, partial: 0 };
+        for (v, ok) in [(2.0f32, true), (f32::INFINITY, false), (f32::NAN, false)] {
+            let mut m = machine();
+            m.write_sram(0, &v.to_le_bytes().repeat(64), Kind::Weight);
+            m.tiles.insert(0, &fetch);
+            assert_eq!(m.fp24_operand(0, 64).is_ok(), ok, "{v}");
+        }
     }
 
     #[test]

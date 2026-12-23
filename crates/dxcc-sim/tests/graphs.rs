@@ -1162,6 +1162,32 @@ fn norm_graph(gamma: &[f32]) -> Dxnn {
     support::container(&g, &[1, gamma.len()], &[1, gamma.len()], "Gemm", &Profile::own())
 }
 
+/// A DX-M1 returned infinities of the opposite sign for mean squares of 3.3e7 and 3.3e9, and exact values up to 756.
+#[test]
+fn one_table_rmsnorm_overflows_above_its_range() {
+    let n = 1024;
+    let g = dxcc_target::m1a_graph::rmsnorm_with_options(&vec![1.0; n], 1e-6, true).unwrap();
+    let g = Graph::from_dxnn(&support::container(&g, &[1, n], &[1, n], "Gemm", &Profile::own())).unwrap();
+    // every value has the same magnitude, so its square is the mean square
+    let x = |rms: f32| (0..n).map(|i| if i % 3 == 0 { -rms } else { rms }).collect::<Vec<_>>();
+    for rms in [0.0058f32, 1.0, 27.5, 31.0] {
+        let gain = (rms * rms + 1e-6).sqrt().recip();
+        for (x, y) in x(rms).iter().zip(g.run(&x(rms)).unwrap()) {
+            assert!((y - x * gain).abs() < 1e-3, "{rms}: {x} gives {y}");
+        }
+    }
+    // 33 is an extrapolation: no card has run a mean square between 756 and 3.3e7
+    for rms in [33.0, 5724.0, 57_060.0] {
+        for (x, y) in x(rms).iter().zip(g.run(&x(rms)).unwrap()) {
+            assert_eq!(y, f32::INFINITY.copysign(-x), "{rms}: {x}");
+        }
+    }
+    // the product of zero and infinity has no recording
+    let mut zero = x(5724.0);
+    zero[7] = 0.0;
+    assert!(matches!(g.run(&zero), Err(Error::Command { word: 13, .. })));
+}
+
 #[test]
 fn rmsnorm_in_sram_follows_its_formula_over_all_input_ranges() {
     for width in [64, 128, 1024, 2560] {
