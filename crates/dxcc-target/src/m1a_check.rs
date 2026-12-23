@@ -12,7 +12,8 @@
 //!   SRAM or layout instruction. A PE with named banks must be active, and a linear tile
 //!   whose PE1 names no banks carries the idle-PE marker;
 //! - every SRAM address a descriptor uses lies inside the 18 banks, and the main load of a compute
-//!   command lands in a bank that it names for that PE or for PE0;
+//!   command lands in a bank that it names for that PE or for PE0. Elsewhere it has to be an operand
+//!   of the other PE or of the next command that computes, apart from everything this one uses;
 //! - every DRAM range (input and operand loads, stores, weight fetches, scale and bias loads) lies
 //!   inside its memory region;
 //! - a prefetch either loads from DRAM or copies inside SRAM; a copy's source and destination lie
@@ -412,6 +413,115 @@ impl Area {
     }
 }
 
+/// The operands that a PE reads: the blocks of each one for a command with a kernel (word 99), or only
+/// its bank without one.
+fn operands(c: &Command, off: usize) -> Vec<(u64, Option<Area>)> {
+    if c.get(120 + off) == NONE4 {
+        return Vec::new();
+    }
+    let kernel = c.high(99 + off) != 0;
+    let place = |bank: u8| SRAM_BASE + u64::from(bank) * u64::from(BANK_UNITS);
+    // blocks of 64 channels, `gap` units apart
+    let image = |bank: u8, word: usize, channels: u32, px: u64, gap: u32| {
+        let at = place(bank) + if kernel { u64::from(c.get(word + off)) } else { 0 };
+        let area = Area { at, blocks: channels.div_ceil(64).into(), stride: px.saturating_add(gap.into()), units: px };
+        (bank != 0x3F).then_some((at, kernel.then_some(area)))
+    };
+    let [own, matrix, _, other] = bank_bytes(c.get(120 + off));
+    let input = if own == 0x3F { bank_bytes(c.get(120))[0] } else { own };
+    let px = u64::from(c.low(97 + off)) * u64::from(c.high(98 + off));
+    let mut all = Vec::new();
+    all.extend(image(input, 103, c.high(97 + off), px, c.high(101 + off)));
+    all.extend(image(other, 106, c.low(94 + off), c.get(96 + off).into(), c.low(102 + off)));
+    if matrix != 0x3F && kernel && tensor_product(c) {
+        let units = (u64::from(c.high(97 + off)) * u64::from(c.low(94 + off))).div_ceil(64);
+        all.push((place(matrix), Some(Area { at: place(matrix), blocks: 1, stride: units, units })));
+    }
+    all
+}
+
+/// The product of two tensors: its matrix is an operand, not weights.
+fn tensor_product(c: &Command) -> bool {
+    c.get(13) == 0x80 || c.get(13) == 0x188 && c.get(1) != 0x2000_0800
+}
+
+/// What the DMA channels of a command write to SRAM, and what they read there.
+fn transfers(c: &Command) -> (Vec<Area>, Vec<Area>) {
+    let (mut written, mut read) = (Vec::new(), Vec::new());
+    for off in [0, 85] {
+        let w = |i: usize| c.get(i + off);
+        let (h, units) = (c.high(126 + off), c.low(126 + off));
+        written.push(Area::new(w(129), h & 0x3f, units, units));
+        written.push(Area::new(w(133), w(130) & 0xfff, c.high(131 + off), c.high(131 + off)));
+        let (h, copy) = (c.high(134 + off), c.high(134 + off) >> 8 == 0xD0);
+        written.push(Area::new(w(138), if copy { h & 0xff } else { h & 0x3fff }, w(137), c.low(134 + off)));
+        read.push(Area::new(w(143), c.high(139 + off) & 0x3fff, w(142).max(c.low(139 + off)), c.low(139 + off)));
+        // copies inside SRAM
+        read.push(Area::new(w(128), h_copy(w(128), c.high(126 + off) & 0x3f), w(127), units));
+        read.push(Area::new(w(132), h_copy(w(132), w(130) & 0xfff), c.low(131 + off), c.high(131 + off)));
+        read.push(Area::new(w(136), if copy { h & 0xff } else { 0 }, w(135), c.low(134 + off)));
+    }
+    written.retain(Area::valid);
+    read.retain(Area::valid);
+    (written, read)
+}
+
+/// The blocks of a copy whose source address lies in SRAM, or none.
+fn h_copy(source: u32, blocks: u32) -> u32 {
+    if u64::from(source) >= SRAM_BASE { blocks } else { 0 }
+}
+
+/// Why command `i` may not load `load` into a bank that it doesn't name for this PE. DX-COM does this
+/// for an operand of the other PE and for one of the next command that computes [R].
+fn early_load(cmds: &[Command], i: usize, load: &Area) -> Option<&'static str> {
+    let c = &cmds[i];
+    let brings = |(at, area): &(u64, Option<Area>)| {
+        let packed = |a: &Area| a.blocks == 1 || a.stride == a.units;
+        let same = |a: &Area| a == load || packed(a) && packed(load) && a.blocks * a.units == load.blocks * load.units;
+        *at == load.at && area.as_ref().is_none_or(same)
+    };
+    if !load.valid() {
+        return Some("and is invalid");
+    }
+    let here = operands(c, 85).iter().any(brings);
+    if c.high(99) == 0 && c.high(184) == 0 {
+        return Some("and doesn't show how much SRAM it uses itself");
+    }
+    if !here {
+        // the commands up to the one that uses the load leave it alone
+        let next = cmds[i + 1..].iter().position(|c| c.get(120) != NONE4 || c.get(205) != NONE4).map(|n| i + 1 + n);
+        let Some(next) = next.filter(|&n| [0, 85].into_iter().any(|off| operands(&cmds[n], off).iter().any(brings))) else {
+            return Some("and is no operand of the other PE or the next command");
+        };
+        let touched = cmds[i + 1..=next].iter().any(|c| {
+            let (written, read) = transfers(c);
+            written.iter().any(|a| !a.apart(load)) || c.get(120) == NONE4 && read.iter().any(|a| !a.apart(load))
+        });
+        if touched {
+            return Some("and another transfer takes its place");
+        }
+    }
+    // what this command reads and writes itself
+    let mut own: Vec<Area> = images(c);
+    if here {
+        own.retain(|a| a.at != load.at);
+    }
+    for off in [0, 85] {
+        let bank = u64::from(bank_bytes(c.get(120 + off))[1]);
+        let kernel = |shift: u32| u64::from(c.get(99 + off) >> shift & 31).max(1);
+        let units = u64::from(c.high(99 + off)) * kernel(6) * kernel(11) * u64::from(c.low(94 + off)).div_ceil(64);
+        if bank != 0x3F && units != 0 && !tensor_product(c) {
+            own.push(Area { at: SRAM_BASE + bank * u64::from(BANK_UNITS), blocks: 1, stride: units, units });
+        }
+        // the matrix of a product of two tensors, which images() leaves out
+        own.extend(operands(c, off).into_iter().filter_map(|(at, area)| area.filter(|_| !here || at != load.at)));
+        let len = c.high(131 + off);
+        own.push(Area::new(c.get(133 + off), c.get(130 + off) & 0xfff, len, len));
+    }
+    own.extend(transfers(c).1);
+    own.iter().any(|a| a.valid() && !a.apart(load)).then_some("over data that the command uses")
+}
+
 /// One DMA channel of a prefetch: the second operand's, the weights' or the main one.
 struct Channel {
     pe: usize,
@@ -489,8 +599,7 @@ impl PartialGroups {
             // weights that this command uses again; a product of two tensors has none
             let off = 85 * pe;
             let bank = u64::from(bank_bytes(c.get(120 + off))[1]);
-            let tensors = c.get(13) == 0x80 || c.get(13) == 0x188 && c.get(1) != 0x2000_0800;
-            if bank == 0x3F || c.get(130 + off) != 0 || tensors {
+            if bank == 0x3F || c.get(130 + off) != 0 || tensor_product(c) {
                 continue;
             }
             let start = bank * u64::from(BANK_UNITS);
@@ -517,42 +626,51 @@ impl PartialGroups {
     }
 }
 
+/// The result of PE0 (`off` 0) or PE1 (85). Word 116 holds its units. Words 113 and 114 give the length
+/// and pitch of INT8 blocks with gaps, or the pitch of FP32 rows, one per pixel.
+fn result(c: &Command, off: usize) -> Option<Area> {
+    let bank = bank_bytes(c.get(120 + off))[2];
+    let at = SRAM_BASE + u64::from(bank) * u64::from(BANK_UNITS) + u64::from(c.get(104 + off));
+    let (units, run, pitch) = (c.low(116 + off).max(1), c.low(113 + off), c.get(114 + off));
+    let row = c.low(94 + off) / 16;
+    let gaps = |len: u32| len > 0 && pitch > len && units.is_multiple_of(len);
+    let len = match c.get(113 + off) >> 28 {
+        4 if run == 4 && gaps(row) => row,
+        2 if (run != 4 || c.get(0) != CLS_LINEAR) && gaps(run) => run,
+        _ => units,
+    };
+    let stride = if len == units { units } else { pitch };
+    (bank != 0x3F).then(|| Area { at, blocks: (units / len).into(), stride: stride.into(), units: len.into() })
+}
+
 /// The images that a command with a kernel (word 99) reads and writes, block by block. Without one, an
 /// operand's size is not in one place, so it counts as a whole bank.
 fn images(c: &Command) -> Vec<Area> {
-    let place = |bank: u8, offset: u32| (u32::from(bank) * BANK_UNITS + SRAM_BASE as u32).wrapping_add(offset);
     let mut all = Vec::new();
     for off in [0, 85] {
         if c.get(120 + off) == NONE4 {
             continue;
         }
-        let w = |i: usize| c.get(i + off);
-        let [own, _, output, other] = bank_bytes(w(120));
+        let kernel = c.high(99 + off) != 0;
+        // blocks of 64 channels, `gap` units apart; an image without a size still takes its place
+        let image = |bank: u8, offset: usize, channels: u32, px: u64, gap: u32| {
+            let bank_units = u64::from(BANK_UNITS);
+            let (at, units) = (SRAM_BASE + u64::from(bank) * bank_units, px.max(1));
+            let stride = units.saturating_add(gap.into());
+            let area = if kernel {
+                Area { at: at + u64::from(c.get(offset + off)), blocks: channels.div_ceil(64).max(1).into(), stride, units }
+            } else {
+                Area { at, blocks: 1, stride: bank_units, units: bank_units }
+            };
+            (bank != 0x3F).then_some(area)
+        };
+        let [own, _, _, other] = bank_bytes(c.get(120 + off));
         // PE1 can read PE0's image from an offset of its own
         let input = if own == 0x3F { bank_bytes(c.get(120))[0] } else { own };
-        let kernel = c.high(99 + off) != 0;
-        if input != 0x3F {
-            let (blocks, px) = (c.high(97 + off).div_ceil(64), c.low(97 + off) * c.high(98 + off));
-            let whole = Area::new(place(input, 0), 1, BANK_UNITS, BANK_UNITS);
-            all.push(if kernel { Area::new(place(input, w(103)), blocks, px + c.high(101 + off), px) } else { whole });
-        }
-        if other != 0x3F {
-            let (blocks, px) = (c.low(94 + off).div_ceil(64), w(96));
-            let whole = Area::new(place(other, 0), 1, BANK_UNITS, BANK_UNITS);
-            all.push(if kernel { Area::new(place(other, w(106)), blocks, px + c.low(102 + off), px) } else { whole });
-        }
-        if output != 0x3F {
-            // word 116 holds the units of the result. Words 113 and 114 give the length and pitch of INT8
-            // blocks with gaps, or the pitch of FP32 rows, one per pixel.
-            let (at, units, run, pitch) = (place(output, w(104)), c.low(116 + off).max(1), c.low(113 + off), w(114));
-            let row = c.low(94 + off) / 16;
-            all.push(match (w(113) >> 28, run) {
-                (4, 4) if row > 0 && pitch > row && units.is_multiple_of(row) => Area::new(at, units / row, pitch, row),
-                (2, 5..) | (2, 1..=3) if pitch > run && units.is_multiple_of(run) => Area::new(at, units / run, pitch, run),
-                (2, 4) if c.get(0) == CLS_LINEAR_INT8 && pitch > run && units.is_multiple_of(run) => Area::new(at, units / run, pitch, run),
-                _ => Area::new(at, 1, units, units),
-            });
-        }
+        let px = u64::from(c.low(97 + off)) * u64::from(c.high(98 + off));
+        all.extend(image(input, 103, c.high(97 + off), px, c.high(101 + off)));
+        all.extend(image(other, 106, c.low(94 + off), c.get(96 + off).into(), c.low(102 + off)));
+        all.extend(result(c, off));
     }
     all
 }
@@ -652,7 +770,10 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             k.sram(&format!("PE{pe} load"), c.get(base + 4), extent(sram_stride).max(sram_stride));
             let bank = Checker::bank_of(c.get(base + 4));
             if compute && !named(banks).any(|b| b == bank) && !named(b0).any(|b| b == bank) {
-                k.fail(format!("PE{pe} load lands in bank {bank}, which the command does not name"));
+                let load = Area::new(c.get(base + 4), count as u32, sram_stride as u32, len as u32);
+                if let Some(issue) = early_load(cmds, i, &load) {
+                    k.fail(format!("PE{pe} load lands in bank {bank}, which the command does not name, {issue}"));
+                }
             }
         }
         // second load of a prefetch, or second operand of an elementwise command or quantizer, whose
@@ -680,6 +801,9 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
         }
         if compute {
             k.loads_apart(c);
+            for a in images(c) {
+                k.area("image", &a);
+            }
         }
         if compute && kernel && (c.get(126) != 0 || c.get(211) != 0) {
             k.two_operands(c, residual);
@@ -1281,6 +1405,16 @@ mod tests {
         let gap = [(97, 0x80_0010), (98, 0x10_0040), (101, 0x1000_0021)];
         assert_eq!(reach(&[&[&gap[..], &[(120, 0x3F05_0100)]].concat()]), bank_2);
         assert_eq!(reach(&[&[&gap[..], &[(120, 0x3F05_0100), (101, 0x2000_0021)]].concat()]), None);
+        // an input without a size still counts, an absurd one doesn't overflow, and none leaves the banks
+        assert_eq!(reach(&[&[(120, 0x3F03_0102), (97, 0xC00 << 16)]]), bank_2);
+        assert!(reach(&[&[(120, 0x0503_0100), (96, u32::MAX), (102, 0x41_0001)]]).is_none());
+        let r = Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+        let outside =
+            |words: &[(usize, u32)]| check(&[command(&[&base[..], words].concat())], &r).iter().any(|i| i.contains("image: SRAM"));
+        assert!(!outside(&[]));
+        assert!(outside(&[(104, 0x9000)]));
+        assert!(outside(&[(103, 0x9000)]));
+        assert!(outside(&[(120, 0x0503_0100), (96, u32::MAX), (102, 0x41_0001)]));
         // PE1 reads PE0's input from an offset of its own
         let shared = [(120, 0x3F03_0102), (97, 0x40_0010), (98, 0x10_0040), (103, 0x800), (182, 0x40_0010), (183, 0x10_0040)];
         let shared = [&shared[..], &[(184, 0xC00_0840), (205, 0x3F04_053F)]].concat();
@@ -1312,6 +1446,83 @@ mod tests {
         let bank_2 = bank_2.map(|s| s.replace("PE0", "PE1"));
         assert_eq!(reach(&[&idle]), None);
         assert_eq!(reach(&[&[&idle[..], &[(120, 0x3F02_0100)]].concat()]), bank_2);
+    }
+
+    #[test]
+    fn a_load_can_bring_an_operand_of_the_next_command() {
+        let r = Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+        let at = |bank: u32| SRAM_BASE as u32 + bank * BANK_UNITS;
+        // 192 x 9 x 32 pixels are three blocks of 0x120 units
+        let load = |bank: u32| [(134, 0xC003_0120), (135, 0x120), (136, 0x100), (137, 0x120), (138, at(bank))];
+        // input in bank 0, 0xD80 units of weights in banks 1 and 2, 0x900 units of results in banks 4 and 5
+        let base = [&kernel(0x1_0280, 192)[..], &[(116, 0x4_0900), (120, 0x3F04_0100)]].concat();
+        let run = |stream: &[&[(usize, u32)]]| {
+            let commands = stream.iter().enumerate().map(|(i, words)| {
+                let prefetch = words.first() == Some(&(0, CLS_PREFETCH));
+                let mut c = command(&if prefetch { [&IDLE[..], words].concat() } else { [&base[..], words].concat() });
+                c.set(2, i as u32);
+                c.seal();
+                c
+            });
+            let issues = check(&commands.collect::<Vec<_>>(), &r);
+            issues.into_iter().find_map(|s| s.split_once("does not name, ").map(|(_, why)| why.to_string()))
+        };
+        let refused = |stream: &[&[(usize, u32)]], why: &str| assert_eq!(run(stream).as_deref(), Some(why), "{stream:x?}");
+        let none = "and is no operand of the other PE or the next command";
+        let over = "over data that the command uses";
+        let next = |banks: u32| [(120, banks)];
+        // the input of the next command, or of PE1
+        assert_eq!(run(&[&load(6), &next(0x3F04_0106)]), None);
+        let pe1 = [(182, 192 << 16 | 9), (183, 0x20_0080), (184, 192 << 16 | 0x18C0), (205, 0x3F07_3F06)];
+        assert_eq!(run(&[&[&load(6)[..], &pe1].concat()]), None);
+        // nobody reads it: no user, a result there, weights there
+        refused(&[&load(6), &[]], none);
+        refused(&[&load(6), &next(0x3F06_0100)], none);
+        refused(&[&load(6), &next(0x3F04_0600)], none);
+        // another start or another size
+        refused(&[&[&load(6)[..], &[(138, at(6) + 0x40)]].concat(), &next(0x3F04_0106)], none);
+        refused(&[&[&load(6)[..], &[(134, 0xC004_0120)]].concat(), &next(0x3F04_0106)], none);
+        // over this command's weights, fetched here or before, its input, its result, or what it stores
+        refused(&[&load(2), &next(0x3F04_0102)], over);
+        let fetch = [(125, 0x41), (130, 0x4001), (131, 0xD80_0D80), (133, at(1))];
+        refused(&[&[&load(2)[..], &fetch].concat(), &next(0x3F04_0102)], over);
+        refused(&[&[&load(5)[..], &[(97, 192 << 16 | 0x18), (120, 0x3F07_0104), (116, 0x4_0100)]].concat(), &next(0x3F07_0105)], over);
+        refused(&[&load(5), &next(0x3F07_0105)], over);
+        refused(
+            &[&[&load(6)[..], &[(139, 0x4001_0010), (140, 0x10), (141, 0x300), (142, 0x10), (143, at(6))]].concat(), &next(0x3F04_0106)],
+            over,
+        );
+        // weights that an idle PE1 fetches for the next command
+        let idle = [(215, 0x4001), (216, 0x40_0040), (218, at(6) + 0x100)];
+        refused(&[&[&load(6)[..], &idle].concat(), &next(0x3F04_0106)], over);
+        // blocks at another pitch than the next command reads them
+        refused(&[&[&load(6)[..], &[(137, 0x800)]].concat(), &next(0x3F04_0806)], none);
+        let gap = [(101, 0x40_0021), (120, 0x3F04_0806)];
+        refused(&[&load(6), &gap], none);
+        assert_eq!(run(&[&[&load(6)[..], &[(137, 0x160)]].concat(), &gap]), None);
+        // over weights that are there already, while the command fetches others
+        let other = [(125, 0x41), (130, 0x4001), (131, 0x120_0120), (133, at(9))];
+        refused(&[&[&load(2)[..], &other].concat(), &next(0x3F04_0802)], over);
+        // over the matrix of this command's product of two tensors
+        let tensors = [(13, 0x80), (94, 0xC0_00C0), (97, 0x400_0001), (98, 0x1_00C0), (99, 0x400_0840)];
+        refused(&[&[&load(2)[..], &tensors].concat(), &next(0x3F04_0802)], over);
+        // a command without a kernel doesn't show how much it reads
+        let quantizer = [(0, CLS_INPUT_CONVERT), (1, 0x4040_2000), (13, 0x60_0088), (99, 0), (120, 0x3F04_3F00)];
+        let unknown = "and doesn't show how much SRAM it uses itself";
+        refused(&[&[&load(1)[..], &quantizer].concat(), &next(0x3F04_0801)], unknown);
+        // a prefetch or the next command itself loads there again
+        let again = [&[(0, CLS_PREFETCH)][..], &load(6)].concat();
+        refused(&[&load(6), &again, &next(0x3F04_0106)], "and another transfer takes its place");
+        let elsewhere = [&[(0, CLS_PREFETCH)][..], &load(8)].concat();
+        assert_eq!(run(&[&load(6), &elsewhere, &next(0x3F04_0106)]), None);
+        refused(&[&load(6), &[&load(6)[..], &next(0x3F04_0106)].concat()], "and another transfer takes its place");
+    }
+
+    #[test]
+    fn a_quantizer_result_can_have_gaps_between_blocks_of_four_pixels() {
+        let words = [(0, CLS_INPUT_CONVERT), (113, 0x2000_0004), (114, 0x800), (116, 8), (120, 0x3F02_3F00), (205, NONE4)];
+        let area = result(&command(&words), 0).unwrap();
+        assert_eq!((area.blocks, area.stride, area.units), (2, 0x800, 4));
     }
 
     #[test]
