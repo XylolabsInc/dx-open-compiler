@@ -173,7 +173,7 @@ impl ConvPlan {
 
     /// SRAM banks of a PE's weights. A partial last group counts as a whole one: where the
     /// difference reaches another bank, our reference compiles keep images out of that bank (8 layer
-    /// forms). A DX-M1 hung on a graph with images there; that this was the cause is not proven.
+    /// forms). With an image there, one test graph hung a DX-M1 and another returned wrong values.
     pub fn w_banks(&self, ch: usize) -> usize {
         banks(self.k_bytes() * lanes_of(ch))
     }

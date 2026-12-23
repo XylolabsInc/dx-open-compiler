@@ -324,6 +324,14 @@ fn an_fp32_layer_can_scale_without_biases() {
         cmd.set(word, value);
     }
     let partial = decoded(&mut cmd).unwrap();
+    // The card uses the room of a whole group. From the end of bank 1 it reaches bank 2, the result's.
+    let program =
+        |cmd: &Command| crate::Program::decode(&dxcc_command::encode(&mut [cmd.clone()], true), crate::InputKind::F32, 512, 512, 8192);
+    program(cmd.seal()).unwrap();
+    let mut wide = cmd.clone();
+    wide.set(133, BASE + 0x800 + 0x7e0);
+    let error = program(wide.seal()).unwrap_err().to_string();
+    assert!(error.contains("command 0, word 120: PE0 partial weight group reaches bank 2"), "{error}");
     let mut other = machine();
     other.weights = &weights;
     other.prefix[0].fill(Some((3.0, 100.0, 9)));

@@ -132,6 +132,12 @@ impl Program {
         if count.is_some_and(|n| n != commands.len()) {
             return Err(Error::Format("rmap length disagrees with the declared command count".into()));
         }
+        let mut groups = dxcc_target::m1a_check::PartialGroups::default();
+        for (command, cmd) in commands.iter().enumerate() {
+            if let Some(reason) = groups.check(cmd) {
+                return Err(Error::Command { command, word: 120, reason });
+            }
+        }
         let mut steps =
             commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, commands.get(i + 1), limits)).collect::<Result<Vec<_>>>()?;
         decode::check_softmax(&steps, &commands)?;

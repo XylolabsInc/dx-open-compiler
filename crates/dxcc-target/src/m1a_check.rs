@@ -378,6 +378,23 @@ impl Area {
         self.blocks > 0 && self.units > 0 && self.stride >= self.units
     }
 
+    /// The SRAM banks that the blocks touch, one bit each.
+    fn banks(&self) -> u32 {
+        let Some(at) = self.at.checked_sub(SRAM_BASE).filter(|_| self.blocks > 0 && self.units > 0) else { return 0 };
+        let bank = u64::from(BANK_UNITS);
+        let end = SRAM_BANKS as u64 * bank;
+        // blocks at most a bank apart leave no bank out
+        let (n, step, len) = if self.stride <= bank {
+            (1, bank, (self.blocks - 1) * self.stride + self.units)
+        } else {
+            (self.blocks, self.stride, self.units)
+        };
+        (0..n).map(|i| at + i * step).take_while(|&from| from < end).fold(0, |all, from| {
+            let last = (from + len - 1).min(end - 1) / bank;
+            (from / bank..=last).fold(all, |all, b| all | 1 << b)
+        })
+    }
+
     /// Whether two valid areas share no unit.
     fn apart(&self, other: &Self) -> bool {
         let (mut i, mut j) = (0, 0);
@@ -434,6 +451,112 @@ fn channels(c: &Command, pe: usize) -> impl Iterator<Item = Channel> {
     [second, weights, main].into_iter().flatten()
 }
 
+/// Finds images in the SRAM that a partial weight group takes from them. Such a group has fewer than
+/// 64 channels (their number / 16 in bits 11 to 13 of word 125 or 210), but the DX-M1 uses the room of
+/// a whole one [R]: with an image of the same command there, one graph hung the card and another
+/// returned wrong values without an error. Recorded graphs with other weights in the room, or with
+/// data that an earlier command left there for a later one, returned the right values.
+#[derive(Default)]
+pub struct PartialGroups {
+    /// SRAM units of fetched weights whose last group is partial: start, end, end of a whole group.
+    held: Vec<(u64, u64, u64)>,
+}
+
+impl PartialGroups {
+    /// Look at the next command of a stream.
+    pub fn check(&mut self, c: &Command) -> Option<String> {
+        let unit = |addr: u32| u64::from(addr).checked_sub(SRAM_BASE);
+        let kernel = |off: usize, shift: u32| u64::from(c.get(99 + off) >> shift & 31).max(1);
+        let group = |off: usize| u64::from(c.high(99 + off)) * kernel(off, 6) * kernel(off, 11);
+        let mut used = Vec::new();
+        for pe in [0, 1] {
+            let off = 85 * pe;
+            let len = u64::from(c.get(130 + off) & 0xfff) * u64::from(c.high(131 + off));
+            let (Some(at), false) = (unit(c.get(133 + off)), len == 0 || unit(c.get(132 + off)).is_some()) else { continue };
+            self.held.retain(|&(a, b, _)| at + len <= a || b <= at);
+            if at + len > SRAM_BANKS as u64 * u64::from(BANK_UNITS) {
+                continue; // refused elsewhere
+            }
+            // fetched alone, a group of n x 16 channels grows by 4 / n
+            if let Some(alone) = (len * 4).checked_div(u64::from(c.get(125 + off) >> 11 & 7)) {
+                // an idle PE1 has no kernel words; what it fetches for the next tile is the partial group alone
+                let whole = if group(off) == 0 { alone } else { len.next_multiple_of(group(off)) };
+                self.held.push((at, at + len, at + whole));
+                used.push((pe, (at, at + len, at + whole)));
+            }
+        }
+        for pe in [0, 1] {
+            // weights that this command uses again; a product of two tensors has none
+            let off = 85 * pe;
+            let bank = u64::from(bank_bytes(c.get(120 + off))[1]);
+            let tensors = c.get(13) == 0x80 || c.get(13) == 0x188 && c.get(1) != 0x2000_0800;
+            if bank == 0x3F || c.get(130 + off) != 0 || tensors {
+                continue;
+            }
+            let start = bank * u64::from(BANK_UNITS);
+            let end = start + group(off) * u64::from(c.low(94 + off)).div_ceil(64);
+            used.extend(self.held.iter().filter(|&&(a, b, _)| a < end && start < b).map(|&held| (pe, held)));
+        }
+        if used.is_empty() {
+            return None;
+        }
+        let images = images(c).iter().fold(0, |all, a| all | a.banks());
+        let moved = [0, 85].into_iter().flat_map(|off| {
+            [(126, 0x3f, 0, 129), (134, 0x3fff, 137, 138), (139, 0x3fff, 142, 143)].map(|(word, count, stride, sram)| {
+                let units = c.low(word + off);
+                let stride = if stride == 0 { units } else { c.get(stride + off) };
+                Area::new(c.get(sram + off), c.high(word + off) & count, stride, units).banks()
+            })
+        });
+        let moved = moved.fold(0, |all, banks| all | banks);
+        used.into_iter().filter(|(_, (_, end, whole))| whole > end).find_map(|(pe, (_, end, whole))| {
+            let room = Area { at: SRAM_BASE + end, blocks: 1, stride: whole - end, units: whole - end }.banks();
+            let (hit, what) = if room & images != 0 { (room & images, "holds an image") } else { (room & moved, "a load or store uses") };
+            (hit != 0).then(|| format!("PE{pe} partial weight group reaches bank {}, which {what}", hit.trailing_zeros()))
+        })
+    }
+}
+
+/// The images that a command with a kernel (word 99) reads and writes, block by block. Without one, an
+/// operand's size is not in one place, so it counts as a whole bank.
+fn images(c: &Command) -> Vec<Area> {
+    let place = |bank: u8, offset: u32| (u32::from(bank) * BANK_UNITS + SRAM_BASE as u32).wrapping_add(offset);
+    let mut all = Vec::new();
+    for off in [0, 85] {
+        if c.get(120 + off) == NONE4 {
+            continue;
+        }
+        let w = |i: usize| c.get(i + off);
+        let [own, _, output, other] = bank_bytes(w(120));
+        // PE1 can read PE0's image from an offset of its own
+        let input = if own == 0x3F { bank_bytes(c.get(120))[0] } else { own };
+        let kernel = c.high(99 + off) != 0;
+        if input != 0x3F {
+            let (blocks, px) = (c.high(97 + off).div_ceil(64), c.low(97 + off) * c.high(98 + off));
+            let whole = Area::new(place(input, 0), 1, BANK_UNITS, BANK_UNITS);
+            all.push(if kernel { Area::new(place(input, w(103)), blocks, px + c.high(101 + off), px) } else { whole });
+        }
+        if other != 0x3F {
+            let (blocks, px) = (c.low(94 + off).div_ceil(64), w(96));
+            let whole = Area::new(place(other, 0), 1, BANK_UNITS, BANK_UNITS);
+            all.push(if kernel { Area::new(place(other, w(106)), blocks, px + c.low(102 + off), px) } else { whole });
+        }
+        if output != 0x3F {
+            // word 116 holds the units of the result. Words 113 and 114 give the length and pitch of INT8
+            // blocks with gaps, or the pitch of FP32 rows, one per pixel.
+            let (at, units, run, pitch) = (place(output, w(104)), c.low(116 + off).max(1), c.low(113 + off), w(114));
+            let row = c.low(94 + off) / 16;
+            all.push(match (w(113) >> 28, run) {
+                (4, 4) if row > 0 && pitch > row && units.is_multiple_of(row) => Area::new(at, units / row, pitch, row),
+                (2, 5..) | (2, 1..=3) if pitch > run && units.is_multiple_of(run) => Area::new(at, units / run, pitch, run),
+                (2, 4) if c.get(0) == CLS_LINEAR_INT8 && pitch > run && units.is_multiple_of(run) => Area::new(at, units / run, pitch, run),
+                _ => Area::new(at, 1, units, units),
+            });
+        }
+    }
+    all
+}
+
 /// Every rule above that `cmds` breaks, one line per problem (empty when the stream passes).
 pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
     let mut k = Checker { r, issues: Vec::new(), i: 0 };
@@ -442,6 +565,7 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
     }
     // (layer, scale units, first scale unit) of the layer whose scales were loaded last
     let mut scales: Option<(u32, u64, u64)> = None;
+    let mut groups = PartialGroups::default();
     for (i, c) in cmds.iter().enumerate() {
         k.i = i;
         let cls = c.get(0);
@@ -571,6 +695,9 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             k.dram(&format!("PE{pe} store"), Region::Output, c.get(base + 2), extent);
             k.sram(&format!("PE{pe} store"), c.get(base + 4), count * seg);
         }
+        if let Some(issue) = groups.check(c) {
+            k.fail(issue);
+        }
         // weight fetches: length in the high half of the second word; the width in the PE's
         // control word, with the tile shape (outputs, input rows) at 94 / 99 (PE1 85 words on)
         for (base, pe) in [(130, 0), (215, 1)] {
@@ -586,21 +713,6 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             k.dram(&format!("PE{pe} weight fetch"), Region::Weight, c.get(base + 2), count.saturating_sub(1) * stride + seg);
             k.sram(&format!("PE{pe} weight fetch"), c.get(base + 3), len);
             let off = 85 * pe;
-            // a partial group (its channels / 16 in the control word) counts as 64 channels; the fetch
-            // may hold whole groups in front of it
-            let kernel = |shift: u32| u64::from(c.get(99 + off) >> shift & 31).max(1);
-            let group = u64::from(c.high(99 + off)) * kernel(6) * kernel(11);
-            if c.get(125 + off) >> 11 & 7 != 0 && len > 0 && group > 0 {
-                let from = c.get(base + 3);
-                let last = |units: u64| Checker::bank_of(from + units as u32 - 1);
-                let extra = last(len) + 1..=last(len.next_multiple_of(group));
-                let (p0, p1) = (bank_bytes(b0), bank_bytes(b1));
-                // every bank byte but the weights'
-                let images = [p0[0], p0[2], p0[3], p1[0], p1[2], p1[3]];
-                if let Some(b) = images.into_iter().map(u64::from).find(|b| *b != 0x3F && extra.contains(b)) {
-                    k.fail(format!("PE{pe} partial weight group reaches bank {b}, which holds an image"));
-                }
-            }
             let field = width_field(c.get(125 + off));
             if field != 0 && width(c.get(125 + off)).is_none() {
                 k.fail(format!("PE{pe} weight width field {field} (2, 4, 5, 6, 7 or 8 bits)"));
@@ -1129,6 +1241,77 @@ mod tests {
                 (201, 4, "PE1 names banks"),
             ],
         );
+    }
+
+    #[test]
+    fn a_partial_weight_group_counts_real_addresses_reuse_and_transfers() {
+        // K = 3072 with 32 channels: 0x600 units in bank 1; a whole group has 0xC00 and reaches bank 2
+        let base = [
+            (0, CLS_LINEAR),
+            (13, 0x1_0280),
+            (94, 0x40_0040),
+            (97, 0xC00 << 16 | 1),
+            (98, 0x1_0040),
+            (99, 0xC00 << 16 | 0x840),
+            (120, 0x3F03_0100),
+            (125, 0x1041),
+            (130, 0x4001),
+            (131, 0x600_0600),
+            (133, 0x400_0800),
+            (205, NONE4),
+        ];
+        let reach = |stream: &[&[(usize, u32)]]| {
+            let mut groups = PartialGroups::default();
+            stream.iter().filter_map(|words| groups.check(&command(&[&base[..], words].concat()))).last()
+        };
+        assert_eq!(reach(&[&[]]), None);
+        let bank_2 = Some("PE0 partial weight group reaches bank 2, which holds an image".to_string());
+        // the result or the input there, by its bank or by an offset
+        assert_eq!(reach(&[&[(120, 0x3F02_0100)]]), bank_2);
+        assert_eq!(reach(&[&[(120, 0x3F00_0104), (104, 0x1000)]]), bank_2);
+        assert_eq!(reach(&[&[(120, 0x3F03_0100), (103, 0x1000)]]), bank_2);
+        assert_eq!(reach(&[&[(120, 0x3F02_0100), (104, 0x800)]]), None);
+        // a result behind the weights in bank 1, and 16 rows of 4 units, 0x80 apart, that run into the room
+        let bank_1 = Some("PE0 partial weight group reaches bank 1, which holds an image".to_string());
+        assert_eq!(reach(&[&[(120, 0x3F01_0100), (104, 0x600), (116, 4)]]), bank_1);
+        let rows = [(120, 0x3F00_0104), (96, 0x10), (113, 0x4000_0004), (114, 0x80), (116, 0x4_0040)];
+        assert_eq!(reach(&[&rows]), None);
+        assert_eq!(reach(&[&[&rows[..], &[(104, 0x700)]].concat()]), bank_1);
+        // the second block of an input with a gap between its blocks
+        let gap = [(97, 0x80_0010), (98, 0x10_0040), (101, 0x1000_0021)];
+        assert_eq!(reach(&[&[&gap[..], &[(120, 0x3F05_0100)]].concat()]), bank_2);
+        assert_eq!(reach(&[&[&gap[..], &[(120, 0x3F05_0100), (101, 0x2000_0021)]].concat()]), None);
+        // PE1 reads PE0's input from an offset of its own
+        let shared = [(120, 0x3F03_0102), (97, 0x40_0010), (98, 0x10_0040), (103, 0x800), (182, 0x40_0010), (183, 0x10_0040)];
+        let shared = [&shared[..], &[(184, 0xC00_0840), (205, 0x3F04_053F)]].concat();
+        assert_eq!(reach(&[&[&shared[..], &[(188, 0x800)]].concat()]), None);
+        assert_eq!(reach(&[&shared]), bank_2);
+        // a load, a store, an operand of PE1
+        let moved = Some("PE0 partial weight group reaches bank 2, which a load or store uses".to_string());
+        let beside = Some("PE0 partial weight group reaches bank 1, which a load or store uses".to_string());
+        assert_eq!(reach(&[&[(134, 0xC002_0010), (137, 0x800), (138, 0x400_0010)]]), beside);
+        assert_eq!(reach(&[&[(134, 0xC002_0010), (137, 0x1000), (138, 0x400_0010)]]), moved);
+        assert_eq!(reach(&[&[(134, 0xC002_0010), (137, 0x2000), (138, 0x400_0010)]]), None);
+        assert_eq!(reach(&[&[(211, 0x301_0010), (214, 0x400_1000)]]), moved);
+        assert_eq!(reach(&[&[(139, 0x4001_0004), (142, 4), (143, 0x400_1000)]]), moved);
+        assert_eq!(reach(&[&[(205, 0x3F05_3F02)]]), bank_2);
+        // a later command uses the weights again and doesn't name the group as partial
+        let again = [(125, 1), (130, 0), (131, 0), (133, 0)];
+        assert_eq!(reach(&[&[], &again]), None);
+        assert_eq!(reach(&[&[], &[&again[..], &[(120, 0x3F02_0100)]].concat()]), bank_2);
+        // INT8 weights with one scale for the layer; a product of two tensors has no weights to use again
+        let affine = |op: u32, mode: u32| [&again[..], &[(0, CLS_LINEAR_INT8), (1, mode), (13, op), (120, 0x3F02_0100)]].concat();
+        assert_eq!(reach(&[&[], &affine(0x1088, 0x2000_0800)]), bank_2);
+        assert_eq!(reach(&[&[], &affine(0x188, 0x2000_0800)]), bank_2);
+        assert_eq!(reach(&[&[], &affine(0x188, 0x2000_0200)]), None);
+        // other weights replaced them before
+        let full = [(125, 0x41), (131, 0x400_0400), (133, 0x400_0800)];
+        assert_eq!(reach(&[&[], &full, &[&again[..], &[(120, 0x3F02_0100)]].concat()]), None);
+        // an idle PE1 fetches the group for the next command
+        let idle = [(125, 1), (130, 0), (210, 0x1040), (215, 0x4001), (216, 0x20_0020), (218, 0x400_0FE0)];
+        let bank_2 = bank_2.map(|s| s.replace("PE0", "PE1"));
+        assert_eq!(reach(&[&idle]), None);
+        assert_eq!(reach(&[&[&idle[..], &[(120, 0x3F02_0100)]].concat()]), bank_2);
     }
 
     #[test]
