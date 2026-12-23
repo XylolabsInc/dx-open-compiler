@@ -67,7 +67,8 @@ impl ApproximateLatency {
 impl Graph {
     pub fn work(&self) -> Work {
         let input_bytes = self.inputs.iter().map(|io| io.size).sum();
-        let mut work = Work { input_bytes, output_bytes: self.output.size, host_bytes: input_bytes + self.output.size, ..Work::default() };
+        let output_bytes = self.outputs.iter().map(|io| io.size).sum();
+        let mut work = Work { input_bytes, output_bytes, host_bytes: input_bytes + output_bytes, ..Work::default() };
         for step in &self.steps {
             work.commands += 1;
             work.device_tensor_bytes += step.loads.iter().chain(&step.stores).map(|t| t.total()).sum::<usize>();

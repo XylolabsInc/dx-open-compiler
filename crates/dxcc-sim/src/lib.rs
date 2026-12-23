@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-//! Execute an M1A_4K command stream on the host with one logical FP32 output.
+//! Execute an M1A_4K command stream on the host.
 //! The graph is decoded once. Each run starts with fresh DRAM and SRAM state.
 
 #![forbid(unsafe_code)]
@@ -42,11 +42,11 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A checked DXNN graph with named inputs and one logical FP32 output.
+/// A checked DXNN graph with named inputs and outputs.
 pub struct Graph {
     name: String,
     inputs: Vec<Io>,
-    output: Io,
+    outputs: Vec<Io>,
     input_bytes: usize,
     output_bytes: usize,
     weights: Vec<u8>,
@@ -97,19 +97,32 @@ impl Graph {
         if commands.is_empty() || m.commands != commands.len() {
             return Err(Error::Format("rmap length disagrees with the declared command count or is empty".into()));
         }
-        let limits = Limits { input: m.input_bytes, input_kind: m.inputs[0].kind, output: m.output_bytes, weights: m.weight.len() };
+        let input = &m.inputs[0];
+        let limits = Limits {
+            input: m.input_bytes,
+            input_kind: input.kind,
+            padded_rgb_width: (input.kind == Kind::U8 && input.size != input.elements()).then(|| input.shape[2]),
+            output: m.output_bytes,
+            weights: m.weight.len(),
+        };
         let mut steps =
             commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, commands.get(i + 1), limits)).collect::<Result<Vec<_>>>()?;
+        decode::check_softmax(&steps, &commands)?;
+        decode::check_transpose_stores(&steps, &commands)?;
+        decode::check_shifted_mac_tiles(&steps, &commands)?;
         for i in 1..steps.len() {
             let (previous, next) = steps.split_at_mut(i);
             if commands[i - 1].high(2) == commands[i].high(2) {
                 previous[i - 1].bind_split_prefetch(&next[0])?;
+                if commands.get(i + 1).is_some_and(|c| c.high(2) == commands[i].high(2)) {
+                    previous[i - 1].bind_int8_view(&next[0], next.get(1));
+                }
             }
         }
         Ok(Self {
             name: m.graph,
             inputs: m.inputs,
-            output: m.output,
+            outputs: m.outputs,
             input_bytes: m.input_bytes,
             output_bytes: m.output_bytes,
             weights: m.weight.to_vec(),
@@ -142,8 +155,9 @@ impl Graph {
         &self.inputs[0].shape
     }
 
+    /// Shape of the first output in rmap metadata order.
     pub fn output_shape(&self) -> &[usize] {
-        &self.output.shape
+        &self.outputs[0].shape
     }
 
     /// Name of the first input in the graph's metadata.
@@ -156,8 +170,14 @@ impl Graph {
         self.inputs.iter().map(|io| (io.name.as_str(), io.shape.as_slice()))
     }
 
+    /// Name of the first output in rmap metadata order.
     pub fn output_name(&self) -> &str {
-        &self.output.name
+        &self.outputs[0].name
+    }
+
+    /// Output names and logical shapes in rmap metadata order.
+    pub fn outputs(&self) -> impl ExactSizeIterator<Item = (&str, &[usize])> {
+        self.outputs.iter().map(|io| (io.name.as_str(), io.shape.as_slice()))
     }
 
     pub fn coverage(&self) -> Coverage {
@@ -185,16 +205,25 @@ impl Graph {
         Error::Input(format!("{reason} (expected input names {names:?})"))
     }
 
+    fn require_single_output(&self) -> Result<()> {
+        if self.outputs.len() != 1 {
+            let names: Vec<_> = self.outputs().map(|(name, _)| name).collect();
+            return Err(Error::Input(format!("this graph returns outputs {names:?} (Graph::run_named_outputs_bytes_in)")));
+        }
+        Ok(())
+    }
+
     /// Run one FP32 frame in logical shape order for a single-input graph.
     pub fn run(&self, input: &[f32]) -> Result<Vec<f32>> {
         let io = self.single_input()?;
+        self.require_single_output()?;
         if io.kind == Kind::I8 {
             return Err(Error::Input("FORMATTED INT8 input takes INT8 codes (Graph::run_bytes)".into()));
         }
         if io.kind == Kind::U8 {
             return Err(Error::Input("a UINT8 image input takes bytes (Graph::run_bytes)".into()));
         }
-        self.execute([io.encode_f32(input)?])
+        Ok(self.execute([io.encode_f32(input)?])?.remove(0))
     }
 
     /// True if the graph takes INT8 codes, whose byte order [`InputOrder`] describes.
@@ -211,7 +240,8 @@ impl Graph {
     /// As [`Self::run_bytes`], with INT8 frames in the given byte order.
     pub fn run_bytes_in(&self, input: &[u8], frames: usize, order: InputOrder) -> Result<Vec<u8>> {
         self.single_input()?;
-        self.run_ordered_bytes(&[input], frames, order)
+        self.require_single_output()?;
+        Ok(self.run_ordered_bytes(&[input], frames, order)?.remove(0))
     }
 
     /// Run frames supplied by input name. Each buffer holds the same number of logical frames.
@@ -221,6 +251,17 @@ impl Graph {
 
     /// As [`Self::run_named_bytes`], with INT8 frames in the given byte order.
     pub fn run_named_bytes_in(&self, inputs: &[(&str, &[u8])], frames: usize, order: InputOrder) -> Result<Vec<u8>> {
+        self.require_single_output()?;
+        Ok(self.run_ordered_bytes(&self.order_inputs(inputs)?, frames, order)?.remove(0))
+    }
+
+    /// Run frames by input name and return each output buffer by name.
+    pub fn run_named_outputs_bytes_in(&self, inputs: &[(&str, &[u8])], frames: usize, order: InputOrder) -> Result<Vec<(&str, Vec<u8>)>> {
+        let buffers = self.run_ordered_bytes(&self.order_inputs(inputs)?, frames, order)?;
+        Ok(self.outputs().map(|(name, _)| name).zip(buffers).collect())
+    }
+
+    fn order_inputs<'a>(&self, inputs: &[(&str, &'a [u8])]) -> Result<Vec<&'a [u8]>> {
         let mut supplied = BTreeMap::new();
         for &(name, bytes) in inputs {
             if supplied.insert(name, bytes).is_some() {
@@ -235,10 +276,10 @@ impl Graph {
         if let Some((name, _)) = supplied.first_key_value() {
             return Err(self.input_name_error(format_args!("unknown input {name:?}")));
         }
-        self.run_ordered_bytes(&ordered, frames, order)
+        Ok(ordered)
     }
 
-    fn run_ordered_bytes(&self, inputs: &[&[u8]], frames: usize, order: InputOrder) -> Result<Vec<u8>> {
+    fn run_ordered_bytes(&self, inputs: &[&[u8]], frames: usize, order: InputOrder) -> Result<Vec<Vec<u8>>> {
         let sizes = self
             .inputs
             .iter()
@@ -270,7 +311,7 @@ impl Graph {
                 Ok(size)
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut output = Vec::new();
+        let mut outputs = vec![Vec::new(); self.outputs.len()];
         for index in 0..frames {
             let encoded = self
                 .inputs
@@ -280,6 +321,13 @@ impl Graph {
                     let frame = &bytes[index * size..(index + 1) * size];
                     match (io.kind, order) {
                         (Kind::I8, InputOrder::Logical) => Ok(Cow::Owned(io.block(frame))),
+                        (Kind::U8, _) if io.size != size => {
+                            let mut image = vec![0; io.size];
+                            for (to, from) in image.chunks_exact_mut(io.row).zip(frame.chunks_exact(io.shape[2] * 3)) {
+                                to[..from.len()].copy_from_slice(from);
+                            }
+                            Ok(Cow::Owned(image))
+                        }
                         (Kind::I8 | Kind::U8, _) => Ok(Cow::Borrowed(frame)),
                         _ => {
                             let values: Vec<_> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
@@ -288,16 +336,77 @@ impl Graph {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let values = self.execute(encoded)?;
-            output.extend(values.into_iter().flat_map(f32::to_le_bytes));
+            for (output, values) in outputs.iter_mut().zip(self.execute(encoded)?) {
+                output.extend(values.into_iter().flat_map(f32::to_le_bytes));
+            }
         }
-        Ok(output)
+        Ok(outputs)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_outputs_keep_their_offsets_and_frame_order() {
+        use decode::{Compute, Region, Transfer};
+
+        let io = |name: &str, channels, size, offset| Io {
+            name: name.into(),
+            shape: vec![1, channels],
+            channels,
+            pixels: 1,
+            row: size / 4,
+            size,
+            offset,
+            transposed: false,
+            kind: Kind::F32,
+        };
+        let transfer = |word, region, dram, sram, bytes| Transfer {
+            word,
+            region,
+            dram,
+            sram,
+            bytes,
+            stride: bytes,
+            sram_stride: bytes,
+            count: 1,
+            kind: Some(Kind::F32),
+            padding: 0,
+        };
+        let step = |index, loads, stores| Step {
+            index,
+            kind: "copy",
+            loads,
+            stores,
+            fields: vec![],
+            fetches: vec![],
+            prefixes: vec![],
+            compute: Compute::None,
+        };
+        let mut graph = Graph {
+            name: "split".into(),
+            inputs: vec![io("in", 32, 128, 0)],
+            outputs: vec![io("last", 2, 64, 128), io("first", 3, 64, 0)],
+            input_bytes: 128,
+            output_bytes: 192,
+            weights: vec![],
+            steps: vec![
+                step(0, vec![transfer(134, Region::Input, 0, 0, 128)], vec![]),
+                step(1, vec![], vec![transfer(139, Region::Output, 128, 64, 64), transfer(224, Region::Output, 0, 0, 64)]),
+            ],
+        };
+        let frame = |values: &[f32]| values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let input = frame(&(0..64).map(|v| v as f32).collect::<Vec<_>>());
+        let actual = graph.run_named_outputs_bytes_in(&[("in", &input)], 2, InputOrder::Logical).unwrap();
+        assert_eq!(actual, [("last", frame(&[16., 17., 48., 49.])), ("first", frame(&[0., 1., 2., 32., 33., 34.]))]);
+        assert_eq!(graph.work().output_bytes, 128);
+        assert!(graph.run_bytes(&input, 2).unwrap_err().to_string().contains("[\"last\", \"first\"]"));
+        graph.steps[1].stores.pop();
+        let error = graph.run_named_outputs_bytes_in(&[("in", &input)], 2, InputOrder::Logical).unwrap_err();
+        assert!(error.to_string().contains("output \"first\" is not fully written"), "{error}");
+    }
 
     #[test]
     fn int8_size_errors_name_the_byte_order() {
@@ -315,7 +424,7 @@ mod tests {
         let graph = Graph {
             name: "int8".into(),
             inputs: vec![tensor("x", Kind::I8, 64)],
-            output: tensor("y", Kind::F32, 256),
+            outputs: vec![tensor("y", Kind::F32, 256)],
             input_bytes: 64,
             output_bytes: 256,
             weights: Vec::new(),

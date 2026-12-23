@@ -3,9 +3,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::{fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use dxcc_sim::{Graph, InputOrder, golden, latency::Calibration};
 
@@ -57,6 +61,22 @@ fn named_files(input: &str) -> Result<Vec<(&str, &str)>> {
         .collect()
 }
 
+fn output_paths<'a>(names: &[&str], output: &'a Path) -> Result<Vec<&'a Path>> {
+    if names.len() == 1 {
+        return Ok(vec![output]);
+    }
+    let output = output.to_str().context("expected UTF-8 name=path output pairs")?;
+    let mut by_name = BTreeMap::new();
+    let mut paths = BTreeSet::new();
+    for (name, file) in named_files(output).map_err(|err| anyhow::anyhow!("{err} (expected {names:?})"))? {
+        let path = Path::new(file);
+        ensure!(names.contains(&name), "unknown output {name:?} (expected {names:?})");
+        ensure!(by_name.insert(name, path).is_none(), "output {name:?} supplied twice");
+        ensure!(paths.insert(path), "output file {file:?} supplied twice");
+    }
+    names.iter().map(|name| by_name.get(name).copied().with_context(|| format!("missing output {name:?} (expected {names:?})"))).collect()
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run concatenated FP32, INT8 or UINT8 image frames
@@ -64,6 +84,7 @@ enum Command {
         graph: PathBuf,
         /// Input file, or comma-separated name=path pairs for a graph with multiple inputs
         input: PathBuf,
+        /// Output file, or comma-separated name=path pairs for a graph with multiple outputs
         output: PathBuf,
         #[arg(long, default_value_t = 1)]
         frames: usize,
@@ -82,6 +103,9 @@ enum Command {
         graph: PathBuf,
         #[arg(long)]
         golden: PathBuf,
+        /// Read recorded input frames from this directory
+        #[arg(long)]
+        inputs: Option<PathBuf>,
         /// Byte order of an INT8 input [default: logical]
         #[arg(long, value_enum)]
         input_order: Option<Order>,
@@ -121,23 +145,29 @@ fn main() -> Result<()> {
                 graph.bind_weights(&region[at..at + len])?;
             }
             let order = input_order(&graph, *order);
-            let result = if graph.inputs().len() == 1 {
-                let raw = fs::read(input).with_context(|| format!("read {}", input.display()))?;
-                graph.run_bytes_in(&raw, *frames, order)?
+            let names = graph.outputs().map(|(name, _)| name).collect::<Vec<_>>();
+            let paths = output_paths(&names, output)?;
+            let files = if graph.inputs().len() == 1 {
+                vec![(graph.input_name(), input.as_path())]
             } else {
                 let input = input.to_str().context("expected UTF-8 name=path input pairs")?;
-                let files = named_files(input)?;
-                let raw =
-                    files.iter().map(|&(_, path)| fs::read(path).with_context(|| format!("read {path}"))).collect::<Result<Vec<_>>>()?;
-                let named: Vec<_> = files.iter().zip(&raw).map(|(&(name, _), bytes)| (name, bytes.as_slice())).collect();
-                graph.run_named_bytes_in(&named, *frames, order)?
+                named_files(input)?.into_iter().map(|(name, path)| (name, Path::new(path))).collect()
             };
-            fs::write(output, result).with_context(|| format!("write {}", output.display()))?;
+            let raw = files
+                .iter()
+                .map(|&(_, path)| fs::read(path).with_context(|| format!("read {}", path.display())))
+                .collect::<Result<Vec<_>>>()?;
+            let named: Vec<_> = files.iter().zip(&raw).map(|(&(name, _), bytes)| (name, bytes.as_slice())).collect();
+            let result = graph.run_named_outputs_bytes_in(&named, *frames, order)?;
+            for ((_, bytes), path) in result.into_iter().zip(paths) {
+                fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
+            }
         }
-        Command::Check { golden, input_order: order, .. } => {
+        Command::Check { golden, inputs, input_order: order, .. } => {
             let probe_inputs = path.with_extension("inputs");
-            let inputs =
-                if graph.inputs().all(|(name, _)| golden.join(format!("{name}_0.bin")).is_file()) { golden } else { &probe_inputs };
+            let inputs = inputs.as_deref().unwrap_or_else(|| {
+                if graph.inputs().all(|(name, _)| golden.join(format!("{name}_0.bin")).is_file()) { golden } else { &probe_inputs }
+            });
             let frames = golden::check_in(&graph, inputs, golden, input_order(&graph, *order))?;
             println!("{frames} frame(s) match bit for bit");
         }
@@ -158,7 +188,9 @@ fn main() -> Result<()> {
         }
         Command::Coverage { .. } => {
             let coverage = graph.coverage();
-            if graph.inputs().len() == 1 {
+            if graph.outputs().len() > 1 {
+                println!("{} · {:?} → {:?}", graph.name(), graph.inputs().collect::<Vec<_>>(), graph.outputs().collect::<Vec<_>>());
+            } else if graph.inputs().len() == 1 {
                 println!("{} · {:?} → {:?}", graph.name(), graph.input_shape(), graph.output_shape());
             } else {
                 println!("{} · {:?} → {:?}", graph.name(), graph.inputs().collect::<Vec<_>>(), graph.output_shape());
@@ -201,6 +233,22 @@ mod tests {
         assert_eq!(named_files("image=one.bin,calib=version=2.bin").unwrap(), [("image", "one.bin"), ("calib", "version=2.bin")]);
         for input in ["x.bin", "=x.bin", "x=", "x=one.bin,"] {
             assert!(named_files(input).is_err());
+        }
+    }
+
+    #[test]
+    fn named_output_paths_follow_tensor_names() {
+        let names = ["right", "left"];
+        assert_eq!(output_paths(&names, Path::new("left=a.bin,right=b=2.bin")).unwrap(), [Path::new("b=2.bin"), Path::new("a.bin")]);
+        assert_eq!(output_paths(&["one"], Path::new("file=version.bin")).unwrap(), [Path::new("file=version.bin")]);
+        for (file, reason) in [
+            ("o.bin", r#"expected name=path, found "o.bin" (expected ["right", "left"])"#),
+            ("left=a.bin", "missing output"),
+            ("left=a.bin,left=b.bin", "supplied twice"),
+            ("left=a.bin,right=a.bin", "output file"),
+            ("left=a.bin,bad=b.bin", "unknown output"),
+        ] {
+            assert!(output_paths(&names, Path::new(file)).unwrap_err().to_string().contains(reason));
         }
     }
 }

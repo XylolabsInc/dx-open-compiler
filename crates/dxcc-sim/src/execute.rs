@@ -7,8 +7,8 @@ use dxcc_target::m1a::{LANES, UNIT};
 use dxcc_target::m1a_pack::unpack_rows;
 
 use crate::decode::{
-    Activation, Compute, Convert, Dot, Fetch, ImageOp, ImagePe, Kind, PREFIX_CHANNELS, Pe, Prefix, Region, SRAM_BYTES, Span, Step,
-    Transfer, Transpose, Vector, Window, disjoint,
+    Activation, Compute, Convert, Dot, Fetch, ImageOp, ImagePe, Kind, PREFIX_CHANNELS, Pe, Prefix, Region, SRAM_BYTES, Step, Transfer,
+    Transpose, Vector, Window, disjoint,
 };
 use crate::metadata::Io;
 use crate::sram::Alu;
@@ -31,12 +31,14 @@ struct Memory {
     bytes: Vec<u8>,
     tags: Vec<Option<Kind>>,
     lanes: Vec<u64>,
+    /// Unknown softmax padding that is outside the logical value MAC.
+    excluded: BTreeMap<usize, u64>,
 }
 
 impl Memory {
     fn new(bytes: usize) -> Result<Self> {
         let units = bytes.div_ceil(UNIT);
-        Ok(Self { bytes: buffer(0, bytes)?, tags: buffer(None, units)?, lanes: buffer(KNOWN, units)? })
+        Ok(Self { bytes: buffer(0, bytes)?, tags: buffer(None, units)?, lanes: buffer(KNOWN, units)?, excluded: BTreeMap::new() })
     }
 
     /// Bytes of one kind and the known lanes of each unit.
@@ -72,17 +74,27 @@ impl Memory {
         self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
         let units = at / UNIT..(at + bytes.len()).div_ceil(UNIT);
         self.tags[units.clone()].fill(Some(kind));
-        self.lanes[units].fill(KNOWN);
+        self.lanes[units.clone()].fill(KNOWN);
+        self.excluded.extract_if(units, |_, _| true).for_each(drop);
     }
 
     fn write_lanes(&mut self, at: usize, bytes: &[u8], kind: Kind, lanes: &[u64]) {
         self.write(at, bytes, kind);
         self.lanes[at / UNIT..at / UNIT + lanes.len()].copy_from_slice(lanes);
     }
+
+    fn exclusions(&self, at: usize, len: usize) -> impl Iterator<Item = (usize, u64)> + '_ {
+        let start = at / UNIT;
+        self.excluded.range(start..(at + len).div_ceil(UNIT)).map(move |(&unit, &mask)| (unit - start, mask))
+    }
 }
 
 fn known(lanes: &[u64], i: usize) -> bool {
     (lanes[i / LANES] >> (i % LANES)) & 1 != 0
+}
+
+fn live_lanes(count: usize) -> u64 {
+    if count == 0 { 0 } else { KNOWN >> (LANES - count) }
 }
 
 fn mark(lanes: &mut [u64], i: usize, known: bool) {
@@ -113,7 +125,7 @@ fn io_at(io: &Io, pixel: usize, channel: usize) -> usize {
 }
 
 impl Graph {
-    pub(crate) fn execute(&self, inputs: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<Vec<f32>> {
+    pub(crate) fn execute(&self, inputs: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<Vec<Vec<f32>>> {
         let mut m = Machine {
             input: Memory::new(self.input_bytes)?,
             output: Memory::new(self.output_bytes)?,
@@ -126,30 +138,40 @@ impl Graph {
             command: 0,
         };
         for (io, bytes) in self.inputs.iter().zip(inputs) {
-            m.input.write(io.offset, bytes.as_ref(), io.kind);
+            if io.kind == Kind::U8 && io.size != io.elements() {
+                let tail = live_lanes(io.shape[2] * 3 % UNIT);
+                let pitch = io.row / UNIT;
+                let lanes: Vec<_> = (1..=io.size / UNIT).map(|i| if i % pitch == 0 { tail } else { KNOWN }).collect();
+                m.input.write_lanes(io.offset, bytes.as_ref(), io.kind, &lanes);
+            } else {
+                m.input.write(io.offset, bytes.as_ref(), io.kind);
+            }
         }
         for step in &self.steps {
             m.run(step)?;
         }
-        // A flat output can pack INT8 images, whose bytes the host reads as FP32 words.
-        let (at, size) = (self.output.offset, self.output.size);
-        let bytes = if self.output.shape.len() == 2 { m.output.read_words(at, size) } else { m.output.read(at, size, Kind::F32) }
-            .ok_or_else(|| m.error(141, "graph output is not fully written"))?;
-        let mut out = vec![0.0; self.output.elements()];
-        for p in 0..self.output.pixels {
-            for c in 0..self.output.channels {
-                let word = io_at(&self.output, p, c);
-                if !m.output.known_word(at + word) {
-                    return Err(m.error(141, format!("no command defines output channel {c} of pixel {p}")));
-                }
-                out[self.output.logical_index(p, c)] = f32_at(bytes, word / 4);
-            }
-        }
-        Ok(out)
+        self.outputs.iter().map(|io| m.read_output(io)).collect()
     }
 }
 
 impl<'a> Machine<'a> {
+    fn read_output(&self, io: &Io) -> Result<Vec<f32>> {
+        // A flat output can pack INT8 images, whose bytes the host reads as FP32 words.
+        let (at, size) = (io.offset, io.size);
+        let bytes = if io.shape.len() == 2 { self.output.read_words(at, size) } else { self.output.read(at, size, Kind::F32) }
+            .ok_or_else(|| self.error(141, format!("graph output {:?} is not fully written at {at:#x}+{size:#x}", io.name)))?;
+        let mut out = vec![0.0; io.elements()];
+        for p in 0..io.pixels {
+            for c in 0..io.channels {
+                let word = io_at(io, p, c);
+                if !self.output.known_word(at + word) {
+                    return Err(self.error(141, format!("no command defines output channel {c} of pixel {p} of {:?}", io.name)));
+                }
+                out[io.logical_index(p, c)] = f32_at(bytes, word / 4);
+            }
+        }
+        Ok(out)
+    }
     fn error(&self, word: usize, reason: impl Into<String>) -> Error {
         Error::Command { command: self.command, word, reason: reason.into() }
     }
@@ -205,12 +227,29 @@ impl<'a> Machine<'a> {
             Compute::None => {}
             Compute::Convert(c) => self.convert(c)?,
             Compute::Vector(v) => self.vector(v)?,
+            Compute::CompactPair { vectors, padding } => {
+                for v in vectors {
+                    self.vector(v)?;
+                }
+                if *padding != 0 {
+                    self.pad_vector_operand(vectors[1].dest, vectors[1].count * 4, *padding);
+                }
+            }
             Compute::Transpose(t) => self.transpose(t)?,
             Compute::Sram(ops) => {
                 let out = ops.iter().map(|op| self.alu_result(op)).collect::<Result<Vec<_>>>()?;
                 for (op, (values, wrapped)) in ops.iter().zip(out) {
                     self.wrapped |= wrapped;
                     self.write_sram(op.dst, &values.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(), Kind::F32);
+                    if let Some(layout) = op.layout.as_ref().filter(|r| r.probabilities) {
+                        let pitch = layout.output_pitch / 16;
+                        for row in 0..op.count / layout.input_pitch {
+                            for unit in layout.width / 16..pitch {
+                                let live = layout.width.saturating_sub(unit * 16);
+                                self.sram.excluded.insert(op.dst / UNIT + row * pitch + unit, 0xffff & !live_lanes(live));
+                            }
+                        }
+                    }
                 }
             }
             Compute::Image(img) => {
@@ -230,10 +269,11 @@ impl<'a> Machine<'a> {
                 }
             }
             Compute::Bytes(spans) => {
-                let codes = |s: &Span| Ok(self.sram(s.source, s.count, Kind::U8, 120)?.iter().map(|b| b ^ 0x80).collect::<Vec<_>>());
-                let out = spans.iter().map(codes).collect::<Result<Vec<_>>>()?;
-                for (s, bytes) in spans.iter().zip(out) {
-                    self.write_sram(s.dest, &bytes, Kind::I8);
+                for s in spans {
+                    let (input, lanes) = self.sram_lanes(s.source, s.count, Kind::U8, 120)?;
+                    let bytes: Vec<_> = input.iter().map(|b| b ^ 0x80).collect();
+                    let lanes = lanes.to_vec();
+                    self.write_sram_lanes(s.dest, &bytes, Kind::I8, &lanes);
                 }
             }
             Compute::Pixels(s) => {
@@ -244,11 +284,21 @@ impl<'a> Machine<'a> {
                 }
                 self.write_sram_lanes(s.dest, &out, Kind::I8, &vec![(1 << 3) - 1; s.count]);
             }
+            Compute::Int8View { span, live } => {
+                let (bytes, lanes) = self.sram_lanes(span.source, *live, Kind::I8, 120)?;
+                let (mut bytes, mut lanes) = (bytes.to_vec(), lanes.to_vec());
+                bytes.resize(span.count, 0);
+                lanes.resize(span.count / UNIT, 0);
+                self.write_sram_lanes(span.dest, &bytes, Kind::I8, &lanes);
+            }
             Compute::Patches(pes) => {
                 let out = pes.iter().enumerate().map(|(i, pe)| self.patches(pe, 120 + 85 * i)).collect::<Result<Vec<_>>>()?;
                 for (pe, bytes) in pes.iter().zip(out) {
-                    let lanes = pe.channels * pe.window.kernel * pe.window.kernel;
-                    self.write_sram_lanes(pe.dest, &bytes, Kind::I8, &vec![(1 << lanes) - 1; pe.window.pixels()]);
+                    let masks: Vec<_> = (0..pe.patch_channels())
+                        .step_by(LANES)
+                        .flat_map(|ch| vec![live_lanes((pe.patch_channels() - ch).min(LANES)); pe.window.pixels()])
+                        .collect();
+                    self.write_sram_lanes(pe.dest, &bytes, Kind::I8, &masks);
                 }
             }
             Compute::Copy(copies) => {
@@ -276,6 +326,7 @@ impl<'a> Machine<'a> {
         let kind = t.kind.or_else(|| m.tensor_kind(t.dram)).ok_or_else(|| self.error(t.word + 2, "prefetch has no typed source"))?;
         let mut rows = Vec::with_capacity(t.total());
         let mut lanes = Vec::with_capacity(t.total() / UNIT);
+        let mut excluded = Vec::new();
         for i in 0..t.count {
             let at = t.dram + i * t.stride;
             let (row, known) = m
@@ -283,16 +334,34 @@ impl<'a> Machine<'a> {
                 .ok_or_else(|| self.error(t.word + 2, format!("no complete {kind:?} operand in {:?} at byte {at:#x}", t.region)))?;
             rows.extend_from_slice(row);
             lanes.extend_from_slice(known);
+            let dest = (t.sram + i * t.sram_stride) / UNIT;
+            excluded.extend(m.exclusions(at, t.bytes).map(|(unit, mask)| (dest + unit, mask)));
         }
-        self.write_sram_lanes(t.sram, &rows, kind, &lanes);
+        if t.sram_stride == t.bytes {
+            self.write_sram_lanes(t.sram, &rows, kind, &lanes);
+        } else {
+            let mut block = vec![0; t.sram_stride];
+            let mut masks = vec![0; t.sram_stride / UNIT];
+            for (i, (row, known)) in rows.chunks_exact(t.bytes).zip(lanes.chunks_exact(t.bytes / UNIT)).enumerate() {
+                block[..row.len()].copy_from_slice(row);
+                masks[..known.len()].copy_from_slice(known);
+                self.write_sram_lanes(t.sram + i * t.sram_stride, &block, kind, &masks);
+            }
+        }
+        self.sram.excluded.extend(excluded);
         if t.padding != 0 {
-            let tail = t.sram + t.total();
-            let end = tail + t.padding;
-            self.drop_tiles(tail, t.padding);
-            self.sram.tags[tail / UNIT..end / UNIT].fill(None);
-            self.vector_padding.insert(t.sram, (t.total(), end));
+            self.pad_vector_operand(t.sram, t.total(), t.padding);
         }
         Ok(())
+    }
+
+    fn pad_vector_operand(&mut self, start: usize, written: usize, padding: usize) {
+        let tail = start + written;
+        let end = tail + padding;
+        self.drop_tiles(tail, padding);
+        self.sram.tags[tail / UNIT..end / UNIT].fill(None);
+        self.sram.excluded.extract_if(tail / UNIT..end / UNIT, |_, _| true).for_each(drop);
+        self.vector_padding.insert(start, (written, end));
     }
 
     fn store(&mut self, t: &Transfer) -> Result<()> {
@@ -312,7 +381,9 @@ impl<'a> Machine<'a> {
                 .sram
                 .read_lanes(at, t.bytes, source_kind)
                 .ok_or_else(|| self.error(t.word + 4, format!("store reads absent or differently typed SRAM data at {at:#x}")))?;
-            self.output.write_lanes(t.dram + i * t.stride, row, kind, lanes);
+            let dest = t.dram + i * t.stride;
+            self.output.write_lanes(dest, row, kind, lanes);
+            self.output.excluded.extend(self.sram.exclusions(at, t.bytes).map(|(unit, mask)| (dest / UNIT + unit, mask)));
         }
         Ok(())
     }
@@ -380,11 +451,30 @@ impl<'a> Machine<'a> {
                 if !y.is_finite() {
                     return Err(self.error(13, "a conversion overflows"));
                 }
-                dst[at] = fp24::code(y) as u8;
-                mark(&mut lanes, at, true);
+                let to = if c.pixel_major { p * c.pitch + ch } else { at };
+                dst[to] = fp24::code(y) as u8;
+                mark(&mut lanes, to, true);
             }
         }
-        self.write_sram_lanes(c.dest, &dst, Kind::I8, &lanes);
+        let (bytes, stride, _) = c.result_layout();
+        let mut excluded = BTreeMap::new();
+        if c.input_kind == Kind::F32 && matches!(c.function, crate::decode::Function::Affine(_, 0.0)) {
+            // Zero-offset quantization preserves the logical exclusion. The physical codes
+            // stay unknown, including the lanes beyond the quantizer's live channel count.
+            for (unit, mask) in self.sram.exclusions(c.source, 4 * count) {
+                for lane in (0..16).filter(|&lane| mask & (1 << lane) != 0) {
+                    let value = unit * 16 + lane;
+                    let (p, ch) = (value / c.pitch, value % c.pitch);
+                    let at = if c.pixel_major { value } else { (ch / LANES * c.pixels + p) * LANES + ch % LANES };
+                    let phys = c.dest + at / bytes * stride + at % bytes;
+                    *excluded.entry(phys / UNIT).or_insert(0) |= 1 << (phys % UNIT);
+                }
+            }
+        }
+        for (i, (codes, known)) in dst.chunks_exact(bytes).zip(lanes.chunks_exact(bytes / UNIT)).enumerate() {
+            self.write_sram_lanes(c.dest + i * stride, codes, Kind::I8, known);
+        }
+        self.sram.excluded.extend(excluded);
         Ok(())
     }
 
@@ -587,8 +677,8 @@ impl<'a> Machine<'a> {
                         ImageOp::MaxPool | ImageOp::AveragePool(_) => {
                             let mut sum = 0;
                             let mut max = i8::MIN;
-                            for ky in 0..w.kernel {
-                                for kx in 0..w.kernel {
+                            for ky in 0..w.kernel[0] {
+                                for kx in 0..w.kernel[1] {
                                     let i = input_pixel(w, y, x, ky, kx);
                                     let v = code_at(bytes, in_px, i, c, w.pad_code);
                                     sum += i32::from(v);
@@ -605,16 +695,29 @@ impl<'a> Machine<'a> {
         Ok((out, lanes))
     }
 
-    /// One 3x3 patch per output pixel in lanes `(ky 3 + kx) 3 + color`, with the pad code outside the image.
+    /// Each patch is arranged by tap, then color, in blocks of 64 channels.
     fn patches(&self, pe: &ImagePe, word: usize) -> Result<Vec<u8>> {
         let (w, colors) = (&pe.window, pe.channels);
-        let rows = self.sram(pe.source, w.input_pixels() * colors, Kind::I8, word)?;
-        let mut out = vec![0; w.pixels() * LANES];
-        for (p, lanes) in out.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
-            for (tap, to) in lanes.chunks_exact_mut(colors).take(w.kernel * w.kernel).enumerate() {
-                match input_pixel(w, p / w.out_w, p % w.out_w, tap / w.kernel, tap % w.kernel) {
-                    Some(i) => to.copy_from_slice(&rows[i * colors..(i + 1) * colors]),
-                    None => to.fill(w.pad_code as u8),
+        let live = w.input_w * colors;
+        let pitch = live.next_multiple_of(UNIT);
+        let (rows, masks) = self.sram_lanes(pe.source, w.input_h * pitch, Kind::I8, word)?;
+        let tail = live_lanes(live - (pitch - UNIT));
+        for row in masks.chunks_exact(pitch / UNIT) {
+            let (&last, full) = row.split_last().unwrap();
+            if last & tail != tail || full.iter().any(|&mask| mask != KNOWN) {
+                return Err(self.error(word, "an RGB row has unknown pixels"));
+            }
+        }
+        let pixels = w.pixels();
+        let mut out = vec![0; pe.patch_bytes()];
+        for p in 0..pixels {
+            for tap in 0..w.taps() {
+                let src = input_pixel(w, p / w.out_w, p % w.out_w, tap / w.kernel[1], tap % w.kernel[1])
+                    .map(|i| i / w.input_w * pitch + i % w.input_w * colors);
+                for color in 0..colors {
+                    let ch = tap * colors + color;
+                    let at = (ch / LANES * pixels + p) * LANES + ch % LANES;
+                    out[at] = src.map_or(w.pad_code as u8, |at| rows[at + color]);
                 }
             }
         }
@@ -623,11 +726,11 @@ impl<'a> Machine<'a> {
 
     /// Blocks of 64 channels whose starts are `pe.in_stride` pixels apart. The rows between them need not exist.
     /// Narrow parts of a concatenation have unknown lanes. A layer may read them only with zero weights.
-    fn conv_input(&self, pe: &Pe, groups: &[(usize, Vec<i8>)]) -> Result<&[u8]> {
+    fn conv_input(&self, pe: &Pe, groups: &[(usize, Vec<i8>)], complete: bool, excluded: &[u64]) -> Result<&[u8]> {
         let (len, last) = (pe.window.input_pixels() * LANES, pe.channels.div_ceil(LANES) - 1);
         for (i, (at, bytes)) in pe.input_segments().enumerate() {
             let (_, lanes) = self.sram_lanes(at, bytes, Kind::I8, 120 + pe.base)?;
-            let all = lanes.iter().fold(KNOWN, |all, l| all & l);
+            let all = lanes.iter().enumerate().fold(KNOWN, |all, (p, l)| all & (l | excluded.get(i * pe.in_stride + p).unwrap_or(&0)));
             for c in (i * LANES..pe.channels.min((i + 1) * LANES)).filter(|c| (all >> (c % LANES)) & 1 == 0) {
                 let weighted = if pe.filter_channels == pe.channels {
                     groups.iter().any(|(n, w)| w.chunks_exact(n * pe.channels).any(|tap| tap[c * n..(c + 1) * n].iter().any(|&w| w != 0)))
@@ -635,7 +738,7 @@ impl<'a> Machine<'a> {
                     let (n, w) = &groups[c / LANES];
                     c % LANES < *n && w.chunks_exact(*n).any(|tap| tap[c % LANES] != 0)
                 };
-                if weighted {
+                if complete || weighted {
                     return Err(self.error(97 + pe.base, format!("no command defines input channel {c}")));
                 }
             }
@@ -649,7 +752,10 @@ impl<'a> Machine<'a> {
     /// Recorded YOLO11n outputs show that the card then returns the old bias. They show it only for
     /// FP32 results without an activation or residual, so such lanes of other results are unknown.
     fn coefficients(&self, op: &Dot, pe: &Pe, groups: &[(usize, Vec<i8>)]) -> Result<Vec<Option<(f32, f32)>>> {
-        let returns_bias = op.kind == Kind::F32 && matches!(op.activation, Activation::None) && op.residual.is_none();
+        let returns_bias = op.kind == Kind::F32
+            && matches!(pe.window.kernel, [1, 1] | [3, 3])
+            && matches!(op.activation, Activation::None)
+            && op.residual.is_none();
         let mut coeff = Vec::with_capacity(pe.outputs);
         for (g, (lanes, weights)) in groups.iter().enumerate() {
             for l in 0..LANES {
@@ -673,19 +779,52 @@ impl<'a> Machine<'a> {
     fn dot(&self, op: &Dot, pe: &Pe) -> Result<(Vec<u8>, Vec<u64>)> {
         let pixels = pe.pixels();
         let w = &pe.window;
-        let (groups, matrix_lanes) = if op.tensor_weights {
-            let (bytes, lanes) = self.sram_lanes(pe.weights, pe.weight_rows() * LANES, Kind::I8, 120 + pe.base)?;
-            let valid = lanes.iter().fold(KNOWN, |all, l| all & l);
-            let weights = bytes.iter().enumerate().map(|(i, &x)| if (valid >> (i % LANES)) & 1 == 1 { x as i8 } else { 0 }).collect();
-            (vec![(LANES, weights)], valid)
+        let masked = op.tensor_weights && op.kind == Kind::I8 && pe.channels > LANES;
+        let mut excluded = Vec::new();
+        if masked {
+            let units = (pe.channels.div_ceil(LANES) - 1) * pe.in_stride + w.input_pixels();
+            for (unit, mask) in self.sram.exclusions(pe.source, units * UNIT) {
+                excluded.resize(units, 0);
+                excluded[unit] = mask;
+            }
+        }
+        let (groups, matrix_lanes, matrix_rows) = if op.tensor_weights {
+            let rows = pe.weight_rows();
+            let (bytes, lanes) = self.sram_lanes(pe.weights, rows * pe.outputs, Kind::I8, 120 + pe.base)?;
+            let mut valid = Vec::new();
+            let groups = bytes
+                .chunks_exact(rows * LANES)
+                .zip(lanes.chunks_exact(rows))
+                .map(|(block, row_masks)| {
+                    let all = if masked { KNOWN } else { row_masks.iter().fold(KNOWN, |all, l| all & l) };
+                    valid.push(all);
+                    let weights = block
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &x)| {
+                            let mask = if masked { row_masks[i / LANES] } else { all };
+                            if (mask >> (i % LANES)) & 1 != 0 { x as i8 } else { 0 }
+                        })
+                        .collect();
+                    (LANES, weights)
+                })
+                .collect();
+            (groups, valid, masked.then_some(lanes))
         } else {
-            (self.tile_groups(op, pe)?, KNOWN)
+            (self.tile_groups(op, pe)?, vec![KNOWN; pe.outputs / LANES], None)
         };
-        let input = self.conv_input(pe, &groups)?;
+        let input = self.conv_input(pe, &groups, masked, &excluded)?;
         let residual =
             pe.residual_segments().map(|(at, len)| self.sram_lanes(at, len, Kind::I8, 120 + pe.base)).collect::<Result<Vec<_>>>()?;
         let coeff = if let Some(affine) = op.affine {
-            (0..pe.outputs).map(|ch| ((matrix_lanes >> ch) & 1 != 0).then_some(affine)).collect()
+            groups
+                .iter()
+                .zip(matrix_lanes)
+                .flat_map(|(&(lanes, _), mask)| {
+                    let valid = live_lanes(lanes) & mask;
+                    (0..LANES).map(move |ch| ((valid >> ch) & 1 != 0).then_some(affine))
+                })
+                .collect()
         } else {
             self.coefficients(op, pe, &groups)?
         };
@@ -697,16 +836,32 @@ impl<'a> Machine<'a> {
                 let pixel = oy * w.out_w + ox;
                 if pe.filter_channels == pe.channels {
                     patch.clear();
-                    for ky in 0..w.kernel {
-                        for kx in 0..w.kernel {
+                    for ky in 0..w.kernel[0] {
+                        for kx in 0..w.kernel[1] {
                             let index = input_pixel(w, oy, ox, ky, kx);
-                            patch.extend((0..pe.channels).map(|c| code_at(input, pe.in_stride, index, c, w.pad_code)));
+                            patch.extend((0..pe.channels).map(|c| {
+                                // Final speech outputs agree with a contraction over the live
+                                // softmax columns. Excluded bytes never become known zero codes.
+                                let omitted = index.is_some_and(|p| {
+                                    excluded.get(c / LANES * pe.in_stride + p).is_some_and(|mask| mask >> (c % LANES) & 1 != 0)
+                                });
+                                if omitted { 0 } else { code_at(input, pe.in_stride, index, c, w.pad_code) }
+                            }));
                         }
                     }
                 }
                 for (g, (lanes, weights)) in groups.iter().enumerate() {
                     let residual = residual.get(g).copied();
                     let mut acc = [0_i64; LANES];
+                    let mut live = KNOWN;
+                    if let Some(masks) = matrix_rows {
+                        let rows = pe.weight_rows();
+                        for (&x, &mask) in patch.iter().zip(&masks[g * rows..(g + 1) * rows]) {
+                            if x != 0 {
+                                live &= mask;
+                            }
+                        }
+                    }
                     if pe.filter_channels == pe.channels {
                         for (&x, row) in patch.iter().zip(weights.chunks_exact(*lanes)) {
                             for (a, &w) in acc.iter_mut().zip(row) {
@@ -714,10 +869,10 @@ impl<'a> Machine<'a> {
                             }
                         }
                     } else {
-                        for ky in 0..w.kernel {
-                            for kx in 0..w.kernel {
+                        for ky in 0..w.kernel[0] {
+                            for kx in 0..w.kernel[1] {
                                 let i = input_pixel(w, oy, ox, ky, kx);
-                                let row = (ky * w.kernel + kx) * lanes;
+                                let row = (ky * w.kernel[1] + kx) * lanes;
                                 for l in 0..*lanes {
                                     let c = g * LANES + l;
                                     if c < pe.channels {
@@ -733,7 +888,9 @@ impl<'a> Machine<'a> {
                         let blocked = if pe.out_interleaved { pixel * pe.outputs + ch } else { (g * pixels + pixel) * LANES + l };
                         let in_block = pixel * LANES + l;
                         let at = 4 * (pixel * pe.outputs + ch);
-                        let Some((s, b)) = coeff[ch].filter(|_| residual.is_none_or(|(_, lanes)| known(lanes, in_block))) else {
+                        let Some((s, b)) =
+                            coeff[ch].filter(|_| (live >> l) & 1 != 0 && residual.is_none_or(|(_, lanes)| known(lanes, in_block)))
+                        else {
                             if op.kind == Kind::I8 {
                                 mark(&mut known_lanes, blocked, false);
                             } else {
@@ -783,8 +940,8 @@ impl<'a> Machine<'a> {
 }
 
 fn input_pixel(pe: &Window, oy: usize, ox: usize, ky: usize, kx: usize) -> Option<usize> {
-    let y = (oy * pe.stride + ky).checked_sub(pe.padding[0])?;
-    let x = (ox * pe.stride + kx).checked_sub(pe.padding[2])?;
+    let y = (oy * pe.stride[0] + ky * pe.dilation).checked_sub(pe.padding[0])?;
+    let x = (ox * pe.stride[1] + kx * pe.dilation).checked_sub(pe.padding[2])?;
     (y < pe.input_h && x < pe.input_w).then_some(y * pe.input_w + x)
 }
 
@@ -799,6 +956,8 @@ fn average_code(sum: i32, recip: u32) -> i8 {
 
 #[cfg(test)]
 mod tests {
+    mod speech;
+
     use super::*;
     use crate::decode::{Function, Limits, SramCopy, decode};
     use crate::sram::Op;
@@ -867,7 +1026,12 @@ mod tests {
     }
 
     fn decoded_before(cmd: &mut Command, next: Option<&Command>) -> Result<Step> {
-        decode(cmd.low(2) as usize, cmd.seal(), next, Limits { input: 512, input_kind: Kind::F32, output: 512, weights: 8192 })
+        decode(
+            cmd.low(2) as usize,
+            cmd.seal(),
+            next,
+            Limits { input: 512, input_kind: Kind::F32, padded_rgb_width: None, output: 512, weights: 8192 },
+        )
     }
 
     fn rejects(cmd: &Command, edits: &[(usize, u32)], word: usize, message: &str) {
@@ -890,7 +1054,17 @@ mod tests {
     }
 
     fn window(h: usize, out: usize) -> Window {
-        Window { input_h: h, input_w: 1, out_h: out, out_w: 1, kernel: h / out, stride: h / out, padding: [0; 4], pad_code: 0 }
+        Window {
+            input_h: h,
+            input_w: 1,
+            out_h: out,
+            out_w: 1,
+            kernel: [h / out; 2],
+            stride: [h / out; 2],
+            dilation: 1,
+            padding: [0; 4],
+            pad_code: 0,
+        }
     }
 
     /// FP32 values of one unit group with an unknown lane 5.
@@ -913,6 +1087,8 @@ mod tests {
             output_kind: Kind::I8,
             constant: None,
             function: Function::Affine(1.0, 0.0),
+            block_pitch: 1,
+            pixel_major: false,
         })
         .unwrap();
         assert_eq!(m.sram.lanes[OUT / UNIT], without(5));
@@ -938,6 +1114,8 @@ mod tests {
             output_kind: Kind::I8,
             constant: None,
             function: Function::Affine(scale, 0.0),
+            block_pitch: 1,
+            pixel_major: false,
         };
         load(3e38, 1.0).convert(&convert(1.0)).unwrap();
         load(f32::INFINITY, 1.0).convert(&convert(1.0)).unwrap_err();
@@ -1987,10 +2165,13 @@ mod tests {
             (187, 0x41_0000),
         ]);
         let resident = decoded(&mut cmd).unwrap();
+        rejects(&cmd, &[(125, 1)], 125, "unsupported value");
         for (word, value) in [(134, 0xc001_0006), (135, 6), (137, 6), (138, BASE)] {
             cmd.set(word, value);
         }
         let loaded = decoded(&mut cmd).unwrap();
+        cmd.set(125, 1);
+        let dram_only = decoded(&mut cmd).unwrap();
         rejects_words(
             &cmd,
             &[
@@ -2004,12 +2185,13 @@ mod tests {
             short.set(word, value);
         }
         assert!(decoded(&mut short).unwrap_err().to_string().contains("INT8 load differs from the copy size"));
+        rejects(&cmd, &[(134, 0xc002_0003), (135, 3), (137, 3)], 125, "unsupported value");
         let mut m = machine();
         assert!(matches!(m.run(&resident), Err(Error::Command { word: 120, .. })));
         let x = (0..6).flat_map(|i| [0xab + i; UNIT]).collect::<Vec<_>>();
         m.output = Memory::new(x.len()).unwrap();
         m.output.write(0, &x, Kind::I8);
-        for step in [&loaded, &resident] {
+        for step in [&loaded, &resident, &dram_only] {
             m.run(step).unwrap();
             let out = m.sram.read(BANK_BYTES, x.len(), Kind::I8).unwrap();
             assert_eq!([0, 1, 2, 3, 4, 5].map(|i| out[i * UNIT]), [0xab, 0xae, 0xac, 0xaf, 0xad, 0xb0]);
@@ -2043,15 +2225,18 @@ mod tests {
                 (113, 0x2000_0080, "expected 0x20000040"),
                 (120, 0x3f00_3f00, "INT8 transpose operands overlap"),
                 (125, 1, "unsupported value"),
+                (210, 4, "unsupported word"),
             ],
         );
         for (word, value) in [(134, 0xc001_0006), (135, 6), (137, 6), (138, BASE)] {
             cmd.set(word, value);
         }
+        cmd.set(210, 4);
         let loaded = decoded(&mut cmd).unwrap();
+        rejects(&cmd, &[(210, 8)], 210, "unsupported value");
         rejects(&cmd, &[(138, BASE + 1)], 134, "transpose load differs from its input");
         cmd.set(134, 0x4001_0006);
-        let limits = Limits { input: 512, input_kind: Kind::I8, output: 512, weights: 8192 };
+        let limits = Limits { input: 512, input_kind: Kind::I8, padded_rgb_width: None, output: 512, weights: 8192 };
         let error = decode(0, cmd.seal(), None, limits).expect_err("INT8 transpose accepted an INPUT load");
         assert!(matches!(&error, Error::Command { word: 134, reason, .. } if reason == "INT8 transpose loads only from OUTPUT"), "{error}");
         let mut cmd = command(&[
@@ -2819,6 +3004,29 @@ mod tests {
         wrong.set(223, BASE + 0x2001);
         assert!(matches!(decoded_before(&mut wrong, Some(&next)), Err(Error::Command { word: 219, .. })));
         rejects_words(&cmd, &[(104, 1, "FP32 result tile crosses a row"), (114, 7, "invalid FP32 result row pitch")]);
+        let mut pair = cmd.clone();
+        for (word, value) in [
+            (211, 0x0301_0002),
+            (212, 2),
+            (213, 0),
+            (214, BASE + 0x2000),
+            (219, 0xc002_0002),
+            (220, 2),
+            (221, 2),
+            (222, 2),
+            (223, BASE + 0x3000),
+        ] {
+            pair.set(word, value);
+        }
+        let mut consumer = next.clone();
+        consumer.set(120, 0x0601_0504);
+        consumer.set(102, 0x41_0000);
+        consumer.set(130, 0);
+        let joined = decoded_before(&mut pair, Some(consumer.seal())).unwrap();
+        assert!(joined.loads.iter().any(|l| l.word == 211 && l.sram == 4 * BANK_BYTES));
+        assert!(joined.loads.iter().any(|l| l.word == 219 && l.sram == 6 * BANK_BYTES));
+        pair.set(214, BASE + 0x2001);
+        assert!(matches!(decoded_before(&mut pair, Some(&consumer)), Err(Error::Command { word: 211, .. })));
 
         let weights = [0; 128 * UNIT];
         let mut m = machine();
@@ -2853,7 +3061,7 @@ mod tests {
             &cmd,
             &[
                 (121, 0x0400_0801, "no recording covers a sum of this width"),
-                (121, 0x0500_1001, "no recording covers a sum of this width"),
+                (121, 0x0500_1001, "no recording covers a maximum of this width"),
                 (121, 0x0400_0902, "unsupported value"),
                 (122, 0x0002_0000, "invalid reduction extent"),
                 (205, 0x3f02_3f01, "ALU results overlap"),

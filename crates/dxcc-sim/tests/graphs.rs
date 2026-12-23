@@ -664,6 +664,30 @@ fn rgb_images_match_the_host_model_through_both_formatters() {
     }
 }
 
+#[test]
+fn padded_rgb_rows_produce_blocked_patches() {
+    use dxcc_target::m1a_cnn::Im2col;
+
+    let ic = Im2col { h: 40, w: 100, k: 7, s: 2, pad: 3 };
+    let c = 3 * ic.k * ic.k;
+    let spec = ConvSpec { c, n: 64, h: ic.ho(), w: ic.wo(), k: 1, s: 1, depthwise: false };
+    let mut cnn =
+        cnn_graph(vec![image(c, spec.h, spec.w, -128.0), image(64, spec.h, spec.w, 0.0)], vec![noise_conv(0, 1, spec, 0.0, false)]);
+    (cnn.rgb, cnn.inv, cnn.off, cnn.im2col) = (true, 1.0, -128.0, Some(ic));
+    let commands = run_cnn(&cnn);
+    let format = commands.iter().position(|cmd| cmd.get(0) == 8).unwrap();
+    assert!(3 * ic.w < ic.pitch());
+    assert_refused(
+        &cnn,
+        &[
+            (0, 136, 1),
+            (format, 77, commands[format].get(77) ^ 0x1_0000),
+            (format, 99, commands[format].get(99) ^ 0x0800),
+            (format, 116, commands[format].get(96)),
+        ],
+    );
+}
+
 /// The formatters define 3 or 27 lanes of a unit. A layer that gives the next lane a weight is refused.
 #[test]
 fn lanes_past_an_rgb_pixel_or_patch_are_unknown() {

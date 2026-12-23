@@ -80,8 +80,9 @@ impl Alu {
 
     pub fn eval(&self, a: &[f32], b: &[f32], wrapped: bool) -> Result<(Vec<f32>, bool), &'static str> {
         if let Op::Reduce { width, max } = self.op {
-            let mut out = vec![if max { f32::NAN } else { 0.0 }; self.output_count()];
-            // The unused lanes in the final sum unit are zero in an older card recording.
+            // An older card recording establishes zero result padding for the original sums.
+            let padded = if !max && (matches!(width, 9 | 16) || width.is_multiple_of(SUM_BLOCK)) { 0.0 } else { f32::NAN };
+            let mut out = vec![padded; self.output_count()];
             for (y, row) in out.iter_mut().zip(a.chunks_exact(width.next_multiple_of(16))) {
                 let row = &row[..width];
                 if row.iter().any(|x| x.is_infinite()) {
@@ -224,7 +225,7 @@ mod tests {
             bias: 0.0,
             other: 0.5,
             op: Op::Subtract,
-            layout: Some(VectorRows { width: 3, input_pitch: 16, output_pitch: 32 }),
+            layout: Some(VectorRows { width: 3, input_pitch: 16, output_pitch: 32, probabilities: false }),
             word: 120,
         };
         let a = [5.0; 32];

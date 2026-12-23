@@ -19,9 +19,8 @@ const NO_BANKS: u32 = 0x3f3f_3f3f;
 const PE1: usize = 85;
 /// Class of the commands that format RGB codes and store nothing.
 const CLS_FORMAT: u32 = 0x8;
-/// Colors of an RGB pixel, and lanes of a 3x3 patch of them.
+/// Colors of an RGB pixel.
 const RGB: usize = 3;
-const PATCH_LANES: usize = 9 * RGB;
 pub(crate) const SRAM_BYTES: usize = SRAM_BANKS * BANK_BYTES;
 pub(crate) const PREFIX_CHANNELS: usize = 4096;
 
@@ -63,6 +62,11 @@ impl Transfer {
 
     fn sram_segments(&self) -> impl Iterator<Item = (usize, usize)> {
         segments(self.sram, self.sram_stride, self.count, self.bytes)
+    }
+
+    fn load_segments(&self) -> impl Iterator<Item = (usize, usize)> {
+        let bytes = self.sram_stride + self.padding;
+        segments(self.sram, self.sram_stride, self.count, bytes)
     }
 
     fn dram_segments(&self) -> impl Iterator<Item = (usize, usize)> {
@@ -130,6 +134,20 @@ pub(crate) struct Convert {
     pub(crate) output_kind: Kind,
     pub(crate) function: Function,
     pub(crate) constant: Option<(usize, f32)>,
+    pub(crate) block_pitch: usize,
+    pub(crate) pixel_major: bool,
+}
+
+impl Convert {
+    pub(crate) fn result_layout(&self) -> (usize, usize, usize) {
+        // The tiled quantizer writes only its rows. Other tiles can already occupy the gaps.
+        if self.block_pitch != self.pixels {
+            (self.pixels * UNIT, self.block_pitch * UNIT, self.pitch / LANES)
+        } else {
+            let bytes = self.pixels * self.pitch * if self.output_kind == Kind::F32 { 4 } else { 1 };
+            (bytes, bytes, 1)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -140,6 +158,7 @@ pub(crate) struct Transpose {
     pub(crate) columns: usize,
     pub(crate) groups: usize,
     pub(crate) kind: Kind,
+    assembled_rows: usize,
 }
 
 impl Transpose {
@@ -157,6 +176,7 @@ pub(crate) struct VectorRows {
     pub(crate) width: usize,
     pub(crate) input_pitch: usize,
     pub(crate) output_pitch: usize,
+    pub(crate) probabilities: bool,
 }
 
 #[derive(Debug)]
@@ -203,8 +223,9 @@ pub(crate) struct Window {
     pub(crate) input_w: usize,
     pub(crate) out_h: usize,
     pub(crate) out_w: usize,
-    pub(crate) kernel: usize,
-    pub(crate) stride: usize,
+    pub(crate) kernel: [usize; 2],
+    pub(crate) stride: [usize; 2],
+    pub(crate) dilation: usize,
     pub(crate) padding: [usize; 4],
     pub(crate) pad_code: i8,
 }
@@ -216,6 +237,10 @@ impl Window {
 
     pub(crate) fn input_pixels(&self) -> usize {
         self.input_h * self.input_w
+    }
+
+    pub(crate) fn taps(&self) -> usize {
+        self.kernel[0] * self.kernel[1]
     }
 }
 
@@ -246,7 +271,7 @@ impl Pe {
     }
 
     pub(crate) fn weight_rows(&self) -> usize {
-        self.filter_channels * self.window.kernel * self.window.kernel
+        self.filter_channels * self.window.taps()
     }
 
     pub(crate) fn input_segments(&self) -> impl Iterator<Item = (usize, usize)> {
@@ -283,6 +308,16 @@ pub(crate) struct ImagePe {
     pub(crate) dest: usize,
     pub(crate) channels: usize,
     pub(crate) window: Window,
+}
+
+impl ImagePe {
+    pub(crate) fn patch_channels(&self) -> usize {
+        self.channels * self.window.taps()
+    }
+
+    pub(crate) fn patch_bytes(&self) -> usize {
+        self.patch_channels().next_multiple_of(LANES) * self.window.pixels()
+    }
 }
 
 #[derive(Debug)]
@@ -346,6 +381,13 @@ pub(crate) struct Dot {
     pub(crate) tensor_weights: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DotOperand {
+    Image,
+    Residual,
+    Matrix,
+}
+
 impl Dot {
     pub(crate) fn result_segments(&self) -> impl Iterator<Item = (usize, usize)> {
         self.pes.iter().flat_map(|p| p.result_segments(self.kind, self.average.is_some()))
@@ -357,6 +399,10 @@ pub(crate) enum Compute {
     None,
     Convert(Convert),
     Vector(Vector),
+    CompactPair {
+        vectors: [Vector; 2],
+        padding: usize,
+    },
     Transpose(Transpose),
     Sram(Vec<crate::sram::Alu>),
     Dot(Dot),
@@ -365,7 +411,11 @@ pub(crate) enum Compute {
     Bytes(Vec<Span>),
     /// Packed RGB codes to one pixel per 64 lanes.
     Pixels(Span),
-    /// RGB rows to one 3x3 patch per 64 lanes.
+    Int8View {
+        span: Span,
+        live: usize,
+    },
+    /// RGB rows to patches in blocks of 64 lanes.
     Patches(Vec<ImagePe>),
     Copy(Vec<SramCopy>),
 }
@@ -386,6 +436,7 @@ pub(crate) struct Step {
 pub(crate) struct Limits {
     pub(crate) input: usize,
     pub(crate) input_kind: Kind,
+    pub(crate) padded_rgb_width: Option<usize>,
     pub(crate) output: usize,
     pub(crate) weights: usize,
 }
@@ -502,6 +553,18 @@ impl Words<'_> {
         let units = self.low(word);
         self.expect(word + 3, units)?;
         self.transfer(word, region, count, units, (word + 4, units), kind).map(Some)
+    }
+
+    fn padded_int8_prefetch(&self) -> Result<Transfer> {
+        self.expect(125, 0)?;
+        let units = self.low(134);
+        self.ensure(134, units != 0, "empty DMA transfer")?;
+        let pitch = units.next_multiple_of(LANES);
+        self.expect(135, units)?;
+        self.expect(137, pitch)?;
+        let load = self.transfer(134, Region::Output, self.high(134) & 0xfff, units, (138, pitch), Kind::I8)?;
+        self.extent(138, load.sram, load.count * load.sram_stride, SRAM_BYTES, "padded SRAM load")?;
+        Ok(load)
     }
 
     fn second_load(&self, word: usize, kind: Kind) -> Result<Option<Transfer>> {
@@ -656,6 +719,7 @@ impl Words<'_> {
         let dequant = self.raw(0) == CLS_LINEAR;
         let requant = self.raw(0) == CLS_CONV_INT8;
         let nchw_scalar = flags == 0x60_0188;
+        let pixel_major = nchw_scalar && self.raw(113) == 1;
         let (input_kind, output_kind) = if dequant {
             self.expect(1, 0x2080_2000)?;
             (Kind::I8, Kind::F32)
@@ -698,15 +762,19 @@ impl Words<'_> {
         let valid = self.high(97);
         self.ensure(96, pixels > 0 && pixels <= 0xffff, "invalid pixel count")?;
         self.ensure(94, pitch > 0 && pitch.is_multiple_of(LANES), "expected 64-aligned conversion pitch")?;
-        self.ensure(97, valid > 0 && valid <= pitch && self.low(97) == pixels, "unsupported conversion input shape")?;
+        let rows = if pixel_major { 1 } else { pixels };
+        let cols = if pixel_major { pixels } else { 1 };
+        self.ensure(97, valid > 0 && valid <= pitch && self.low(97) == rows, "unsupported conversion input shape")?;
         self.ensure(94, self.high(94) == if nchw_scalar { LANES } else { pitch }, "unsupported conversion output shape")?;
-        self.expect(95, pixels << 16 | 1)?;
-        self.expect(98, 0x1_0000)?;
+        self.expect(95, rows << 16 | cols)?;
+        self.expect(98, cols << 16)?;
         self.expect(101, 0x21)?;
         self.expect(118, if dequant { 0x1e04 } else { 0x1e00 })?;
-        self.expect(119, 0x4000_0001)?;
+        self.expect(119, (1 << 30) / cols + 1)?;
         let size = pixels * pitch;
         let units = size / UNIT;
+        let mut block_pitch = pixels;
+        let mut out_offset = 0;
         if input_kind == Kind::I8 {
             self.idle_pe1()?;
             self.expect(92, 0x8001_0004)?;
@@ -730,12 +798,17 @@ impl Words<'_> {
             }
         } else if nchw_scalar {
             self.common_vector_pe(units)?;
-            self.expect(83, 0x40)?;
+            self.expect(83, if pixel_major { pixels * LANES } else { LANES })?;
             self.expect(85, (4 * units) << 16)?;
-            self.expect(113, 0x4000_0001)?;
-            self.expect(114, 1)?;
-            self.expect(115, units)?;
-            self.expect(116, 0x1_0000 | units)?;
+            if pixel_major {
+                self.expect(113, 1)?;
+                self.expect(116, units)?;
+            } else {
+                self.expect(113, 0x4000_0001)?;
+                self.expect(114, 1)?;
+                self.expect(115, units)?;
+                self.expect(116, 0x1_0000 | units)?;
+            }
         } else {
             self.common_vector_pe(units)?;
             self.ensure(83, self.u(83) == pixels * 64 + 1 || (pixels == 2 && self.u(83) == 0x81), "unsupported conversion PE dimensions")?;
@@ -746,7 +819,15 @@ impl Words<'_> {
                 self.expect(88, 0x4_0000 | (pitch / 16))?;
                 self.expect(89, pixels << 16 | 4)?;
             }
-            self.expect(113, 0x2000_0000)?;
+            if flags == 0x60_0088 && self.raw(1) == 0x4040_2000 && self.raw(113) != 0x2000_0000 {
+                self.expect(113, 0x2000_0000 | pixels)?;
+                block_pitch = self.u(114);
+                self.ensure(114, (pixels + 1..=SRAM_BYTES / UNIT).contains(&block_pitch), "invalid conversion block pitch")?;
+                out_offset = self.u(104);
+                self.ensure(104, out_offset % block_pitch <= block_pitch - pixels, "conversion offset crosses a block")?;
+            } else {
+                self.expect(113, 0x2000_0000)?;
+            }
             self.expect(116, units)?;
         }
         let [input, weight, output, extra] = self.banks(120)?;
@@ -762,7 +843,7 @@ impl Words<'_> {
                 self.expect(125, 1)?;
             }
         }
-        let (in_size, out_size) = (if input_kind == Kind::F32 { 4 } else { 1 }, if output_kind == Kind::F32 { 4 } else { 1 });
+        let in_size = if input_kind == Kind::F32 { 4 } else { 1 };
         let source = self.bank(120, input, in_size * size)?;
         let constant = if let Some(fetch) = constant {
             self.ensure(131, fetch.len == 4 * size, "FP32 constant differs from the quantizer shape")?;
@@ -785,28 +866,37 @@ impl Words<'_> {
         } else {
             self.ensure(134, !nchw_scalar, "missing conversion input")?;
         }
-        let dest = self.bank(120, output, out_size * size)?;
-        self.ensure(120, disjoint((source, in_size * size), (dest, out_size * size)), "conversion operands overlap")?;
-        if let Some((at, _)) = constant {
-            self.ensure(120, disjoint((at, 4 * size), (dest, out_size * size)), "conversion result overlaps its constant")?;
-        }
-        Ok(Convert {
+        let mut conversion = Convert {
             pixels,
             pitch,
             valid,
             source,
             source_word: load.map_or(120, |t| t.word + 4),
-            dest,
+            dest: 0,
             input_kind,
             output_kind,
             function,
             constant,
-        })
+            block_pitch,
+            pixel_major,
+        };
+        let (bytes, stride, blocks) = conversion.result_layout();
+        let extent = (blocks - 1) * stride + bytes;
+        let dest = self.bank(120, output, extent)? + out_offset * UNIT;
+        self.extent(104, dest, extent, SRAM_BYTES, "SRAM conversion result")?;
+        let results = || segments(dest, stride, blocks, bytes);
+        self.ensure(120, results().all(|r| disjoint((source, in_size * size), r)), "conversion operands overlap")?;
+        if let Some((at, _)) = constant {
+            self.ensure(120, results().all(|r| disjoint((at, 4 * size), r)), "conversion result overlaps its constant")?;
+        }
+        conversion.dest = dest;
+        Ok(conversion)
     }
 
     fn vector(&self, op: u32, load: Option<&Transfer>, second: Option<&Transfer>, constant: Option<&Fetch>) -> Result<Vector> {
         let is_quant = self.raw(0) == CLS_INPUT_CONVERT;
         let pitched = !is_quant && matches!(op, 0x6080 | 0xa080) && self.raw(1) == 0x4000_0000;
+        let constant_add = op == 0x6080 && !pitched && constant.is_some();
         if pitched {
             self.ensure(126, second.is_none(), "pitched operation forbids a second operand load")?;
             self.ensure(130, constant.is_some(), "pitched operation requires a constant fetch")?;
@@ -847,7 +937,6 @@ impl Words<'_> {
         } else {
             self.expect(1, if pitched { 0x4000_0000 } else { 0x4040_2000 })?;
             self.expect(83, 1)?;
-            self.expect(94, 0x40_0000)?;
             self.expect(118, 4)?;
             if pitched {
                 self.expect(125, 0x45)?;
@@ -864,11 +953,20 @@ impl Words<'_> {
                 )?;
             }
             let u = self.u(116);
-            self.ensure(116, u > 0 && u <= BANK_UNITS as usize, "unsupported elementwise length")?;
+            self.ensure(
+                116,
+                u > 0 && u <= if constant_add { SRAM_BYTES / UNIT } else { BANK_UNITS as usize },
+                "unsupported elementwise length",
+            )?;
             self.common_vector_pe(u)?;
             offset = 0.0;
             let (width, rows) = (self.low(85), self.low(86));
             self.ensure(85, width > 0 && width * rows == u, "invalid elementwise row shape")?;
+            if constant_add && self.raw(139) != 0 {
+                self.expect(94, (16 * width) << 16)?;
+            } else {
+                self.expect(94, 0x40_0000)?;
+            }
             if pitched {
                 let row = self.high(86);
                 self.ensure(
@@ -889,7 +987,12 @@ impl Words<'_> {
             self.expect(114, if pitched && op == 0xa080 { row } else { width })?;
             self.expect(115, rows)?;
             if matches!(op, 0x6080 | 0xa080) {
-                scales = self.binary_scales(op)?;
+                if constant_add {
+                    self.expect(17, 1.0f32.to_bits() as usize)?;
+                    self.expect(21, 1.0f32.to_bits() as usize)?;
+                } else {
+                    scales = self.binary_scales(op)?;
+                }
                 self.expect(87, 1)?;
                 let repeat = rows > 1 && constant.is_none() && self.low(88) == 0;
                 self.expect(88, width << 16 | if repeat { 0 } else { row })?;
@@ -917,9 +1020,10 @@ impl Words<'_> {
         let source = self.bank(120, if binary && constant.is_none() { extra } else { first_bank }, input_extent)?;
         if let Some(load) = load {
             self.ensure(134, load.count == 1 && load.total() == input_extent, "operand load disagrees with the vector shape")?;
+            self.ensure(134, !constant_add || matches!(load.region, Region::Output), "constant add loads its tensor from OUTPUT")?;
             self.ensure(138, load.sram == source, "first operand loads into the wrong bank")?;
         } else {
-            self.ensure(134, op == 0x6080 || op == 0xa080 && constant.is_none(), "missing vector input")?;
+            self.ensure(134, !constant_add && (op == 0x6080 || op == 0xa080 && constant.is_none()), "missing vector input")?;
         }
         let operand = match (binary, second, constant) {
             (false, None, None) => {
@@ -954,7 +1058,7 @@ impl Words<'_> {
                 self.ensure(133, f.dest == self.bank(120, extra, input_extent)?, "FP32 constant loads into the wrong bank")?;
                 Some(f.dest)
             }
-            (true, None, Some(f)) if op == 0xa080 => {
+            (true, None, Some(f)) if op == 0xa080 || constant_add => {
                 self.ensure(
                     131,
                     f.len == input_bytes && f.dest == self.bank(120, extra, input_bytes)?,
@@ -989,18 +1093,33 @@ impl Words<'_> {
         })
     }
 
-    fn compact_vector(&self, load: Option<&Transfer>) -> Result<Vector> {
+    fn compact_vector(&self, b: usize, paired: bool, load: Option<&Transfer>) -> Result<Vector> {
         self.expect(1, 0x4000_0000)?;
         self.expect(17, 1.0f32.to_bits() as usize)?;
-        let packed = self.raw(83) == 0;
-        let strided = !packed && self.raw(113) >> 28 == 4;
-        let interleaved = !packed && self.raw(113) >> 28 == 2;
-        self.expect(83, usize::from(!packed))?;
-        self.expect(94, 0x40_0000)?;
-        self.expect(118, 4)?;
-        let units = if strided { self.low(116) } else { self.u(116) };
-        self.ensure(116, (1..=BANK_UNITS as usize).contains(&units), "invalid FP32 vector length")?;
-        self.common_vector_pe(units)?;
+        let packed = self.raw(83 + b) == 0;
+        let strided = !packed && self.raw(113 + b) >> 28 == 4;
+        let interleaved = !packed && self.raw(113 + b) >> 28 == 2;
+        self.expect(83 + b, usize::from(!packed))?;
+        self.expect(118 + b, 4)?;
+        let units = if strided { self.low(116 + b) } else { self.u(116 + b) };
+        self.ensure(116 + b, (1..=BANK_UNITS as usize).contains(&units), "invalid FP32 vector length")?;
+        if paired {
+            self.expect(83 + b, 1)?;
+            self.expect(113 + b, 0)?;
+            self.expect(92 + b, 0x8001_0004)?;
+            self.expect(102 + b, 0x41_0000)?;
+            self.expect(125 + b, 1)?;
+            self.ensure(
+                134 + b,
+                load.is_some_and(|t| matches!(t.region, Region::Output)),
+                "paired compaction needs an OUTPUT load on each PE",
+            )?;
+            let store_channels = if self.raw(139 + b) == 0 { LANES } else { 16 * self.high(86 + b) };
+            self.expect(94 + b, store_channels << 16)?;
+        } else {
+            self.expect(94, 0x40_0000)?;
+            self.common_vector_pe(units)?;
+        }
         let (width, input_strides, output_strides, rows, output_units) = if packed {
             self.expect(85, units << 16)?;
             let width = self.low(113);
@@ -1012,16 +1131,20 @@ impl Words<'_> {
             self.expect(114, padded)?;
             (width, [width, 0], [padded, 0], rows, padded * rows)
         } else {
-            self.one_of(125, &[1, 5])?;
-            let pitch = self.high(86);
-            let rows = self.low(86);
-            self.ensure(86, rows > 0, "empty compact copy")?;
-            self.ensure(86, (4..=BANK_UNITS as usize).contains(&pitch), "invalid source pitch for FP32 compaction")?;
-            let used = self.low(85);
-            self.ensure(85, (1..=pitch).contains(&used) && units.is_multiple_of(used * rows), "invalid compact copy extent")?;
+            self.one_of(125 + b, &[1, 5])?;
+            let pitch = self.high(86 + b);
+            let rows = self.low(86 + b);
+            self.ensure(86 + b, rows > 0, "empty compact copy")?;
+            self.ensure(86 + b, (4..=BANK_UNITS as usize).contains(&pitch), "invalid source pitch for FP32 compaction")?;
+            let used = self.low(85 + b);
+            self.ensure(85 + b, (1..=pitch).contains(&used) && units.is_multiple_of(used * rows), "invalid compact copy extent")?;
             let groups = units / (used * rows);
-            self.ensure(86, used * groups <= pitch, "FP32 copy groups exceed the input pitch")?;
-            self.expect(85, units << 16 | used)?;
+            self.ensure(86 + b, used * groups <= pitch, "FP32 copy groups exceed the input pitch")?;
+            self.expect(85 + b, units << 16 | used)?;
+            if paired {
+                self.ensure(85 + b, groups == 1 && pitch == used.next_multiple_of(4), "invalid paired compaction row pitch")?;
+                self.expect(87 + b, 0)?;
+            }
             if strided {
                 self.ensure(85, groups == 1, "the strided layout supports one group")?;
                 self.expect(125, 5)?;
@@ -1031,9 +1154,9 @@ impl Words<'_> {
                 self.expect(115, rows)?;
                 self.expect(116, rows << 16 | units)?;
             } else if groups == 1 {
-                self.one_of(87, &[0, (used << 16) as u32])?;
+                self.one_of(87 + b, &[0, (used << 16) as u32])?;
             } else {
-                self.expect(87, used << 16)?;
+                self.expect(87 + b, used << 16)?;
             }
             if interleaved {
                 let row = rows * used;
@@ -1042,23 +1165,23 @@ impl Words<'_> {
             }
             (used, [pitch, used], [used, rows * used], rows, units)
         };
-        let [input, weight, output, extra] = self.banks(120)?;
-        self.ensure(120, weight == NONE && extra == NONE, "unexpected FP32 copy bank")?;
+        let [input, weight, output, extra] = self.banks(120 + b)?;
+        self.ensure(120 + b, weight == NONE && extra == NONE, "unexpected FP32 copy bank")?;
         let layout = VectorLayout { width: width * 16, rows, input: input_strides.map(|u| u * 16), output: output_strides.map(|u| u * 16) };
-        let source_offset = self.units(84)?;
-        let dest_offset = self.units(104)?;
-        self.ensure(84, source_offset == 0 || !packed && load.is_none(), "source offset requires a resident FP32 copy")?;
-        self.ensure(104, dest_offset == 0 || !packed && self.raw(125) == 5, "destination offset requires a resident FP32 result")?;
+        let source_offset = self.units(84 + b)?;
+        let dest_offset = self.units(104 + b)?;
+        self.ensure(84 + b, source_offset == 0 || !packed && load.is_none(), "source offset requires a resident FP32 copy")?;
+        self.ensure(104 + b, dest_offset == 0 || !packed && self.raw(125 + b) == 5, "destination offset requires a resident FP32 result")?;
         let input_units = input_strides[0] * rows;
-        let source = self.bank(120, input, input_units * UNIT)? + source_offset;
-        self.extent(84, source, input_units * UNIT, SRAM_BYTES, "SRAM input")?;
+        let source = self.bank(120 + b, input, input_units * UNIT)? + source_offset;
+        self.extent(84 + b, source, input_units * UNIT, SRAM_BYTES, "SRAM input")?;
         if let Some(load) = load {
-            self.ensure(134, !packed && load.count == 1 && load.total() == input_units * UNIT, "load differs from compact copy input")?;
-            self.ensure(138, load.sram == source, "compact copy input loads into the wrong bank")?;
+            self.ensure(134 + b, !packed && load.count == 1 && load.total() == input_units * UNIT, "load differs from compact copy input")?;
+            self.ensure(138 + b, load.sram == source, "compact copy input loads into the wrong bank")?;
         }
-        let dest = self.bank(120, output, output_units * UNIT)? + dest_offset;
-        self.extent(104, dest, output_units * UNIT, SRAM_BYTES, "SRAM result")?;
-        self.ensure(120, disjoint((source, input_units * UNIT), (dest, output_units * UNIT)), "FP32 copy operands overlap")?;
+        let dest = self.bank(120 + b, output, output_units * UNIT)? + dest_offset;
+        self.extent(104 + b, dest, output_units * UNIT, SRAM_BYTES, "SRAM result")?;
+        self.ensure(120 + b, disjoint((source, input_units * UNIT), (dest, output_units * UNIT)), "FP32 copy operands overlap")?;
         Ok(Vector {
             source,
             dest,
@@ -1103,14 +1226,15 @@ impl Words<'_> {
             self.ensure(122 + pe, rows > 0 && n * rows <= BANK_UNITS as usize, "invalid reduction extent")?;
             self.one_of(121 + pe, &[(4 << 24 | width << 8 | n) as u32, (5 << 24 | width << 8 | n) as u32])?;
             self.expect(116 + pe, rows.div_ceil(16))?;
+            let softmax = self.softmax_width(width);
             self.ensure(
                 121 + pe,
                 match mode {
-                    4 => matches!(width, 9 | 16) || width.is_multiple_of(SUM_BLOCK) && width <= MAX_SUM,
-                    5 => width == 9,
+                    4 => matches!(width, 9 | 16) || width.is_multiple_of(SUM_BLOCK) && width <= MAX_SUM || softmax,
+                    5 => width == 9 || softmax,
                     _ => false,
                 },
-                "no recording covers a sum of this width",
+                if mode == 5 { "no recording covers a maximum of this width" } else { "no recording covers a sum of this width" },
             )?;
             if self.raw(177) == 0x8001_0000 {
                 self.ensure(122 + pe, matches!(rows, 1 | 16), "unsupported single-PE reduction row count")?;
@@ -1121,7 +1245,14 @@ impl Words<'_> {
         } else {
             self.expect(1, 0x4000_0000)?;
             self.expect(92 + pe, 0x8001_0004)?;
-            self.expect(85 + pe, units << 16)?;
+            let requested = self.high(85 + pe);
+            let short = pe == PE1
+                && op == 0x8080
+                && self.raw(113 + pe) != 0
+                && self.softmax_width(self.low(75))
+                && requested == units + self.low(75).div_ceil(16)
+                && requested == self.high(85);
+            self.expect(85 + pe, (if short { requested } else { units }) << 16)?;
             self.one_of(125 + pe, if op == 0x4080 || op == 0x8080 && self.raw(113 + pe) != 0 { &[1, 5] } else { &[1] })?;
             if matches!(op, 0x4080 | 0xc080) {
                 self.expect(17, 1.0f32.to_bits() as usize)?;
@@ -1138,10 +1269,11 @@ impl Words<'_> {
             if b != NONE {
                 if self.raw(75) != 0 {
                     let width = self.low(75);
+                    let softmax = matches!(op, 0xc080 | 0x8080) && self.softmax_width(width);
                     row = width.next_multiple_of(16);
                     self.ensure(
                         75,
-                        (width == 9 || width.is_multiple_of(16))
+                        (width == 9 || width.is_multiple_of(16) || softmax)
                             && (1..=0xff).contains(&(row / 16))
                             && count.is_multiple_of(row)
                             && (self.raw(177) != 0x8001_0000 || count / row <= 16),
@@ -1151,13 +1283,18 @@ impl Words<'_> {
                     repeat = count / row;
                     let mut output_pitch = row;
                     if op == 0x8080 && self.raw(113 + pe) != 0 {
-                        self.ensure(75, width == 9, "padded broadcast result expects nine live values")?;
-                        self.expect(125 + pe, 5)?;
+                        self.ensure(75, width == 9 || softmax, "padded broadcast result expects nine live values or a softmax row")?;
+                        self.expect(125 + pe, if softmax { 1 } else { 5 })?;
                         self.expect(113 + pe, 0x2000_0000 | (row / 16))?;
                         output_pitch = row.next_multiple_of(64);
                         self.expect(114 + pe, output_pitch / 16)?;
                     }
-                    layout = Some(VectorRows { width, input_pitch: row, output_pitch });
+                    layout = Some(VectorRows {
+                        width,
+                        input_pitch: row,
+                        output_pitch,
+                        probabilities: op == 0x8080 && softmax && self.raw(113 + pe) != 0,
+                    });
                 } else if self.raw(87 + pe) != 0 {
                     self.expect(87 + pe, 1)?;
                     repeat = self.high(88 + pe) * 16;
@@ -1214,6 +1351,10 @@ impl Words<'_> {
         Ok(alu)
     }
 
+    fn softmax_width(&self, width: usize) -> bool {
+        self.raw(205) != NO_BANKS && softmax_width(width)
+    }
+
     /// Words 17 and 21 scale the operands in the first and last bank of word 120. An operation with
     /// two DRAM operands loads its first one into the last bank.
     /// Only additions of two DRAM operands have recordings with factors other than one.
@@ -1247,8 +1388,17 @@ impl Words<'_> {
             if kind == Kind::F32 { "expected a row or column transpose" } else { "invalid transpose width" },
         )?;
         let lanes = if kind == Kind::F32 { 16 } else { LANES };
-        let input_units = columns.div_ceil(lanes);
         let group_units = (self.u(6) >> 16) & 0xff;
+        let blocked = kind == Kind::I8 && self.raw(113) == 0x4000_0040;
+        let columns = if blocked {
+            self.ensure(114, rows <= LANES && columns == group_units * LANES && group_units > 1, "invalid blocked transpose dimensions")?;
+            self.expect(115, LANES)?;
+            self.expect(116, LANES << 16 | columns)?;
+            LANES
+        } else {
+            columns
+        };
+        let input_units = columns.div_ceil(lanes);
         self.ensure(6, group_units >= input_units && group_units.is_multiple_of(input_units), "invalid transpose group count")?;
         let groups = group_units / input_units;
         self.ensure(6, kind == Kind::I8 || groups == 1, "FP32 transpose expects one matrix")?;
@@ -1262,9 +1412,16 @@ impl Words<'_> {
             self.expect(6, last_chunk)?;
         }
         self.expect(92, 0x8001_0008)?;
-        self.expect(94, 0x40_0000)?;
+        let assembled_rows = self.high(94);
+        let assembly = kind == Kind::I8 && self.raw(125) == 1 && self.raw(139) != 0;
+        self.ensure(
+            94,
+            assembled_rows == LANES || assembly && assembled_rows > LANES && assembled_rows.is_multiple_of(LANES),
+            "unsupported transpose store height",
+        )?;
+        self.expect(94, assembled_rows << 16)?;
         self.expect(102, 0x41_0000)?;
-        self.expect(113, 0x2000_0000 | (input_units * lanes))?;
+        self.expect(113, if blocked { 0x4000_0040 } else { 0x2000_0000 | (input_units * lanes) })?;
         self.expect(118, if kind == Kind::F32 { 4 } else { 0 })?;
         let load = self.main_load(134, kind)?;
         self.one_of(
@@ -1272,14 +1429,25 @@ impl Words<'_> {
             match (kind, load.is_some()) {
                 (Kind::F32, true) => &[1],
                 (Kind::F32, false) => &[1, 5],
+                (Kind::I8, true) => &[1, 5],
                 _ => &[5],
             },
         )?;
-        // Driving INT8 transpose can load the matrix from OUTPUT with bit 2 set.
+        if kind == Kind::I8 && !blocked && load.is_some() && self.raw(125) == 5 {
+            self.one_of(210, &[0, 4])?;
+        }
+        // INT8 transpose can load the matrix from OUTPUT with bit 2 set.
         if kind == Kind::I8
             && let Some(load) = &load
         {
             self.ensure(134, matches!(load.region, Region::Output), "INT8 transpose loads only from OUTPUT")?;
+        }
+        if blocked {
+            self.ensure(
+                134,
+                load.as_ref().is_some_and(|l| l.count == groups && l.bytes == rows * UNIT),
+                "blocked transpose needs one load segment per channel block",
+            )?;
         }
         self.idle_pe1()?;
         let [input, weight, output, extra] = self.banks(120)?;
@@ -1296,7 +1464,7 @@ impl Words<'_> {
         if let Some(load) = &load {
             self.ensure(134, load.sram == source && load.total() == input_bytes, "transpose load differs from its input")?;
         }
-        Ok((Transpose { source, dest, rows, columns, groups, kind }, load))
+        Ok((Transpose { source, dest, rows, columns, groups, kind, assembled_rows }, load))
     }
 
     fn copy_units(&self, step: &mut Step) -> Result<Kind> {
@@ -1309,7 +1477,6 @@ impl Words<'_> {
         self.expect(92, 0x8001_0004)?;
         self.expect(94, 0x40_0000)?;
         self.expect(102, 0x41_0000)?;
-        self.expect(125, 5)?;
         self.idle_pe1()?;
         let units = if view { self.u(116) } else { self.high(85) };
         let (rows, cols, kind, load, name, operation) = if view {
@@ -1354,30 +1521,48 @@ impl Words<'_> {
         let source = self.bank(120, input, bytes)?;
         let dest = self.bank(120, output, bytes)?;
         self.ensure(120, disjoint((source, bytes), (dest, bytes)), format!("{name} operands overlap"))?;
+        self.one_of(125, if load.as_ref().is_some_and(|l| matches!(l.region, Region::Output) && l.count == 1) { &[1, 5] } else { &[5] })?;
         if let Some(load) = &load {
             self.ensure(134, load.total() == bytes, "INT8 load differs from the copy size")?;
             self.ensure(138, load.sram == source, "INT8 copy loads into the wrong bank")?;
         }
         step.loads.extend(load);
-        step.compute = Compute::Copy(unit_transpose(source, dest, rows, cols, kind));
+        step.compute = if view {
+            let span = Span { source, dest, count: bytes };
+            Compute::Int8View { span, live: bytes }
+        } else {
+            Compute::Copy(unit_transpose(source, dest, rows, cols, kind))
+        };
         step.kind = operation;
         Ok(kind)
     }
 
     fn dot(&self, op: u32, kind: Kind) -> Result<Dot> {
         let mode = self.word(1);
+        let wide_matrix = wide_tensor_matrix(kind, mode, op, self.high(99), self.low(94));
+        let fixed_affine = kind == Kind::I8 && fixed_affine_mac(mode, op);
         let affine = match (kind, mode, op) {
             (Kind::F32, 0x2000_0000, 0x80) => Some((fp24::truncate(self.finite(17)?), 0.0)),
-            (Kind::I8, 0x2100_2000 | 0x2000_0800, 0x188) => {
+            (Kind::F32, _, _) if wide_matrix => Some((fp24::truncate(self.finite(17)?), 0.0)),
+            (Kind::I8, 0x2100_2000 | 0x2000_0800 | 0x2000_0200, 0x188) => {
                 let scale = self.finite(17)?;
                 let offset = self.finite(18)?;
                 self.expect(16, offset.to_bits() as usize)?;
                 self.expect(21, scale.to_bits() as usize)?;
                 Some((fp24::truncate(scale), fp24::truncate(offset)))
             }
+            (Kind::I8, _, _) if fixed_affine => {
+                let scale = self.finite(17)?;
+                let offset = self.finite(18)?;
+                if op & 1 != 0 {
+                    self.expect(16, offset.to_bits() as usize)?;
+                    self.expect(21, scale.to_bits() as usize)?;
+                }
+                Some((fp24::truncate(scale), fp24::truncate(offset)))
+            }
             _ => None,
         };
-        let tensor_weights = affine.is_some() && mode != 0x2000_0800;
+        let tensor_weights = affine.is_some() && mode != 0x2000_0800 && !fixed_affine;
         let average = if self.raw(10) == 0x4000_0000 {
             self.expect(10, 0x4000_0000)?;
             self.ensure(0, kind == Kind::I8, "global average requires INT8 results")?;
@@ -1414,7 +1599,7 @@ impl Words<'_> {
             0 => Activation::None,
             f @ (0x400 | 0xc00) => {
                 let floor = self.finite(20)?;
-                if secondary_prefix {
+                if secondary_prefix || fixed_affine && op & 1 != 0 {
                     self.expect(19, floor.to_bits() as usize)?;
                 }
                 let ceil = if f == 0xc00 { self.finite(23)? } else { f32::INFINITY };
@@ -1455,7 +1640,9 @@ impl Words<'_> {
             if affine.is_some() {
                 self.ensure(
                     99 + block,
-                    pe.window.kernel == 1 && pe.filter_channels == pe.channels && pe.channels <= LANES && pe.outputs == LANES,
+                    pe.window.kernel == [1, 1]
+                        && pe.filter_channels == pe.channels
+                        && (wide_matrix || (fixed_affine || pe.channels <= LANES) && pe.outputs == LANES),
                     "unsupported affine MAC geometry",
                 )?;
                 self.expect(107 + block, 0)?;
@@ -1467,12 +1654,51 @@ impl Words<'_> {
             self.ensure(11, pes.iter().all(|p| p.pixels() == self.u(11)), "global average PEs must each cover all pixels")?;
         }
         for (i, pe) in pes.iter().enumerate() {
+            let w = &pe.window;
+            let gap_rows = (pe.in_stride - w.input_pixels()) / w.input_w;
+            if w.kernel[0] != 1 && gap_rows != 0 {
+                // The 7x7 split keeps the full block pitch on the first PE and packs the bottom
+                // tile on the other. The last strided window can use less than the full bottom pad.
+                let stride = w.stride[0];
+                let filter = (w.kernel[0] - 1) * w.dilation + 1;
+                let last_head = (w.out_h - 1) * stride + filter;
+                let tail = (w.kernel == [7, 7] && w.padding[0] == filter / 2 && w.padding[1] == 0 && last_head == w.input_h + w.padding[0])
+                    .then(|| {
+                        pes.iter().find(|other| {
+                            let tail = &other.window;
+                            let last_tail = (tail.out_h - 1) * stride + filter;
+                            other.base != pe.base
+                                && pe.channels > LANES
+                                && pe.channels == other.channels
+                                && pe.filter_channels == other.filter_channels
+                                && pe.outputs == other.outputs
+                                && tail.kernel == w.kernel
+                                && tail.dilation == w.dilation
+                                && tail.stride == w.stride
+                                && tail.input_w == w.input_w
+                                && tail.out_w == w.out_w
+                                && tail.pad_code == w.pad_code
+                                && tail.padding[0] == 0
+                                && tail.padding[2..] == w.padding[2..]
+                                && last_tail == tail.input_h + tail.padding[1]
+                                && (tail.padding[1]..tail.padding[1] + stride).contains(&w.padding[0])
+                                && other.in_stride == tail.input_pixels()
+                        })
+                    })
+                    .flatten();
+                let split = tail.map_or(gap_rows <= (filter - 1).div_ceil(2), |tail| {
+                    (w.out_h * stride)
+                        .checked_sub(w.padding[0])
+                        .is_some_and(|start| start < w.input_h && start + tail.window.input_h == w.input_h + gap_rows)
+                });
+                self.ensure(101 + pe.base, split, "unsupported gap between input blocks")?;
+            }
             let result = || pe.result_segments(kind, average.is_some());
             for input in &pes {
                 if tensor_weights {
                     self.ensure(
                         120 + pe.base,
-                        result().all(|area| disjoint(area, (input.weights, input.weight_rows() * LANES))),
+                        result().all(|area| disjoint(area, (input.weights, input.weight_rows() * input.outputs))),
                         "convolution result overlaps a matrix operand",
                     )?;
                 }
@@ -1495,17 +1721,26 @@ impl Words<'_> {
     }
 
     fn dot_loads(&self, dot: &Dot, step: &mut Step) -> Result<()> {
+        use DotOperand::{Image, Matrix, Residual};
+        let wide_matrix = wide_tensor_matrix(dot.kind, self.raw(1), self.raw(13), self.high(99), self.low(94));
         for b in [0, PE1] {
             let main = self.main_load(134 + b, Kind::I8)?;
             let Some(pe) = dot.pes.iter().find(|p| p.base == b) else {
+                let second = if dot.residual.is_some() { self.second_load(126 + b, Kind::I8)? } else { None };
+                self.ensure(134 + b, second.is_none() || main.is_some(), "idle residual prefetch needs both operands")?;
                 if let Some(load) = main {
-                    self.ensure(134 + b, self.idle_mac_prefetch(dot, &load), "unexpected prefetch on an idle MAC PE")?;
+                    self.ensure(134 + b, self.next_mac_load(dot, &load, second.is_some()), "unexpected prefetch on an idle MAC PE")?;
+                    self.check_dot_load(dot, &load, None)?;
+                    step.loads.push(load);
+                }
+                if let Some(load) = second {
+                    self.ensure(126 + b, self.next_mac_load(dot, &load, false), "unexpected image prefetch on an idle MAC PE")?;
                     self.check_dot_load(dot, &load, None)?;
                     step.loads.push(load);
                 }
                 continue;
             };
-            if dot.tensor_weights {
+            if dot.tensor_weights && (!wide_matrix || main.as_ref().is_some_and(|load| load.sram == pe.weights)) {
                 let load = main.ok_or_else(|| self.error(134 + b, "missing INT8 matrix operand"))?;
                 self.ensure(
                     134 + b,
@@ -1513,61 +1748,107 @@ impl Words<'_> {
                     "INT8 matrix load differs from the weight geometry",
                 )?;
                 self.ensure(138 + b, load.sram == pe.weights, "INT8 matrix loads into the wrong bank")?;
-                self.check_dot_load(dot, &load, None)?;
+                self.check_dot_load(dot, &load, Some((pe, Matrix)))?;
                 step.loads.push(load);
             } else if let Some(load) = main {
-                let residual = pe.residual == Some(load.sram);
-                self.ensure(138 + b, residual || load.sram == pe.source, "load destination disagrees with operand bank")?;
-                self.check_dot_load(dot, &load, Some((pe, residual)))?;
+                let role = if pe.residual == Some(load.sram) {
+                    Some((pe, Residual))
+                } else if pe.source == load.sram {
+                    Some((pe, Image))
+                } else {
+                    dot.pes.iter().find(|p| p.source == load.sram).map(|p| (p, Image))
+                };
+                self.ensure(
+                    138 + b,
+                    role.is_some() || !dot.tensor_weights && self.next_mac_load(dot, &load, false),
+                    "load destination disagrees with operand bank",
+                )?;
+                self.ensure(138 + b, !wide_matrix || load.sram == pe.source, "shared matrix load must supply its own image")?;
+                self.check_dot_load(dot, &load, role)?;
                 step.loads.push(load);
             }
             if (pe.residual.is_some() || dot.tensor_weights)
                 && let Some(load) = self.second_load(126 + b, Kind::I8)?
             {
                 self.ensure(129 + b, load.sram == pe.source, "load destination disagrees with convolution input bank")?;
-                self.check_dot_load(dot, &load, Some((pe, false)))?;
+                self.check_dot_load(dot, &load, Some((pe, Image)))?;
                 step.loads.push(load);
             }
         }
         Ok(())
     }
 
-    fn idle_mac_prefetch(&self, dot: &Dot, load: &Transfer) -> bool {
-        // The FP32 residual pass can prefetch the next tile's image through idle PE1.
-        dot.kind == Kind::F32
-            && dot.residual.is_some()
+    fn next_mac_load(&self, dot: &Dot, load: &Transfer, residual: bool) -> bool {
+        // The next PE0 tile's image can use either main DMA slot. In the tiled INT8
+        // form and the residual pair, idle PE1 fetches the next tile's packed weights.
+        dot.pes.len() == 1
             && self.raw(215) != 0
             && self.next.is_some_and(|next| {
-                let bank = next.get(120) as u8 as usize;
+                let [bank, weights, _, residual_bank] = next.get(120).to_le_bytes();
                 let pixels = next.low(97) as usize * next.high(98) as usize;
                 let groups = (next.high(97) as usize).div_ceil(LANES);
-                next.get(0) == CLS_LINEAR
-                    && next.get(13) & 0x1_6280 == 0x1_6280
+                let class = if dot.kind == Kind::F32 { CLS_LINEAR } else { CLS_CONV_INT8 };
+                let residual_pass = dot.kind == Kind::F32 && dot.residual.is_some() && next.get(13) & 0x1_6280 == 0x1_6280;
+                let (bank, pixels, groups, packed) = if residual {
+                    (
+                        residual_bank,
+                        next.get(96) as usize,
+                        next.low(94) as usize / LANES,
+                        residual_pass && next.get(106) == 0 && next.low(102) == 0,
+                    )
+                } else {
+                    (bank, pixels, groups, next.get(103) == 0 && next.high(101) == 0)
+                };
+                let legacy = residual_pass && load.word == 219 && !residual;
+                let kernel = next.low(99) as usize;
+                let rows = next.high(99) as usize * (kernel >> 11) * (kernel >> 6 & 31);
+                let tiled = (dot.residual.is_none() || residual_pass)
+                    && matches!(load.region, Region::Output)
+                    && next.get(13) & 0x1_0280 == 0x1_0280
+                    && next.get(205) == NO_BANKS
+                    && next.get(130) == 0
+                    && self.raw(210) & !4 == 0x40
+                    && self.raw(218) as usize == SRAM_BASE + usize::from(weights) * BANK_UNITS as usize
+                    && (self.raw(216) >> 16) as usize * UNIT == rows * next.low(94) as usize
+                    && (load.count == 1 || load.count == groups && load.bytes == pixels * LANES);
+                next.get(0) == class
+                    && (legacy || tiled)
                     && next.high(2) as usize == dot.layer
-                    && bank * BANK_BYTES == load.sram
-                    && next.get(103) == 0
-                    && next.high(101) == 0
+                    && usize::from(bank) * BANK_BYTES == load.sram
+                    && packed
                     && next.get(126) == 0
                     && next.get(134) == 0
                     && load.total() == pixels * groups * LANES
             })
     }
 
-    fn check_dot_load(&self, dot: &Dot, load: &Transfer, role: Option<(&Pe, bool)>) -> Result<()> {
+    fn check_dot_load(&self, dot: &Dot, load: &Transfer, role: Option<(&Pe, DotOperand)>) -> Result<()> {
+        use DotOperand::{Image, Matrix, Residual};
         let area = (load.sram, load.total());
-        if let Some((pe, residual)) = role {
-            let expected = if residual { pe.pixels() * pe.outputs } else { pe.window.input_pixels() * pe.channels.next_multiple_of(LANES) };
+        if let Some((pe, role)) = role {
+            let expected = match role {
+                Image => pe.window.input_pixels() * pe.channels.next_multiple_of(LANES),
+                Residual => pe.pixels() * pe.outputs,
+                Matrix => pe.weight_rows() * pe.outputs,
+            };
             self.ensure(load.word, area.1 == expected, "convolution load differs from the operand extent")?;
+            if role != Matrix {
+                let offset = if role == Image { 103 } else { 106 };
+                self.expect(offset + pe.base, 0)?;
+            }
         }
         for pe in &dot.pes {
             // Both PEs can share an input supplied by one load. It must cover that entire operand.
             let covered = |(at, len): (usize, usize)| at >= area.0 && at + len <= area.0 + area.1;
-            let image = role.is_some_and(|(_, r)| !r) && area.0 == pe.source && pe.input_segments().all(covered);
-            let residual = role.is_some_and(|(_, r)| r) && Some(area.0) == pe.residual && pe.residual_segments().all(covered);
+            let image = role.is_some_and(|(_, r)| r == Image) && area.0 == pe.source && pe.input_segments().all(covered);
+            let residual = role.is_some_and(|(_, r)| r == Residual) && Some(area.0) == pe.residual && pe.residual_segments().all(covered);
+            let weights = (pe.weights, pe.weight_rows() * pe.outputs);
+            let matrix = role.is_some_and(|(_, r)| r == Matrix) && area.0 == pe.weights && covered(weights);
             self.ensure(
                 load.word,
                 (image || pe.input_segments().all(|input| disjoint(area, input)))
-                    && (residual || pe.residual_segments().all(|input| disjoint(area, input))),
+                    && (residual || pe.residual_segments().all(|input| disjoint(area, input)))
+                    && (!dot.tensor_weights || matrix || disjoint(area, weights)),
                 "convolution load overlaps another operand",
             )?;
         }
@@ -1606,13 +1887,18 @@ impl Words<'_> {
         self.ensure(98 + b, input_w > 0 && self.low(98 + b) == outputs, "invalid input width or repeated output length")?;
         let filter_channels = self.high(99 + b);
         let shape = self.low(99 + b);
-        let kernel = (shape >> 6) & 31;
+        let kernel = [shape >> 11, (shape >> 6) & 31];
         let depthwise = filter_channels == 1 && channels != 1;
+        let supported = match kernel {
+            [1, 1] | [3, 3] => true,
+            [1, 3] | [7, 7] => !depthwise,
+            [5, 5] => depthwise && kind == Kind::I8,
+            [6, 6] => filter_channels == RGB,
+            _ => false,
+        };
         self.ensure(
             99 + b,
-            (matches!(kernel, 1 | 3) || kind == Kind::I8 && (kernel == 5 && depthwise || kernel == 7 && !depthwise))
-                && shape == kernel << 11 | kernel << 6
-                && (filter_channels == channels || (filter_channels == 1 && channels <= outputs)),
+            supported && shape & 63 == 0 && (filter_channels == channels || filter_channels == 1 && channels <= outputs),
             "unsupported filter geometry",
         )?;
         let chunk = self.u(92 + b);
@@ -1626,18 +1912,33 @@ impl Words<'_> {
         self.expect(93 + b, rem << 26 | (px - rem))?;
         let pad = self.word(100 + b);
         let padding = std::array::from_fn(|i| ((pad >> (6 * i)) & 0x3f) as usize);
-        self.ensure(100 + b, padding.iter().all(|&v| v <= kernel / 2), "unsupported convolution padding")?;
-        let stride = self.low(101 + b) & 0xf;
-        self.ensure(101 + b, matches!(stride, 1 | 2), "unsupported stride")?;
+        let dilation = self.high(102 + b) & 63;
+        self.ensure(
+            102 + b,
+            dilation == 1 || matches!(dilation, 2 | 4) && kernel == [3, 3] && !depthwise && kind == Kind::I8,
+            "unsupported convolution dilation",
+        )?;
+        let effective = kernel.map(|k| (k - 1) * dilation + 1);
+        self.ensure(100 + b, padding.iter().enumerate().all(|(i, &v)| v <= effective[i / 2] / 2), "unsupported convolution padding")?;
+        let stride = [(self.low(101 + b) >> 5) & 7, self.low(101 + b) & 0xf];
+        self.ensure(
+            101 + b,
+            matches!(
+                (kernel, kind, stride),
+                ([1, 1] | [3, 3] | [5, 5], _, [1, 1] | [2, 2])
+                    | ([1, 3], Kind::I8, [1, 1])
+                    | ([1, 3], Kind::F32, [1, 2])
+                    | ([6, 6], Kind::I8, [2, 2])
+                    | ([7, 7], Kind::I8, [1, 1] | [2, 2])
+                    | ([7, 7], Kind::F32, [1, 1])
+            ),
+            "unsupported stride",
+        )?;
         // Each resident block can include rows outside this PE's window.
         let resident = !average;
         let skip = self.high(101 + b);
-        self.ensure(
-            101 + b,
-            skip == 0 || (resident && skip.is_multiple_of(input_w) && (kernel == 1 || skip / input_w <= kernel / 2)),
-            "unsupported gap between input blocks",
-        )?;
-        self.expect(101 + b, skip << 16 | (stride * 2) << 4 | stride)?;
+        self.ensure(101 + b, skip == 0 || resident && skip.is_multiple_of(input_w), "unsupported gap between input blocks")?;
+        self.expect(101 + b, skip << 16 | stride[0] << 5 | stride[1])?;
         // A load packs its blocks, so only an image already in SRAM has gaps. PE1 can share PE0's input.
         let input_bank = if input == NONE { first[0] } else { input };
         let writes_input = |slot| {
@@ -1658,11 +1959,12 @@ impl Words<'_> {
         let [top, bottom, left, right] = padding;
         self.ensure(
             95 + b,
-            (out_w - 1) * stride + kernel <= input_w + left + right && (out_h - 1) * stride + kernel <= input_h + top + bottom,
+            (out_w - 1) * stride[1] + effective[1] <= input_w + left + right
+                && (out_h - 1) * stride[0] + effective[0] <= input_h + top + bottom,
             "convolution window exceeds the loaded image and padding",
         )?;
         let residual_gap = if residual && resident { self.low(102 + b) } else { 0 };
-        self.expect(102 + b, 0x41_0000 | residual_gap)?;
+        self.expect(102 + b, (dilation << 6 | dilation) << 16 | residual_gap)?;
         self.expect(119 + b, (1 << 30) / out_w + 1)?;
         let pword = if secondary_prefix { 109 + b } else { 107 + b };
         let pos = self.u(pword);
@@ -1691,7 +1993,8 @@ impl Words<'_> {
                 self.ensure(114 + b, stride >= px && stride.is_multiple_of(out_w), "invalid result block pitch")?;
                 self.ensure(
                     104 + b,
-                    out_offset % stride <= stride - px && out_offset.is_multiple_of(out_w),
+                    out_offset.is_multiple_of(out_w)
+                        && (out_offset % stride <= stride - px || kernel == [1, 1] && stride > px && self.raw(125 + b) & 4 != 0),
                     "result offset lies outside its block",
                 )?;
                 out_stride = Some(stride);
@@ -1728,7 +2031,8 @@ impl Words<'_> {
         let input_bytes = ((channels.div_ceil(LANES) - 1) * in_stride + in_px) * LANES;
         let source = self.bank(120 + b, input_bank, input_bytes)? + input_offset * LANES;
         self.extent(103 + b, source, input_bytes, SRAM_BYTES, "SRAM input")?;
-        let weights = self.bank(120 + b, if weight == NONE { first[1] } else { weight }, UNIT)?;
+        let weight_bytes = if tensor_weights { filter_channels * kernel[0] * kernel[1] * outputs } else { UNIT };
+        let weights = self.bank(120 + b, if weight == NONE { first[1] } else { weight }, weight_bytes)?;
         let output_bytes = if let Some(stride) = out_stride {
             if int8 { ((outputs / LANES - 1) * stride + px) * UNIT } else { (px - 1) * stride * UNIT + outputs * 4 }
         } else {
@@ -1793,7 +2097,7 @@ impl Words<'_> {
             in_stride,
             out_stride,
             out_interleaved,
-            window: Window { input_h, input_w, out_h, out_w, kernel, stride, padding, pad_code: (pad >> 24) as i8 },
+            window: Window { input_h, input_w, out_h, out_w, kernel, stride, dilation, padding, pad_code: (pad >> 24) as i8 },
         })
     }
 
@@ -1848,9 +2152,12 @@ impl Words<'_> {
         let (mut loads, mut spans) = (Vec::new(), Vec::new());
         for &b in if both { &[0, PE1][..] } else { &[0] } {
             let (rows, width, px) = self.rgb_shape(b)?;
-            let count = RGB * px;
+            let pitch = (RGB * width).next_multiple_of(UNIT);
+            let padded = both && pitch != RGB * width;
+            self.ensure(95 + b, padded.then_some(width) == self.limits.padded_rgb_width, "RGB row pitch disagrees with INPUT")?;
+            let count = if both { pitch * rows } else { RGB * px };
             self.ensure(95 + b, count.is_multiple_of(UNIT), "RGB rows do not fill 64-byte units")?;
-            self.ensure(95 + b, !both || (RGB * width).is_multiple_of(UNIT), "padded RGB rows are unsupported")?;
+            self.ensure(85 + b, count / UNIT <= 0xffff, "RGB transfer has too many units")?;
             let units = count / UNIT;
             for (w, v) in [
                 (83, px * 64),
@@ -1870,6 +2177,7 @@ impl Words<'_> {
                 self.expect(w + b, v)?;
             }
             let (load, dest) = self.rgb_banks(b, Kind::U8, count, count)?;
+            self.ensure(136 + b, !padded || load.dram.is_multiple_of(pitch), "padded RGB load must start at a row")?;
             spans.push(Span { source: load.sram, dest, count });
             loads.push(load);
         }
@@ -1903,7 +2211,7 @@ impl Words<'_> {
         Ok((load, Span { source, dest, count: px }))
     }
 
-    /// RGB rows to the 3x3 patches of a stem with stride 2, the only patches in the recorded graphs.
+    /// RGB rows to the patches of a stride-2 stem.
     fn patches(&self) -> Result<(Vec<Transfer>, Vec<ImagePe>)> {
         self.expect(1, 0x2000_0000)?;
         // The first command has no earlier result to store, and another class.
@@ -1915,21 +2223,27 @@ impl Words<'_> {
             self.ensure(96 + b, 2 * px <= 0xffff, "too many patches in one command")?;
             let (input_h, input_w) = (self.low(97 + b), self.high(98 + b));
             self.ensure(98 + b, input_h > 0 && input_w > 0, "empty RGB image")?;
-            self.ensure(98 + b, (RGB * input_w).is_multiple_of(UNIT), "padded RGB rows are unsupported")?;
-            let units = RGB * input_w / UNIT;
+            let live = RGB * input_w;
+            let units = live.div_ceil(UNIT);
+            self.ensure(77 + b, units < 512 && live.is_multiple_of(4), "RGB row pitch or last-unit count is unsupported")?;
+            let last = ((live - 1) % UNIT + 1) / 4;
+            let kernel = (self.low(99 + b) >> 6) & 31;
+            self.ensure(99 + b, matches!(kernel, 3 | 6 | 7), "unsupported RGB patch geometry")?;
+            let taps = RGB * kernel * kernel;
+            let lanes = taps.next_multiple_of(LANES);
             for (w, v) in [
-                (77, (0x8000 | units << 6 | (UNIT / 4)) << 16 | units << 5),
+                (77, (0x8000 | units << 6 | last) << 16 | units << 5),
                 (79, px << 16 | (2 * px)),
                 (80, out_w << 16 | out_h),
                 (92, 0x8001_0007),
-                (94, if first { PATCH_LANES } else { LANES } << 16 | LANES),
+                (94, (if first { taps } else { lanes }) << 16 | lanes),
                 (97, RGB << 16 | input_h),
                 (98, input_w << 16),
-                (99, RGB << 16 | 3 << 11 | 3 << 6),
+                (99, RGB << 16 | kernel << 11 | kernel << 6),
                 (101, 0x42),
                 (102, 0x41_0000),
                 (113, 0x2000_0000),
-                (116, px),
+                (116, px * (lanes / LANES)),
                 (125, 1),
             ] {
                 self.expect(w + b, v)?;
@@ -1939,22 +2253,32 @@ impl Words<'_> {
             let [top, bottom, left, right] = padding;
             self.ensure(
                 100 + b,
-                padding.iter().all(|&p| p <= 1)
-                    && 2 * (out_w - 1) + 3 <= input_w + left + right
-                    && 2 * (out_h - 1) + 3 <= input_h + top + bottom,
+                padding.iter().all(|&p| p <= kernel / 2)
+                    && 2 * (out_w - 1) + kernel <= input_w + left + right
+                    && 2 * (out_h - 1) + kernel <= input_h + top + bottom,
                 "patches exceed the RGB rows and padding",
             )?;
-            let (load, dest) = self.rgb_banks(b, Kind::I8, input_h * units * UNIT, px * LANES)?;
+            let (load, dest) = self.rgb_banks(b, Kind::I8, input_h * units * UNIT, px * lanes)?;
             pes.push(ImagePe {
                 source: load.sram,
                 dest,
                 channels: RGB,
-                window: Window { input_h, input_w, out_h, out_w, kernel: 3, stride: 2, padding, pad_code: (pad >> 24) as i8 },
+                window: Window {
+                    input_h,
+                    input_w,
+                    out_h,
+                    out_w,
+                    kernel: [kernel; 2],
+                    stride: [2; 2],
+                    dilation: 1,
+                    padding,
+                    pad_code: (pad >> 24) as i8,
+                },
             });
             loads.push(load);
         }
-        let areas = |pe: &ImagePe| [(pe.source, RGB * pe.window.input_pixels()), (pe.dest, LANES * pe.window.pixels())];
-        self.rgb_apart(&pes.iter().flat_map(areas).collect::<Vec<_>>())?;
+        let areas = |(pe, load): (&ImagePe, &Transfer)| [(pe.source, load.total()), (pe.dest, pe.patch_bytes())];
+        self.rgb_apart(&pes.iter().zip(&loads).flat_map(areas).collect::<Vec<_>>())?;
         Ok((loads, pes))
     }
 
@@ -2139,7 +2463,17 @@ impl Words<'_> {
                 source,
                 dest: self.bank(120 + b, output, channels * px)?,
                 channels,
-                window: Window { input_h, input_w, out_h, out_w, kernel, stride, padding, pad_code: (pad >> 24) as i8 },
+                window: Window {
+                    input_h,
+                    input_w,
+                    out_h,
+                    out_w,
+                    kernel: [kernel; 2],
+                    stride: [stride; 2],
+                    dilation: 1,
+                    padding,
+                    pad_code: (pad >> 24) as i8,
+                },
             });
         }
         for (i, pe) in pes.iter().enumerate() {
@@ -2206,9 +2540,77 @@ fn unit_transpose(source: usize, dest: usize, rows: usize, cols: usize, kind: Ki
 }
 
 impl Step {
+    pub(crate) fn bind_int8_view(&mut self, next: &Self, store: Option<&Self>) {
+        let Compute::Int8View { span, live } = &mut self.compute else { return };
+        let stored = store.is_some_and(|step| {
+            matches!(step.stores.as_slice(), [t] if step.kind == "store-int8" && t.sram == span.dest && t.count == 1 && t.bytes == span.count)
+        });
+        if !stored || !next.stores.is_empty() || !next.fetches.is_empty() || !next.prefixes.is_empty() {
+            return;
+        }
+        // A following update supplies the live blocks of a rounded view before its first store.
+        let block_live = match (&next.compute, next.loads.as_slice()) {
+            (Compute::Copy(copies), []) => match copies.as_slice() {
+                [c] if c.source == span.source
+                    && c.dest == span.dest
+                    && c.blocks == 1
+                    && c.kind != Some(Kind::F32)
+                    && c.bytes.next_multiple_of(LANES * UNIT) == span.count =>
+                {
+                    c.bytes
+                }
+                _ => return,
+            },
+            (Compute::None, [load])
+                if matches!(load.region, Region::Output)
+                    && load.word == 134
+                    && load.sram == span.dest
+                    && load.kind != Some(Kind::F32)
+                    && load.bytes.next_multiple_of(LANES * UNIT) * load.count == span.count =>
+            {
+                load.total()
+            }
+            _ => return,
+        };
+        if (1..span.count).contains(&block_live) {
+            *live = block_live;
+        }
+    }
+
     pub(crate) fn bind_split_prefetch(&mut self, next: &Self) -> Result<()> {
         let Compute::Sram(ops) = &next.compute else { return Ok(()) };
         let [a, b] = ops.as_slice() else { return Ok(()) };
+        if let Compute::CompactPair { vectors, .. } = &self.compute {
+            let [full, short] = vectors;
+            let (crate::sram::Op::Reduce { width, max: true }, crate::sram::Op::Reduce { width: other, max: true }) = (&a.op, &b.op) else {
+                return Ok(());
+            };
+            let row = width.next_multiple_of(16);
+            if width == other
+                && a.count == b.count
+                && a.src == full.dest
+                && b.src == short.dest
+                && full.count == a.count
+                && short.count + row == b.count
+            {
+                let at = short.dest + 4 * short.count;
+                let tail = (at, 4 * row);
+                if at + 4 * row > SRAM_BYTES
+                    || self.writes().iter().any(|&area| !disjoint(tail, area))
+                    || self.stores.iter().flat_map(Transfer::sram_segments).any(|area| !disjoint(tail, area))
+                {
+                    return Err(Error::Command {
+                        command: self.index,
+                        word: 205,
+                        reason: "short compaction padding exceeds SRAM or overlaps a write".into(),
+                    });
+                }
+                if let Compute::CompactPair { padding, .. } = &mut self.compute {
+                    *padding = 4 * row;
+                }
+            }
+            return Ok(());
+        }
         let crate::sram::Op::Reduce { width, max: false } = b.op else { return Ok(()) };
         let row_bytes = 4 * width.next_multiple_of(16);
         let capacity = 4 * b.count;
@@ -2235,7 +2637,7 @@ impl Step {
 
     /// SRAM that the loads, fetches and results of this command overwrite, as (start, length).
     pub(crate) fn writes(&self) -> Vec<(usize, usize)> {
-        let mut areas: Vec<_> = self.loads.iter().flat_map(Transfer::sram_segments).collect();
+        let mut areas: Vec<_> = self.loads.iter().flat_map(Transfer::load_segments).collect();
         areas.extend(self.fetches.iter().map(|f| (f.dest, f.len)));
         areas.extend(self.results());
         areas
@@ -2245,8 +2647,12 @@ impl Step {
         let size = |kind: Kind| if kind == Kind::F32 { 4 } else { 1 };
         let mut areas = Vec::new();
         match &self.compute {
-            Compute::Convert(c) => areas.push((c.dest, c.pixels * c.pitch * size(c.output_kind))),
+            Compute::Convert(c) => {
+                let (bytes, stride, blocks) = c.result_layout();
+                areas.extend(segments(c.dest, stride, blocks, bytes));
+            }
             Compute::Vector(v) => areas.push((v.dest, v.count * size(v.output_kind))),
+            Compute::CompactPair { vectors, .. } => areas.extend(vectors.iter().map(|v| (v.dest, v.count * 4))),
             Compute::Transpose(t) => areas.push((t.dest, t.output_bytes())),
             Compute::Copy(copies) => areas.extend(copies.iter().flat_map(|c| c.segments(false))),
             Compute::Sram(ops) => areas.extend(ops.iter().map(|a| (a.dst, 4 * a.output_count()))),
@@ -2254,22 +2660,225 @@ impl Step {
             Compute::Dot(d) => areas.extend(d.result_segments()),
             Compute::Bytes(spans) => areas.extend(spans.iter().map(|s| (s.dest, s.count))),
             Compute::Pixels(s) => areas.push((s.dest, LANES * s.count)),
-            Compute::Patches(pes) => areas.extend(pes.iter().map(|p| (p.dest, LANES * p.window.pixels()))),
+            Compute::Int8View { span, .. } => areas.push((span.dest, span.count)),
+            Compute::Patches(pes) => areas.extend(pes.iter().map(|p| (p.dest, p.patch_bytes()))),
             Compute::None => {}
         }
         areas
     }
 }
 
+fn softmax_width(width: usize) -> bool {
+    matches!(width, 189 | 1500)
+}
+
+pub(crate) fn check_softmax(steps: &[Step], commands: &[Command]) -> Result<()> {
+    use crate::sram::Op::{Multiply, Reduce, Subtract, Table};
+
+    let mut i = 0;
+    while let Some(step) = steps.get(i) {
+        let error = |word, reason: &str| Error::Command { command: i, word, reason: reason.into() };
+        let Compute::CompactPair { vectors, .. } = &step.compute else {
+            if let Compute::Sram(ops) = &step.compute
+                && ops.iter().any(|a| {
+                    matches!(a.op, Reduce { width, .. } if softmax_width(width))
+                        || a.layout.as_ref().is_some_and(|r| softmax_width(r.width))
+                })
+            {
+                return Err(error(13, "softmax operation outside a paired softmax sequence"));
+            }
+            i += 1;
+            continue;
+        };
+        let Some(stages) = steps.get(i + 1..i + 7) else {
+            return Err(error(83, "paired softmax sequence is incomplete"));
+        };
+        if commands[i + 1..i + 7].iter().any(|c| c.high(2) != commands[i].high(2)) {
+            return Err(error(2, "paired softmax stages disagree on the layer"));
+        }
+        for (pe, compact) in vectors.iter().enumerate() {
+            let ops = std::array::from_fn(|stage| match &stages[stage].compute {
+                Compute::Sram(ops) if ops.len() == 2 => ops.get(pe),
+                _ => None,
+            });
+            let [Some(max), Some(sub), Some(exp), Some(sum), Some(recip), Some(mul)] = ops else {
+                return Err(error(83 + pe * PE1, "paired softmax needs both PEs at every stage"));
+            };
+            let Reduce { width, max: true } = max.op else {
+                return Err(error(121 + pe * PE1, "paired softmax starts with a maximum"));
+            };
+            let pitch = width.next_multiple_of(16);
+            let short = pe == 1 && compact.count + pitch == max.count;
+            let geometry = softmax_width(width)
+                && commands[i + 1].get(121) == commands[i + 1].get(206)
+                && commands[i + 1].get(122) == commands[i + 1].get(207)
+                && compact.rows.as_ref().is_some_and(|r| r.width == pitch)
+                && (compact.count == max.count || short)
+                && [sub.count, exp.count, sum.count] == [max.count; 3]
+                && recip.count == sum.output_count()
+                && mul.count == compact.count;
+            if !geometry {
+                return Err(error(85 + pe * PE1, "paired softmax stages disagree on the row width or count"));
+            }
+            let layout = |r: &VectorRows, output_pitch, probabilities| {
+                r.width == width && r.input_pitch == pitch && r.output_pitch == output_pitch && r.probabilities == probabilities
+            };
+            if !matches!(sub.op, Subtract)
+                || !sub.layout.as_ref().is_some_and(|r| layout(r, pitch, false))
+                || !matches!(exp.op, Table { shifts: None, .. })
+                || !matches!(sum.op, Reduce { width: w, max: false } if w == width)
+                || !matches!(recip.op, Table { shifts: Some([4, 4, -4, -4]), .. })
+                || !matches!(mul.op, Multiply)
+                || !mul.layout.as_ref().is_some_and(|r| layout(r, pitch.next_multiple_of(64), true))
+            {
+                return Err(error(13, "paired softmax stages disagree on the operation or layout"));
+            }
+            if [max.src, sub.src, exp.src, sum.src, recip.src, mul.src] != [compact.dest, max.src, sub.dst, exp.dst, sum.dst, exp.dst]
+                || sub.rhs != Some(max.dst)
+                || mul.rhs != Some(recip.dst)
+            {
+                return Err(error(120 + pe * PE1, "paired softmax stages disagree on operand banks"));
+            }
+        }
+        let one = 1f32.to_bits();
+        for (stage, factor) in [(2, one), (3, 0), (5, 0), (6, one)] {
+            let words = &commands[i + stage];
+            if words.get(17) != one || words.get(18) != 0 || words.get(21) != factor {
+                return Err(Error::Command { command: i + stage, word: 17, reason: "paired softmax stages take unit factors".into() });
+            }
+        }
+        if stages.iter().any(|stage| !stage.fetches.is_empty()) {
+            return Err(error(130, "paired softmax uses resident operands"));
+        }
+        i += 7;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_transpose_stores(steps: &[Step], commands: &[Command]) -> Result<()> {
+    let mut index = 0;
+    while let Some(step) = steps.get(index) {
+        let Compute::Transpose(t) = &step.compute else {
+            index += 1;
+            continue;
+        };
+        if t.assembled_rows == LANES {
+            index += 1;
+            continue;
+        }
+        let error = |command, word, reason: &str| Error::Command { command, word, reason: reason.into() };
+        let tiles = t.assembled_rows / LANES;
+        let Some(first) = index.checked_sub(1).and_then(|i| steps.get(i)) else {
+            return Err(error(index, 94, "transpose assembly has no first tile"));
+        };
+        let Some(run) = steps.get(index..index + tiles) else {
+            return Err(error(index, 94, "transpose assembly exceeds the command stream"));
+        };
+        if !first.stores.is_empty() {
+            return Err(error(index, 94, "transpose assembly must start before its first store"));
+        }
+        let mut end = None;
+        for (n, (previous, current)) in std::iter::once(first).chain(run).zip(run).enumerate() {
+            let i = current.index;
+            let last = n + 1 == tiles;
+            let Compute::Transpose(p) = &previous.compute else {
+                return Err(error(i, 94, "transpose assembly is missing a tile"));
+            };
+            let matching_tile = p.kind == Kind::I8 && p.columns == t.columns && p.groups == t.groups && (1..=LANES).contains(&p.rows);
+            if !matching_tile
+                || !last && p.rows != LANES
+                || commands[i].high(2) != commands[previous.index].high(2)
+                || commands[i].high(94) as usize != t.assembled_rows
+                || last && current.kind != "store-int8"
+            {
+                return Err(error(i, 94, "transpose assembly height or tile sequence disagrees"));
+            }
+            let [store] = current.stores.as_slice() else {
+                return Err(error(i, 139, "transpose assembly stores one earlier tile"));
+            };
+            if store.word != 139 || store.count != 1 || store.sram != p.dest || store.bytes != p.output_bytes() {
+                return Err(error(i, 139, "transpose store differs from the earlier tile"));
+            }
+            if end.is_some_and(|end| store.dram != end) {
+                return Err(error(i, 141, "transpose assembly stores must be contiguous"));
+            }
+            end = Some(store.dram + store.bytes);
+        }
+        index += tiles;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_shifted_mac_tiles(steps: &[Step], commands: &[Command]) -> Result<()> {
+    for (i, step) in steps.iter().enumerate() {
+        let Compute::Dot(dot) = &step.compute else { continue };
+        if dot.kind != Kind::I8 {
+            continue;
+        }
+        for pe in &dot.pes {
+            let Some(pitch) = pe.out_stride else { continue };
+            if commands[i].get(104 + pe.base) as usize % pitch + pe.pixels() <= pitch {
+                continue;
+            }
+            let neighbor = |index: usize| match &steps[index].compute {
+                Compute::Dot(other) if other.layer == dot.layer && other.kind == Kind::I8 => other.pes.iter().find(|p| {
+                    p.base == pe.base
+                        && p.out_stride == Some(pitch)
+                        && p.outputs == pe.outputs
+                        && p.scale_pos == pe.scale_pos
+                        && p.prefix_mem == pe.prefix_mem
+                        && p.window.kernel == [1, 1]
+                        && commands[index].get(125 + p.base) & 4 != 0
+                }),
+                _ => None,
+            };
+            let extent = pitch * UNIT;
+            let mut first = pe.dest;
+            let mut end = pe.dest + pe.pixels() * UNIT;
+            for index in (0..i).rev() {
+                let Some(p) = neighbor(index).filter(|p| p.dest + p.pixels() * UNIT == first && end - p.dest <= extent) else {
+                    break;
+                };
+                first = p.dest;
+            }
+            for index in i + 1..steps.len() {
+                let Some(p) = neighbor(index).filter(|p| p.dest == end && end - first + p.pixels() * UNIT <= extent) else {
+                    break;
+                };
+                end += p.pixels() * UNIT;
+            }
+            if end - first != extent {
+                return Err(Error::Command {
+                    command: i,
+                    word: 104 + pe.base,
+                    reason: "result crosses a bank-relative block without a complete tile at the shifted pitch".into(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_transfers(w: &Words, step: &Step) -> Result<()> {
-    let mut dma_writes = Vec::new();
-    let loads = step.loads.iter().map(|l| (l.word, (l.sram, l.total())));
-    let fetches = step.fetches.iter().map(|f| (f.word + 3, (f.dest, f.len)));
-    let results = step.results();
-    for (word, area) in loads.chain(fetches) {
-        w.ensure(word, dma_writes.iter().all(|&other| disjoint(area, other)), "load or fetch destinations overlap")?;
-        w.ensure(word, results.iter().all(|&result| disjoint(area, result)), "load or fetch overlaps a result")?;
-        dma_writes.push(area);
+    let mut results = step.results();
+    results.sort_unstable();
+    for (i, load) in step.loads.iter().enumerate() {
+        w.ensure(
+            load.word,
+            step.loads[..i].iter().all(|other| disjoint_segments(load.load_segments(), other.load_segments())),
+            "load or fetch destinations overlap",
+        )?;
+        w.ensure(load.word, disjoint_segments(load.load_segments(), results.iter().copied()), "load or fetch overlaps a result")?;
+    }
+    for (i, fetch) in step.fetches.iter().enumerate() {
+        let area = (fetch.dest, fetch.len);
+        w.ensure(
+            fetch.word + 3,
+            step.fetches[..i].iter().all(|other| disjoint(area, (other.dest, other.len)))
+                && step.loads.iter().all(|load| disjoint_segments(load.load_segments(), [area].into_iter())),
+            "load or fetch destinations overlap",
+        )?;
+        w.ensure(fetch.word + 3, results.iter().all(|&result| disjoint(area, result)), "load or fetch overlaps a result")?;
     }
     if let Compute::Dot(dot) = &step.compute {
         for f in &step.fetches {
@@ -2307,6 +2916,22 @@ fn validate_transfers(w: &Words, step: &Step) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn fixed_affine_mac(mode: u32, op: u32) -> bool {
+    matches!((mode, op), (0x2000_0800, 0x1088) | (0x2000_0200, 0x1189) | (0x2100_2000, 0x589))
+}
+
+fn wide_fp32_matrix(mode: u32, op: u32) -> bool {
+    op == 0x80 && matches!(mode, 0x2040_2000 | 0x2080_2200)
+}
+
+fn wide_tensor_matrix(kind: Kind, mode: u32, op: u32, inputs: usize, outputs: usize) -> bool {
+    match kind {
+        Kind::F32 => wide_fp32_matrix(mode, op),
+        Kind::I8 => op == 0x188 && (mode == 0x2000_0200 || mode == 0x2100_2000 && (inputs > LANES || outputs > LANES)),
+        _ => false,
+    }
 }
 
 pub(crate) fn decode(index: usize, cmd: &Command, next: Option<&Command>, limits: Limits) -> Result<Step> {
@@ -2376,6 +3001,12 @@ pub(crate) fn decode(index: usize, cmd: &Command, next: Option<&Command>, limits
                 step.compute = Compute::Patches(pes);
                 step.kind = "format-rgb-patches";
             }
+        }
+        0 if (0xc002..=0xcfff).contains(&(w.raw(134) >> 16)) && w.raw(137) != w.raw(134) & 0xffff => {
+            w.no_banks()?;
+            step.kind = "prefetch-padded-int8";
+            output_kind = Kind::I8;
+            step.loads.push(w.padded_int8_prefetch()?);
         }
         0 => {
             w.no_banks()?;
@@ -2506,7 +3137,16 @@ pub(crate) fn decode(index: usize, cmd: &Command, next: Option<&Command>, limits
                 (CLS_ELEMENTWISE, 0x80) if w.raw(1) == 0x4000_0000 => {
                     let load = w.main_load(134, Kind::F32)?;
                     output_kind = Kind::F32;
-                    step.compute = Compute::Vector(w.compact_vector(load.as_ref())?);
+                    if w.raw(205) != NO_BANKS {
+                        let other = w.main_load(219, Kind::F32)?;
+                        let a = w.compact_vector(0, true, load.as_ref())?;
+                        let b = w.compact_vector(PE1, true, other.as_ref())?;
+                        w.ensure(205, disjoint((a.dest, a.count * 4), (b.dest, b.count * 4)), "compaction results overlap")?;
+                        step.compute = Compute::CompactPair { vectors: [a, b], padding: 0 };
+                        step.loads.extend(other);
+                    } else {
+                        step.compute = Compute::Vector(w.compact_vector(0, false, load.as_ref())?);
+                    }
                     step.loads.extend(load);
                     step.kind = if w.raw(83) == 0 { "pad-output-float32" } else { "compact-output" };
                 }
@@ -2584,7 +3224,7 @@ pub(crate) fn decode(index: usize, cmd: &Command, next: Option<&Command>, limits
                         _ => "multiply",
                     };
                 }
-                (CLS_CONV_INT8, 0 | 0x188) if !matches!(w.raw(1), 0x2100_2000 | 0x2000_0800) => {
+                (CLS_CONV_INT8, 0 | 0x188) if !matches!(w.raw(1), 0x2100_2000 | 0x2000_0800 | 0x2000_0200) => {
                     output_kind = Kind::I8;
                     let image = w.image(op)?;
                     step.kind = match image.op {
@@ -2616,8 +3256,10 @@ pub(crate) fn decode(index: usize, cmd: &Command, next: Option<&Command>, limits
                 }
                 (CLS_LINEAR | CLS_CONV_INT8, f)
                     if f & 0x1_0280 == 0x1_0280
-                        || (class, f, w.raw(1)) == (CLS_LINEAR, 0x80, 0x2000_0000)
-                        || class == CLS_CONV_INT8 && f == 0x188 && matches!(w.raw(1), 0x2100_2000 | 0x2000_0800) =>
+                        || class == CLS_LINEAR && (f == 0x80 && w.raw(1) == 0x2000_0000 || wide_fp32_matrix(w.raw(1), f))
+                        || class == CLS_CONV_INT8
+                            && (f == 0x188 && matches!(w.raw(1), 0x2100_2000 | 0x2000_0800 | 0x2000_0200)
+                                || fixed_affine_mac(w.raw(1), f)) =>
                 {
                     output_kind = if class == CLS_CONV_INT8 { Kind::I8 } else { Kind::F32 };
                     let dot = w.dot(op, output_kind)?;
@@ -2627,7 +3269,7 @@ pub(crate) fn decode(index: usize, cmd: &Command, next: Option<&Command>, limits
                         "affine-linear"
                     } else if dot.average.is_some() {
                         "convolution-global-average"
-                    } else if dot.pes.iter().any(|pe| pe.window.kernel != 1 || pe.window.out_h != 1 || pe.window.stride != 1) {
+                    } else if dot.pes.iter().any(|pe| pe.window.kernel != [1, 1] || pe.window.out_h != 1 || pe.window.stride != [1, 1]) {
                         if class == CLS_CONV_INT8 { "convolution-int8" } else { "convolution-float32" }
                     } else if class == CLS_CONV_INT8 {
                         "linear-int8"
@@ -2687,7 +3329,7 @@ mod tests {
         for i in 0..16 {
             cmd.set_f32(55 + i, i as f32);
         }
-        let limits = Limits { input: 0, input_kind: Kind::F32, output: 0, weights: 0 };
+        let limits = Limits { input: 0, input_kind: Kind::F32, padded_rgb_width: None, output: 0, weights: 0 };
         let w = Words { index: 0, cmd: &cmd, next: None, used: std::array::from_fn(|_| Cell::new(false)), limits };
         let table = Function::Table(w.pwl().unwrap());
         let edge = fp24::truncate(0.4);

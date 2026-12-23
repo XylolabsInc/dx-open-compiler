@@ -109,7 +109,7 @@ impl Io {
 pub(crate) struct Metadata<'a> {
     pub(crate) graph: String,
     pub(crate) inputs: Vec<Io>,
-    pub(crate) output: Io,
+    pub(crate) outputs: Vec<Io>,
     pub(crate) input_bytes: usize,
     pub(crate) output_bytes: usize,
     pub(crate) commands: usize,
@@ -155,9 +155,6 @@ fn io(t: Tensor, region: &str, region_bytes: usize) -> Result<Io> {
             (*c, planes.checked_mul(*rows).ok_or_else(|| bad("shape overflows"))?, true)
         }
         (Kind::U8, [1, h, w, 3], [1, ..], None) if t.shape == t.shape_encoded => {
-            if t.layout == "PRE_IM2COL" && !w.is_multiple_of(LANES) {
-                return Err(bad("RGB rows that the host pads to 64 bytes are unsupported"));
-            }
             if t.align_unit != LANES || t.memory.offset != 0 || t.memory.size != region_bytes {
                 return Err(bad("expected an RGB image occupying the INPUT region"));
             }
@@ -175,39 +172,44 @@ fn io(t: Tensor, region: &str, region_bytes: usize) -> Result<Io> {
     if channels == 0 || pixels == 0 || !matches!(t.align_unit, 16 | 64) {
         return Err(bad("empty tensor or unsupported alignment"));
     }
-    // Image bytes have no padding after a pixel.
-    let align = if kind == Kind::U8 { 1 } else { t.align_unit };
-    let row = channels.checked_next_multiple_of(align).ok_or_else(|| bad("alignment overflows"))?;
-    let item_bytes = if kind == Kind::F32 { 4 } else { 1 };
-    let encoded = row.checked_mul(pixels).and_then(|v| v.checked_mul(item_bytes));
+    let alignment = || bad("alignment overflows");
+    let (row, encoded) = if kind == Kind::U8 {
+        let active = t.shape[2].checked_mul(3).ok_or_else(alignment)?;
+        let pitch = if t.layout == "PRE_IM2COL" { active.checked_next_multiple_of(LANES).ok_or_else(alignment)? } else { active };
+        (pitch, pitch.checked_mul(t.shape[1]))
+    } else {
+        let row = channels.checked_next_multiple_of(t.align_unit).ok_or_else(alignment)?;
+        let item_bytes = if kind == Kind::F32 { 4 } else { 1 };
+        (row, row.checked_mul(pixels).and_then(|v| v.checked_mul(item_bytes)))
+    };
     if encoded != Some(t.memory.size) || t.memory.offset.checked_add(t.memory.size).is_none_or(|end| end > region_bytes) {
         return Err(bad("size disagrees with the aligned shape or lies outside the memory region"));
     }
     Ok(Io { name: t.name, shape: t.shape, channels, pixels, row, size: t.memory.size, offset: t.memory.offset, transposed, kind })
 }
 
-fn inputs(tensors: Vec<Tensor>, size: usize) -> Result<Vec<Io>> {
+fn tensors_in(tensors: Vec<Tensor>, region: &str, size: usize) -> Result<Vec<Io>> {
     if tensors.is_empty() {
-        return Err(format_error("expected at least one INPUT tensor"));
+        return Err(format_error(format!("expected at least one {region} tensor")));
     }
-    let inputs = tensors.into_iter().map(|t| io(t, "INPUT", size)).collect::<Result<Vec<_>>>()?;
+    let tensors = tensors.into_iter().map(|t| io(t, region, size)).collect::<Result<Vec<_>>>()?;
     let mut names = BTreeSet::new();
     let mut ranges = Vec::new();
-    for input in &inputs {
-        if !names.insert(&input.name) {
-            return Err(format_error(format!("duplicate INPUT tensor {:?}", input.name)));
+    for tensor in &tensors {
+        if !names.insert(&tensor.name) {
+            return Err(format_error(format!("duplicate {region} tensor {:?}", tensor.name)));
         }
-        ranges.push((input.offset, input.offset + input.size));
+        ranges.push((tensor.offset, tensor.offset + tensor.size));
     }
     ranges.sort_unstable();
     if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-        return Err(format_error("INPUT tensor memory ranges overlap"));
+        return Err(format_error(format!("{region} tensor memory ranges overlap")));
     }
-    Ok(inputs)
+    Ok(tensors)
 }
 
-fn same_names(value: &Value, inputs: &[Io]) -> bool {
-    value.as_array().is_some_and(|names| names.len() == inputs.len() && inputs.iter().all(|io| names.iter().any(|name| name == &io.name)))
+fn same_names(value: &Value, tensors: &[Io]) -> bool {
+    value.as_array().is_some_and(|names| names.len() == tensors.len() && tensors.iter().all(|io| names.iter().any(|name| name == &io.name)))
 }
 
 impl<'a> Metadata<'a> {
@@ -251,14 +253,12 @@ impl<'a> Metadata<'a> {
         if info.memory.len() != 5 || region("TEMP")? != 0 || region("RMAP")? != rmap.len() || region("WEIGHT")? != weight.len() {
             return Err(format_error("unsupported memory regions or section sizes"));
         }
-        let inputs = inputs(info.inputs, input_bytes)?;
-        let [output] =
-            info.outputs.try_into().map_err(|v: Vec<Tensor>| format_error(format!("expected one OUTPUT tensor, found {}", v.len())))?;
-        let output = io(output, "OUTPUT", output_bytes)?;
-        if !same_names(&gi["inputs"], &inputs) || gi["outputs"] != serde_json::json!([output.name]) {
+        let inputs = tensors_in(info.inputs, "INPUT", input_bytes)?;
+        let outputs = tensors_in(info.outputs, "OUTPUT", output_bytes)?;
+        if !same_names(&gi["inputs"], &inputs) || !same_names(&gi["outputs"], &outputs) {
             return Err(format_error("graph_info and rmap_info tensor names differ"));
         }
-        Ok(Self { graph: graph.clone(), inputs, output, input_bytes, output_bytes, commands: info.counts.cmd, rmap, weight })
+        Ok(Self { graph: graph.clone(), inputs, outputs, input_bytes, output_bytes, commands: info.counts.cmd, rmap, weight })
     }
 }
 
@@ -321,6 +321,58 @@ mod tests {
         }
         let layout = io(tensor(), "INPUT", 768).unwrap();
         assert_eq!((layout.channels, layout.row, layout.pixels), (8, 64, 3));
+    }
+
+    #[test]
+    fn named_outputs_require_distinct_names_and_disjoint_slices() {
+        let tensor = |name: &str, offset| Tensor {
+            name: name.into(),
+            dtype: "FLOAT32".into(),
+            dtype_encoded: "FLOAT32".into(),
+            layout: "ALIGNED".into(),
+            shape: vec![1, 3],
+            shape_encoded: vec![1, 3],
+            align_unit: 16,
+            transpose: None,
+            scale: None,
+            bias: None,
+            memory: Region { name: "OUTPUT".into(), size: 64, offset, kind: "DRAM".into() },
+        };
+        let outputs = tensors_in(vec![tensor("left", 128), tensor("right", 0)], "OUTPUT", 192).unwrap();
+        assert!(same_names(&serde_json::json!(["right", "left"]), &outputs));
+        assert!(!same_names(&serde_json::json!(["left", "left"]), &outputs));
+        for (name, offset, reason) in [
+            ("left", 64, "duplicate OUTPUT tensor"),
+            ("right", 128, "OUTPUT tensor memory ranges overlap"),
+            ("right", 192, "outside the memory region"),
+            ("right", 1, "unsupported I/O memory descriptor"),
+        ] {
+            let err = tensors_in(vec![tensor("left", 128), tensor(name, offset)], "OUTPUT", 192).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+        assert!(tensors_in(vec![], "OUTPUT", 192).is_err());
+    }
+
+    #[test]
+    fn rgb_metadata_checks_the_physical_row_pitch() {
+        for (layout, size, pitch) in [("PRE_FORMATTER", 144, 72), ("PRE_IM2COL", 256, 128)] {
+            let tensor = |size| Tensor {
+                name: "rgb".into(),
+                dtype: "UINT8".into(),
+                dtype_encoded: "UINT8".into(),
+                layout: layout.into(),
+                shape: vec![1, 2, 24, 3],
+                shape_encoded: vec![1, 2, 24, 3],
+                align_unit: 64,
+                transpose: None,
+                scale: None,
+                bias: None,
+                memory: Region { name: "INPUT".into(), size, offset: 0, kind: "DRAM".into() },
+            };
+            let image = io(tensor(size), "INPUT", size).unwrap();
+            assert_eq!((image.row, image.elements()), (pitch, 144));
+            assert!(io(tensor(size + 64), "INPUT", size + 64).is_err());
+        }
     }
 
     #[test]

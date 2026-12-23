@@ -17,17 +17,18 @@ pub fn check(graph: &Graph, inputs: &Path, golden: &Path) -> Result<usize> {
 
 /// As [`check`], with INT8 inputs in the given byte order.
 pub fn check_in(graph: &Graph, inputs: &Path, golden: &Path, order: InputOrder) -> Result<usize> {
-    for name in graph.inputs().map(|(name, _)| name).chain([graph.output_name()]) {
+    for (name, _) in graph.inputs().chain(graph.outputs()) {
         ensure!(Path::new(name).file_name().and_then(|p| p.to_str()) == Some(name), "tensor name {name:?} is not a single file name");
     }
-    let prefix = format!("{}_", graph.output_name());
     let frames = frame_indices(golden, graph.output_name())?;
+    for (name, _) in graph.outputs().skip(1) {
+        ensure!(frame_indices(golden, name)? == frames, "output {name:?} and golden frame sets differ");
+    }
     for (name, _) in graph.inputs() {
         let input_frames = frame_indices(inputs, name)?;
         ensure!(frames == input_frames, "input {name:?} and golden frame sets differ");
     }
     for &frame in &frames {
-        let expected = golden.join(format!("{prefix}{frame}.bin"));
         let raw = graph
             .inputs()
             .map(|(name, _)| {
@@ -37,9 +38,13 @@ pub fn check_in(graph: &Graph, inputs: &Path, golden: &Path, order: InputOrder) 
             })
             .collect::<Result<Vec<_>>>()?;
         let named: Vec<_> = raw.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
-        let want = fs::read(&expected).with_context(|| format!("read {}", expected.display()))?;
-        let got = graph.run_named_bytes_in(&named, 1, order).with_context(|| format!("run frame {frame} from {}", inputs.display()))?;
-        compare(&got, &want).with_context(|| format!("frame {frame} against {}", expected.display()))?;
+        let got =
+            graph.run_named_outputs_bytes_in(&named, 1, order).with_context(|| format!("run frame {frame} from {}", inputs.display()))?;
+        for (name, bytes) in got {
+            let expected = golden.join(format!("{name}_{frame}.bin"));
+            let want = fs::read(&expected).with_context(|| format!("read {}", expected.display()))?;
+            compare(&bytes, &want).with_context(|| format!("frame {frame} against {}", expected.display()))?;
+        }
     }
     Ok(frames.len())
 }
