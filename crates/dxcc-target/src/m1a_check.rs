@@ -18,6 +18,8 @@
 //! - a weight fetch's width field (bits 4-7 of word 125 or 210) is at most 4, and a packed fetch
 //!   (2, 4 or 6 bits, see [`crate::m1a_pack`]) sits on a linear command, has equal length halves
 //!   and fetches exactly its tile: n x K x width / 8 bytes;
+//! - a partial 64-channel weight group (bits 11-13 of word 125 or 210) takes the SRAM of a whole
+//!   one, and no image of the command lies in a bank that this reaches;
 //! - in a layer that stores its scales in front of its biases, no scale load reads past the last
 //!   scale into the biases: a tile would then use another channel's values.
 //! - an unbatched PE0-only dense 1x1 row linear with strided FP32 output and stored K below 64
@@ -339,6 +341,21 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             k.dram(&format!("PE{pe} weight fetch"), Region::Weight, c.get(base + 2), len);
             k.sram(&format!("PE{pe} weight fetch"), c.get(base + 3), len);
             let off = 85 * pe;
+            // a partial group (its channels / 16 in the control word) counts as 64 channels; the fetch
+            // may hold whole groups in front of it
+            let kernel = |shift: u32| u64::from(c.get(99 + off) >> shift & 31).max(1);
+            let group = u64::from(c.high(99 + off)) * kernel(6) * kernel(11);
+            if c.get(125 + off) >> 11 & 7 != 0 && len > 0 && group > 0 {
+                let from = c.get(base + 3);
+                let last = |units: u64| Checker::bank_of(from + units as u32 - 1);
+                let extra = last(len) + 1..=last(len.next_multiple_of(group));
+                let (p0, p1) = (bank_bytes(b0), bank_bytes(b1));
+                // every bank byte but the weights'
+                let images = [p0[0], p0[2], p0[3], p1[0], p1[2], p1[3]];
+                if let Some(b) = images.into_iter().map(u64::from).find(|b| *b != 0x3F && extra.contains(b)) {
+                    k.fail(format!("PE{pe} partial weight group reaches bank {b}, which holds an image"));
+                }
+            }
             let field = width_field(c.get(125 + off));
             if field != 0 && width(c.get(125 + off)).is_none() {
                 k.fail(format!("PE{pe} weight width field {field} (2, 4, 5, 6, 7 or 8 bits)"));
@@ -576,6 +593,35 @@ mod tests {
             let errors = check(&bad, &regions);
             assert!(errors.iter().any(|e| e.contains(issue)), "cmd {index} word {word}: {errors:?}");
         }
+    }
+
+    /// 32 of 64 lanes fetched from the middle of bank 2 end inside it, a whole group in bank 3; a
+    /// whole group and 32 lanes of a second one that end with bank 2 need half a group more.
+    #[test]
+    fn a_partial_weight_group_keeps_its_banks_free_of_images() {
+        let (cmds, r) = ffn();
+        let i = cmds.iter().position(|c| c.get(0) == CLS_LINEAR && c.get(130) != 0).unwrap();
+        let mut c = cmds[i].clone();
+        c.set(125, 0x41 | 2 << 11);
+        c.set(99, 0x800 << 16 | 1 << 11 | 1 << 6);
+        let hit_at = |len: u32, at: u32, word: usize, v: u32| {
+            let mut c = c.clone();
+            c.set(131, len << 16 | len);
+            c.set(133, SRAM_BASE as u32 + 2 * BANK_UNITS + at);
+            c.set(120, 0x3F06_0205);
+            c.set(205, 0x3F07_3F08);
+            c.set(word, v);
+            c.seal();
+            check(&[c], &r).iter().any(|e| e.contains("partial weight group"))
+        };
+        let hit = |word: usize, v: u32| hit_at(0x400, 0x200, word, v);
+        assert!(!hit(205, 0x3F07_3F08));
+        assert!(hit(120, 0x3F06_0203)); // PE0's input
+        assert!(hit(205, 0x3F03_3F08)); // PE1's output
+        assert!(!hit(205, 0x3F04_3F08));
+        // 0xC00 units from bank 2 end in bank 3, the whole 0x1000 units too: bank 4 stays free
+        assert!(!hit_at(0xC00, 0, 205, 0x3F04_3F08));
+        assert!(hit_at(0xC00, 0x400, 205, 0x3F04_3F08));
     }
 
     #[test]

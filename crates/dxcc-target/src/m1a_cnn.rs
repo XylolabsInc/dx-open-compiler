@@ -980,7 +980,7 @@ fn stem_stream(
     }
     let banks = crate::m1a::banks;
     let p = &steps[0];
-    let wb = banks(p.w_bytes(p.n16())) as u32;
+    let wb = p.w_banks(p.n16()) as u32;
     let (fi, fo) = stem_fmt_banks(ic)?;
     let (fi, fo) = (fi as u32, fo as u32);
     let ob = banks(p.pixels(0) * p.pe_lanes(0) * if c.int8_out { 1 } else { 4 }) as u32;
@@ -1384,7 +1384,7 @@ impl Rw {
         Rw {
             out_rows: p.out_rows,
             in_rows: p.in_rows,
-            wb: crate::m1a::banks(p.w_bytes(p.n16())),
+            wb: p.w_banks(p.n16()),
             in_bytes: [0, 1].map(|pe| p.in_pixels(pe) * p.cp),
             out_bytes: [0, 1].map(|pe| f(pe) * if int8_out { 1 } else { 4 }),
             res_bytes: [0, 1].map(f),
@@ -1445,7 +1445,7 @@ impl Fused {
         Rw {
             out_rows: [(0, self.b.ho / 2), (self.b.ho / 2, self.b.ho)],
             in_rows: [span(0), span(1)],
-            wb: crate::m1a::banks(self.a.w_bytes(self.a.n16())) + crate::m1a::banks(self.b.w_bytes(self.b.n16())),
+            wb: self.a.w_banks(self.a.n16()) + self.b.w_banks(self.b.n16()),
             in_bytes: [0, 1].map(|pe| most(&|p| rows(p.mid[pe])) * x.w * x.cp()),
             out_bytes: [0, 1].map(|pe| most(&|p| rows(p.out[pe])) * self.b.wo * self.b.cp_out()),
             res_bytes: [0; 2],
@@ -2090,7 +2090,7 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                     cmds.extend(halo_copies(r, &g.images[a.x], layer));
                     halo_done[a.x] = true;
                 }
-                let wa = crate::m1a::banks(f.a.w_bytes(f.a.n16()));
+                let wa = f.a.w_banks(f.a.n16());
                 let (wx, wm) = (g.images[a.x].w, g.images[f.mid].w);
                 let skip_words = |x: &mut Command, o: usize, skip: usize| {
                     if skip > 0 {
@@ -3123,6 +3123,87 @@ mod tests {
 
     fn words(n: &NpuGraph) -> Vec<Command> {
         dxcc_command::decode(&n.rmap).unwrap()
+    }
+
+    fn check(n: &NpuGraph) -> Vec<String> {
+        let size = |m: &str| n.memory.iter().find(|x| x.name == m).unwrap().size as u64;
+        let r = crate::m1a_check::Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
+        crate::m1a_check::check(&words(n), &r)
+    }
+
+    /// Partial weight groups that count one bank more than their bytes, in every kind of plan: one
+    /// command, passes over rows, images kept in SRAM and a fused pair. No image lies in that bank.
+    #[test]
+    fn partial_weight_groups_in_every_plan() {
+        let im = |c: usize, h: usize, w: usize| Image { c, h, w, scale: 1.0, zp: 0.0, ..Default::default() };
+        let sp = |c: usize, n: usize, h: usize, w: usize, k: usize, s: usize| ConvSpec { c, n, h, w, k, s, depthwise: false };
+        let tail = |x: usize, y: usize, s: ConvSpec| {
+            let mut last = conv_of(x, y, s, None);
+            if let Op::Conv(c) = &mut last {
+                c.int8_out = false;
+            }
+            last
+        };
+        let two = |n: usize, h: usize, w: usize| {
+            let (a, b) = (h / 2, w / 2);
+            let ops = vec![conv_of(0, 1, sp(512, n, h, w, 3, 2), None), tail(1, 2, sp(n, 64, a, b, 1, 1))];
+            graph(vec![im(512, h, w), im(n, a, b), Image { fp32: true, ..im(64, a, b) }], ops)
+        };
+        let partial = |c: &Command| c.get(130) != 0 && c.get(125) >> 11 & 7 != 0;
+        for n in [80, 96, 112] {
+            for (h, w) in [(32, 40), (64, 80)] {
+                let mut g = two(n, h, w);
+                for resident in [false, true] {
+                    g.resident = resident;
+                    let out = compile(&g).unwrap();
+                    assert!(words(&out).iter().any(partial));
+                    assert_eq!(check(&out), Vec::<String>::new(), "{n} outputs, {h} x {w}, resident {resident}");
+                }
+            }
+        }
+        // the 96 outputs and their input stay in SRAM
+        let g = graph(
+            vec![im(64, 14, 14), im(512, 14, 14), im(96, 14, 14), Image { fp32: true, ..im(64, 14, 14) }],
+            vec![
+                conv_of(0, 1, sp(64, 512, 14, 14, 1, 1), None),
+                conv_of(1, 2, sp(512, 96, 14, 14, 3, 1), None),
+                tail(2, 3, sp(96, 64, 14, 14, 1, 1)),
+            ],
+        );
+        let out = compile(&g).unwrap();
+        assert!(words(&out).iter().all(|c| !partial(c) || c.get(139) == 0));
+        assert!(!words(&out).iter().any(|c| c.high(2) > 3 && c.get(0) == crate::m1a::CLS_STORE_INPUT), "resident");
+        assert_eq!(check(&out), Vec::<String>::new());
+        // a fused pair: the expanded image passes through an SRAM buffer
+        let g = graph(
+            vec![im(64, 56, 56), im(512, 56, 56), im(96, 28, 28), Image { fp32: true, ..im(64, 28, 28) }],
+            vec![
+                conv_of(0, 1, sp(64, 512, 56, 56, 1, 1), None),
+                conv_of(1, 2, sp(512, 96, 56, 56, 3, 2), None),
+                tail(2, 3, sp(96, 64, 28, 28, 1, 1)),
+            ],
+        );
+        let banks_of = |g: &CnnGraph| fused_pair(g, 0, &[None, None, None, None], &[3]).expect("fused").rw(g).wb;
+        assert_eq!(banks_of(&g), 1 + 5);
+        let out = compile(&g).unwrap();
+        assert!(words(&out).iter().filter(|c| c.get(0) == CLS_CONV_INT8 && matches!(c.high(2), 3 | 4)).count() >= 4, "in passes");
+        assert_eq!(check(&out), Vec::<String>::new());
+        // the partial group in the first of the pair: the second one's weights start behind all of it
+        let g = graph(
+            vec![im(448, 56, 56), im(288, 56, 56), im(64, 28, 28), Image { fp32: true, ..im(64, 28, 28) }],
+            vec![
+                conv_of(0, 1, sp(448, 288, 56, 56, 1, 1), None),
+                conv_of(1, 2, sp(288, 64, 56, 56, 3, 2), None),
+                tail(2, 3, sp(64, 64, 28, 28, 1, 1)),
+            ],
+        );
+        assert_eq!(banks_of(&g), 2 + 2);
+        let out = compile(&g).unwrap();
+        assert_eq!(check(&out), Vec::<String>::new());
+        let cmds = words(&out);
+        let second: Vec<&Command> = cmds.iter().filter(|c| c.get(0) == CLS_CONV_INT8 && c.high(2) == 4).collect();
+        assert!(second.len() >= 2, "in passes");
+        assert!(second.iter().all(|c| c.get(120) >> 8 & 0xFF == 2));
     }
 
     /// A residual block on 56 x 56 x 256 whose residual image is not read afterwards: the

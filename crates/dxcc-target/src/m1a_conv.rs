@@ -170,6 +170,13 @@ impl ConvPlan {
     pub fn w_bytes(&self, ch: usize) -> usize {
         self.k_bytes() * fetched(self, ch.next_multiple_of(16))
     }
+
+    /// SRAM banks of a PE's weights. A partial last group counts as a whole one: where the
+    /// difference reaches another bank, our reference compiles keep images out of that bank (8 layer
+    /// forms). A DX-M1 hung on a graph with images there; that this was the cause is not proven.
+    pub fn w_banks(&self, ch: usize) -> usize {
+        banks(self.k_bytes() * lanes_of(ch))
+    }
 }
 
 fn lanes_of(ch: usize) -> usize {
@@ -350,7 +357,7 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
         let insz = (0..2).map(|i| p.in_bytes(i)).max().unwrap();
         let ib = banks(insz);
         let ob = (0..2).map(|i| banks(p.out_bytes(i, int8_out))).max().unwrap();
-        let wb = banks(p.w_bytes(n16));
+        let wb = p.w_banks(n16);
         if p.k_bytes() * p.lanes() <= insz {
             p.weight_bank = 0;
             p.weight_bank1 = wb;
@@ -399,7 +406,7 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
         // each PE filters its own channels from its own input blocks: both weights, then each
         // PE's input and output [R]
         p.in_rows = [p.in_rows[0], p.in_rows[0]];
-        let (wb0, wb1) = (banks(p.w_bytes(p.chans[0])), banks(p.w_bytes(p.chans[1])));
+        let (wb0, wb1) = (p.w_banks(p.chans[0]), p.w_banks(p.chans[1]));
         let (ib0, ib1) = (banks(p.in_bytes(0)), banks(p.in_bytes(1)));
         let (ob0, ob1) = (banks(p.out_bytes(0, int8_out)), banks(p.out_bytes(1, int8_out)));
         p.weight_bank = 0;
@@ -414,7 +421,7 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
     if chan_split {
         // input, PE0's output (residual) and weights, then PE1's output (residual) and
         // weights [R]
-        let wb0 = banks(p.w_bytes(p.chans[0]));
+        let wb0 = p.w_banks(p.chans[0]);
         let rb = usize::from(residual);
         p.in_bank = [0, 0x3F];
         p.out_bank = [1, 2 + rb + wb0];
@@ -423,14 +430,14 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
         if residual {
             p.res_bank = [2, 3 + rb + wb0];
         }
-        let top = p.weight_bank1 + banks(p.w_bytes(p.chans[1]));
+        let top = p.weight_bank1 + p.w_banks(p.chans[1]);
         if insz > BANK_BYTES || p.out_bytes(0, int8_out) > BANK_BYTES || top > SRAM_BANKS || p.w_bytes(p.chans[0]) > SPLIT_TILE_WEIGHT_BYTES
         {
             return unsupported("a channel split whose buffers do not fit (output-channel tiles)");
         }
         return Ok(p);
     }
-    let wb = banks(p.w_bytes(n16));
+    let wb = p.w_banks(n16);
     let outsz = p.out_bytes(0, int8_out).max(p.out_bytes(1, int8_out));
     let (inb, outb) = (banks(insz), banks(outsz));
     let resb = if residual { banks((0..2).map(|i| p.res_bytes(i)).max().unwrap()) } else { 0 };
@@ -497,13 +504,19 @@ pub fn conv_steps_gap(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool)
     // tiles because of the weights (or an odd row count), else tiles of at least two groups
     // whose outputs fit a bank when they take no more commands than passes over the rows [R]
     let forced = b.w_bytes(b.n16()) > TILE_WEIGHT_BYTES || (odd && units >= 2);
+    let (w_banks, own_banks) = (b.w_banks(b.n16()), banks(b.w_bytes(b.n16())));
     let t = tiles(b.clone(), residual, int8_out, !forced);
     let r = if odd { unsupported("passes over an odd number of rows") } else { passes(b, residual, int8_out) };
     match (t, r) {
         (Ok(t), Ok(r)) => Ok(if t.len() <= r.len() { t } else { r }),
         (Ok(t), Err(_)) => Ok(t),
         (Err(_), Ok(r)) => Ok(r),
-        (Err(_), Err(_)) => one.map(|p| vec![p]),
+        (Err(_), Err(_)) => match one {
+            Err(TargetError::Unsupported { what, .. }) if w_banks > own_banks => unsupported(format!(
+                "{what} (a partial last group of 64 channels counts as whole: {w_banks} weight banks, not {own_banks})"
+            )),
+            one => one.map(|p| vec![p]),
+        },
     }
 }
 
@@ -565,7 +578,8 @@ fn tiles(b: ConvPlan, residual: bool, int8_out: bool, by_size: bool) -> Result<V
         if by_size && ob0.max(ob1) > 1 {
             continue;
         }
-        let (wb0, wb1) = (banks(w0), banks(w1));
+        let wbanks = |v: &[(usize, usize)]| v.iter().map(|&(_, c)| p.w_banks(c)).max().unwrap_or(0);
+        let (wb0, wb1) = (wbanks(&pe0), if chan_split { wbanks(&pe1) } else { 0 });
         let rb = if residual { [ob0, ob1] } else { [0, 0] };
         let ib = banks((0..2).map(|i| p.in_bytes(i)).max().unwrap());
         if ib > 2 || ob0 > 2 {
@@ -636,7 +650,7 @@ impl ConvPlan {
 fn passes(b: ConvPlan, residual: bool, int8_out: bool) -> Result<Vec<ConvPlan>, TargetError> {
     let n16 = b.n16();
     let half = b.ho / 2;
-    let wb = banks(b.w_bytes(n16));
+    let wb = b.w_banks(n16);
     if b.w_bytes(n16) > TILE_WEIGHT_BYTES {
         return unsupported("row passes with output-channel tiles");
     }
@@ -1620,6 +1634,56 @@ mod tests {
         // 96 outputs: a prefetch command fetches the full group, the convolution the partial one
         let p = conv_steps(ConvSpec { c: 64, n: 96, h: 14, w: 14, k: 3, s: 1, depthwise: false }, false, true).unwrap();
         assert!(p.len() == 1 && p[0].prefetch);
+    }
+
+    /// 96 outputs of a 512-channel input: the partial group counts as a whole one, so no image lies
+    /// in the bank after its bytes.
+    #[test]
+    fn images_stay_out_of_a_partial_weight_group() {
+        let spec = ConvSpec { c: 512, n: 96, h: 64, w: 80, k: 3, s: 2, depthwise: false };
+        for int8_out in [true, false] {
+            let steps = conv_steps(spec, false, int8_out).unwrap();
+            let p = &steps[0];
+            assert!(p.prefetch);
+            assert_eq!((banks(p.w_bytes(96)), p.w_banks(96)), (4, 5));
+            for q in &steps {
+                let weights = q.weight_bank..q.weight_bank + 5;
+                for b in q.in_bank.into_iter().chain(q.out_bank) {
+                    assert!(b == 0x3F || !weights.contains(&b), "bank {b}: {q:?}");
+                }
+            }
+        }
+        // no room for whole groups: refused, and the message mentions them
+        let e = conv_steps(ConvSpec { c: 768, n: 80, ..spec }, false, true).unwrap_err();
+        assert!(format!("{e:?}").contains("partial last group"), "{e:?}");
+    }
+
+    /// A step's images, and those of the step computed beside it, stay out of its weight banks.
+    #[test]
+    fn weight_banks_hold_no_images_over_a_grid() {
+        let mut plans = 0;
+        for c in [64, 256, 512, 768] {
+            for n in [80, 96, 112, 160, 224, 304] {
+                for (h, w) in [(7, 7), (13, 20), (14, 14), (32, 40), (64, 80)] {
+                    for (k, s, int8_out) in [(1, 1, true), (3, 1, true), (3, 2, true), (3, 1, false), (3, 2, false)] {
+                        let Ok(steps) = conv_steps(ConvSpec { c, n, h, w, k, s, depthwise: false }, false, int8_out) else { continue };
+                        plans += 1;
+                        for (i, p) in steps.iter().enumerate() {
+                            let mut weights: Vec<usize> = (p.weight_bank..).take(p.w_banks(p.chans[0])).collect();
+                            if p.chan_split || p.own_weights {
+                                weights.extend((p.weight_bank1..).take(p.w_banks(p.chans[1])));
+                            }
+                            for q in &steps[i.saturating_sub(1)..(i + 2).min(steps.len())] {
+                                let mut images = q.out_bank.to_vec();
+                                images.extend(q.in_bank);
+                                assert!(!images.iter().any(|b| weights.contains(b)), "{:?} step {i}: {p:?} {q:?}", p.spec);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(plans >= 400, "{plans}");
     }
 
     /// An odd row count with one group of 64 outputs and a narrow input: rows 4 / 3, PE1 with
