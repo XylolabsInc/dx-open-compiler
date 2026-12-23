@@ -11,10 +11,15 @@
 //! - commands with operation flags enable the input block unless they have a recognized
 //!   SRAM or layout instruction. A PE with named banks must be active, and a linear tile
 //!   whose PE1 names no banks carries the idle-PE marker;
-//! - every SRAM address a descriptor uses lies inside the 18 banks, and loads land in a bank the
-//!   command names for that PE;
+//! - every SRAM address a descriptor uses lies inside the 18 banks, and the main load of a compute
+//!   command lands in a bank that it names for that PE or for PE0;
 //! - every DRAM range (input and operand loads, stores, weight fetches, scale and bias loads) lies
 //!   inside its memory region;
+//! - a prefetch either loads from DRAM or copies inside SRAM; a copy's source and destination lie
+//!   inside the banks and apart, and no two of its transfers land on each other, except in scratch
+//!   space whose data the PE has copied on;
+//! - PE0's operands of an elementwise command have one size, and a command that loads two images
+//!   (a residual or a product of two tensors) loads the sizes of its K, N, input and output pixels;
 //! - a weight fetch's width field (bits 4-7 of word 125 or 210) is at most 4, and a packed fetch
 //!   (2, 4 or 6 bits, see [`crate::m1a_pack`]) sits on a linear command, has equal length halves
 //!   and fetches exactly its tile: n x K x width / 8 bytes;
@@ -93,7 +98,6 @@ fn sram_alu(c: &Command, pe: usize) -> bool {
     let u = w(116);
     if c.get(0) != CLS_ELEMENTWISE
         || w(83) != 0
-        || w(113) != 0
         || w(126) != 0
         || w(134) != 0
         || src == 0x3f
@@ -106,42 +110,71 @@ fn sram_alu(c: &Command, pe: usize) -> bool {
     {
         return false;
     }
+    // the result has a bank of its own among those of both PEs
+    let banks = [bank_bytes(c.get(120)), bank_bytes(c.get(205))].concat();
+    if banks.iter().filter(|&&b| b == dst).count() != 1 {
+        return false;
+    }
     if c.get(1) == 0x4080_2000 {
-        // The row length in units has 8 bits, so a row has at most 255 x 16 values.
-        let width = w(121) & 0xff;
+        // Word 121 holds the live values of a row and its length in units. That length has 8 bits, so
+        // a row has at most 255 x 16 values. Mode 4 is a sum, mode 5 a maximum.
+        let (mode, live, width) = (w(121) >> 24, w(121) >> 8 & 0xffff, w(121) & 0xff);
         let rows = w(122) & 0xffff;
         return c.get(13) == 0
+            && w(113) == 0
             && w(92) == 0x8001_000a
-            && u == 1
+            && u == rows.div_ceil(16)
             && rhs == 0x3f
             && matches!(w(125), 1 | 0x41)
+            && matches!(mode, 4 | 5)
             && width > 0
-            && (1..=16).contains(&rows)
-            && w(121) == (4 << 24) | (width << 12) | width
+            && width == live.div_ceil(16)
+            && rows > 0
             && width * rows <= BANK_UNITS
             && w(122) >> 16 == width * rows;
     }
-    if c.get(1) != 0x4000_0000 || w(92) != 0x8001_0004 || w(125) != 1 || w(85) != u << 16 {
+    if c.get(1) != 0x4000_0000 || w(92) != 0x8001_0004 {
         return false;
     }
-    // A broadcast repeats a scalar per row. A vector operand repeats
+    // A broadcast repeats a scalar per row of w75.low live values. A vector operand repeats
     // a row of w88.hi units w89.hi times. Scalar Newton steps use neither.
-    let broadcast = c.low(75) / 16;
+    let broadcast = c.low(75).div_ceil(16);
     let rhs_shape = match (c.get(75), w(87)) {
         (0, 0) => w(88) == 0 && w(89) == 0,
         (0, 1) => w(88) & 0xffff == 0 && w(89) & 0xffff == 0 && (w(88) >> 16) * (w(89) >> 16) == u,
         // Like the length in word 121, this one has 8 bits.
-        (_, 0) => {
-            (1..=0xff).contains(&broadcast) && u.is_multiple_of(broadcast) && c.get(75) == (1 << 24) | (broadcast << 16) | (broadcast * 16)
-        }
+        (_, 0) => (1..=0xff).contains(&broadcast) && u.is_multiple_of(broadcast) && c.get(75) == (1 << 24) | (broadcast << 16) | c.low(75),
         _ => false,
     };
     if !rhs_shape {
         return false;
     }
-    match c.get(13) {
+    let op = c.get(13);
+    // The product of a broadcast can leave its rows at a pitch of whole 64-value groups. PE1's
+    // shorter part then names the length of PE0's.
+    if w(113) != 0 {
+        let short = pe != 0 && w(85) == c.get(85) && w(85) >> 16 == u + broadcast;
+        // The rows can reach past the result's bank, but not into a bank that the command names.
+        let units = u64::from(u / broadcast.max(1)) * u64::from(w(114));
+        let last = u64::from(dst) + units.div_ceil(u64::from(BANK_UNITS)).max(1) - 1;
+        let free = named(c.get(120)).chain(named(c.get(205))).all(|b| b <= u64::from(dst) || b > last);
+        return op == 0x8080
+            && rhs != 0x3f
+            && broadcast != 0
+            && (w(85) == u << 16 || short)
+            && w(113) == 0x2000_0000 | broadcast
+            && w(114) == broadcast.next_multiple_of(4)
+            && matches!(w(125), 1 | 5)
+            && last < SRAM_BANKS as u64
+            && free;
+    }
+    if w(85) != u << 16 || !(w(125) == 1 || w(125) == 5 && op == 0x4080) {
+        return false;
+    }
+    match op {
         0x80 | 0xa0 | 0x1080 => rhs == 0x3f,
-        0x4080 | 0x5080 | 0x8080 | 0xc080 => rhs != 0x3f && (u == 1 || broadcast != 0 || w(87) == 1),
+        // two whole vectors only occur with both PEs at work
+        0x4080 | 0x5080 | 0x8080 | 0xc080 => rhs != 0x3f && (u == 1 || broadcast != 0 || w(87) == 1 || c.get(205) != NONE4),
         _ => false,
     }
 }
@@ -149,15 +182,15 @@ fn sram_alu(c: &Command, pe: usize) -> bool {
 /// Layout copies in the FFN and QKV probes use a loop descriptor in
 /// place of the usual input block. A disabled ordinary load is invalid.
 fn layout_copy(c: &Command) -> bool {
-    if c.get(125) != 1 || c.get(92) != 0x8001_0004 || c.low(85) != 0 || c.high(85) == 0 || c.get(126) != 0 {
+    if !matches!(c.get(125), 1 | 5) || c.get(92) != 0x8001_0004 || c.low(85) != 0 || c.high(85) == 0 || c.get(126) != 0 {
         return false;
     }
     match (c.get(0), c.get(1), c.get(13)) {
         (CLS_LINEAR_INT8, 0x2040_2000, 0x88) => {
             c.get(134) == 0
                 && c.get(113) == 0x4000_0001
-                && c.get(114) == 1
-                && c.get(115) == c.high(85)
+                && c.get(114) != 0
+                && c.get(114).checked_mul(c.get(115)) == Some(c.high(85))
                 && c.get(116) == 0x1_0000 | c.high(85)
         }
         (CLS_ELEMENTWISE, 0x4000_0000, 0x80) => {
@@ -203,9 +236,202 @@ impl Checker<'_> {
         }
     }
 
+    /// Copies inside SRAM and the places where all channels of a prefetch write. The channels of a PE
+    /// run in order: a later one can read what an earlier one wrote, and the third can overwrite the
+    /// first one's block once the second has copied it. The two PEs run at once.
+    fn prefetch(&mut self, c: &Command) {
+        let all: Vec<Channel> = channels(c, 0).chain(channels(c, 1)).collect();
+        let copies = all.iter().filter(|t| t.from.is_some()).count();
+        if copies != 0 && copies != all.len() {
+            self.fail("a prefetch both copies inside SRAM and loads from DRAM".into());
+        }
+        for t in &all {
+            let Some(from) = t.from.as_ref() else { continue };
+            let what = format!("PE{} {} copy", t.pe, t.what);
+            if !t.known || !from.valid() || !t.to.valid() {
+                self.fail(format!(
+                    "{what}: invalid descriptor ({} blocks of {:#x} units, {:#x} and {:#x} apart)",
+                    from.blocks, from.units, from.stride, t.to.stride
+                ));
+                continue;
+            }
+            self.area(&format!("{what} source"), from);
+            self.area(&format!("{what} destination"), &t.to);
+            if !from.apart(&t.to) {
+                self.fail(format!("{what}: source and destination overlap"));
+            }
+        }
+        for pe in [0, 1] {
+            let ctl = if c.get(130 + 85 * pe) != 0 { 0x40 } else { 0 };
+            if all.iter().any(|t| t.pe == pe && t.from.is_some()) && c.get(125 + 85 * pe) != ctl {
+                self.fail(format!("PE{pe} control word {:#x} of an SRAM copy is not {ctl:#x}", c.get(125 + 85 * pe)));
+            }
+        }
+        for (i, a) in all.iter().enumerate().filter(|(_, a)| a.to.valid()) {
+            for (j, b) in all.iter().enumerate().skip(i + 1).filter(|(_, b)| b.to.valid()) {
+                // scratch space: the channel between the two has copied the block on
+                let moved = a.pe == b.pe && all[i + 1..j].iter().any(|t| t.from == Some(a.to));
+                if !moved && !a.to.apart(&b.to) {
+                    self.fail(format!("PE{} {} and PE{} {} transfers land on each other", a.pe, a.what, b.pe, b.what));
+                }
+                let reads = |x: &Channel, y: &Channel| x.from.as_ref().is_some_and(|f| f.valid() && !f.apart(&y.to));
+                if a.pe != b.pe && (reads(a, b) || reads(b, a)) {
+                    self.fail("one PE of a prefetch reads what the other writes".into());
+                }
+            }
+        }
+    }
+
+    fn area(&mut self, what: &str, a: &Area) {
+        match u32::try_from(a.at) {
+            Ok(at) => self.sram(what, at, (a.blocks - 1) * a.stride + a.units),
+            Err(_) => self.fail(format!("{what}: SRAM address {:#x}", a.at)),
+        }
+    }
+
+    /// Loads of a command with a kernel (word 99) that takes two images: its own input and either the
+    /// image to add to its N channels or, without a residual, the K x N matrix of a product of two
+    /// tensors. The bank tells which PE's operand a load brings.
+    fn two_operands(&mut self, c: &Command, residual: bool) {
+        let issue = if residual { "residual loads do not match K and N" } else { "loads of a tensor product do not match K and N" };
+        if !residual && c.get(13) != if c.get(0) == CLS_LINEAR { 0x80 } else { 0x188 } {
+            self.fail("a command loads two operands but neither adds nor multiplies them".into());
+        }
+        if c.get(126) != 0 && c.get(134) == 0 {
+            self.fail(issue.into());
+        }
+        // (address, units) of each PE's input and of its other operand
+        let place = |b: u8, offset: u32| SRAM_BASE + u64::from(b) * u64::from(BANK_UNITS) + u64::from(offset);
+        let operands: Vec<[(u64, u64); 2]> = [0, 85]
+            .into_iter()
+            .filter(|&b| c.get(120 + b) != NONE4)
+            .map(|b| {
+                let [input, matrix, _, added] = bank_bytes(c.get(120 + b));
+                let (k, n) = (u64::from(c.high(97 + b)), u64::from(c.low(94 + b)));
+                let image = k.div_ceil(64) * u64::from(c.low(97 + b)) * u64::from(c.high(98 + b));
+                let other = if residual {
+                    (place(added, c.get(106 + b)), n.div_ceil(64) * u64::from(c.get(96 + b)))
+                } else {
+                    (place(matrix, 0), (k * n).div_ceil(64))
+                };
+                [(place(input, c.get(103 + b)), image), other]
+            })
+            .collect();
+        for (word, count, sram) in [(126, 0x3f, 129), (134, 0x3fff, 138), (211, 0x3f, 214), (219, 0x3fff, 223)] {
+            // The channels of an idle PE1 load for the next command.
+            if c.get(word) == 0 || word > 134 && c.get(205) == NONE4 {
+                continue;
+            }
+            let (blocks, units) = (c.high(word) & count, c.low(word));
+            let load = (u64::from(c.get(sram)), u64::from(blocks) * u64::from(units));
+            // The second channels bring an input. PE0's main one brings its other operand or PE1's input.
+            let fits = operands.iter().enumerate().any(|(pe, [input, other])| match word {
+                126 | 211 => load == *input,
+                134 => load == *other || pe == 1 && load == *input,
+                _ => load == *input || load == *other,
+            });
+            if !fits {
+                self.fail(issue.into());
+            }
+        }
+    }
+
+    /// The loads of a command that computes run at the same time.
+    fn loads_apart(&mut self, c: &Command) {
+        let mut loads: Vec<(usize, Area)> = Vec::new();
+        for (word, count) in [(126, 0x3f), (134, 0x3fff), (211, 0x3f), (219, 0x3fff)] {
+            let second = matches!(word, 126 | 211);
+            let (at, stride) = if second { (c.get(word + 3), c.low(word)) } else { (c.get(word + 4), c.get(word + 3)) };
+            let area = Area::new(at, c.high(word) & count, stride, c.low(word));
+            if c.get(word) == 0 || !area.valid() {
+                continue; // nothing, or reported elsewhere
+            }
+            for (other, a) in &loads {
+                if !a.apart(&area) {
+                    self.fail(format!("loads of words {other} and {word} land on each other"));
+                }
+            }
+            loads.push((word, area));
+        }
+    }
+
     fn bank_of(addr: u32) -> u64 {
         (u64::from(addr).saturating_sub(SRAM_BASE)) / u64::from(BANK_UNITS)
     }
+}
+
+/// `blocks` of `units` units, `stride` apart, at an SRAM address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Area {
+    at: u64,
+    blocks: u64,
+    stride: u64,
+    units: u64,
+}
+
+impl Area {
+    fn new(at: u32, blocks: u32, stride: u32, units: u32) -> Self {
+        Self { at: at.into(), blocks: blocks.into(), stride: stride.into(), units: units.into() }
+    }
+
+    fn valid(&self) -> bool {
+        self.blocks > 0 && self.units > 0 && self.stride >= self.units
+    }
+
+    /// Whether two valid areas share no unit.
+    fn apart(&self, other: &Self) -> bool {
+        let (mut i, mut j) = (0, 0);
+        while i < self.blocks && j < other.blocks {
+            let (a, b) = (self.at + i * self.stride, other.at + j * other.stride);
+            if a + self.units <= b {
+                i += 1;
+            } else if b + other.units <= a {
+                j += 1;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// One DMA channel of a prefetch: the second operand's, the weights' or the main one.
+struct Channel {
+    pe: usize,
+    what: &'static str,
+    /// the class in the descriptor fits the kind of transfer
+    known: bool,
+    /// SRAM source of a copy, `None` for a load from DRAM
+    from: Option<Area>,
+    to: Area,
+}
+
+fn channels(c: &Command, pe: usize) -> impl Iterator<Item = Channel> {
+    let base = 85 * pe;
+    let second = (c.get(126 + base) != 0).then(|| {
+        let (h, units, stride, source) = (c.high(126 + base), c.low(126 + base), c.get(127 + base), c.get(128 + base));
+        let copy = u64::from(source) >= SRAM_BASE;
+        let known = if copy { h & !0x3f == 0x340 } else { matches!(h & !0x3f, 0x100 | 0x300) };
+        let from = copy.then(|| Area::new(source, h & 0x3f, stride, units));
+        // the block count and stride of a load from DRAM show in `known`, too
+        let known = known && h & 0x3f != 0 && stride >= units;
+        Channel { pe, what: "second operand", known, from, to: Area::new(c.get(129 + base), h & 0x3f, units, units) }
+    });
+    let weights = (c.get(130 + base) != 0).then(|| {
+        let (v, units, source) = (c.get(130 + base), c.high(131 + base), c.get(132 + base));
+        let copy = u64::from(source) >= SRAM_BASE;
+        let blocks = if copy { v & 0xfff } else { 1 };
+        let from = copy.then(|| Area::new(source, blocks, c.low(131 + base), units));
+        Channel { pe, what: "weight", known: !copy || v & !0xfff == 0x5000, from, to: Area::new(c.get(133 + base), blocks, units, units) }
+    });
+    let main = (c.get(134 + base) != 0).then(|| {
+        let (h, units) = (c.high(134 + base), c.low(134 + base));
+        let copy = h >> 8 == 0xD0;
+        let blocks = if copy { h & 0xff } else { h & 0x3fff };
+        let from = copy.then(|| Area::new(c.get(136 + base), blocks, c.get(135 + base), units));
+        Channel { pe, what: "main", known: true, from, to: Area::new(c.get(138 + base), blocks, c.get(137 + base), units) }
+    });
+    [second, weights, main].into_iter().flatten()
 }
 
 /// Every rule above that `cmds` breaks, one line per problem (empty when the stream passes).
@@ -251,8 +477,9 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 k.fail("PE0 block (word 83) disabled without a valid SRAM or layout operation".into());
             }
             // a formatter block has no word 83/168 but its row-pitch word 77/162 [R];
-            // a resident dual-PE SRAM ALU op also leaves word 168 clear
-            if b1 != NONE4 && (c.get(210) == 0 || (c.get(168) == 0 && c.get(162) == 0 && !(resident && sram_alu(c, 85)))) {
+            // a resident dual-PE SRAM ALU op leaves word 168 clear and has the same fields on PE1
+            let works = if resident { sram_alu(c, 85) } else { c.get(168) != 0 || c.get(162) != 0 };
+            if b1 != NONE4 && (c.get(210) == 0 || !works) {
                 k.fail("PE1 names banks but its block (words 168, 210) is disabled".into());
             }
             if (resident || matches!(cls, CLS_LINEAR | CLS_LINEAR_INT8 | CLS_FIRST_CONV)) && b1 == NONE4 && c.get(177) != 0x8001_0000 {
@@ -261,6 +488,10 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
         } else if b0 != NONE4 || b1 != NONE4 {
             k.fail("stores and prefetches name no SRAM banks (words 120, 205 = 0x3F3F3F3F)".into());
         }
+        if cls == CLS_PREFETCH {
+            k.prefetch(c);
+        }
+        let copies = |at: usize| cls == CLS_PREFETCH && u64::from(c.get(at)) >= SRAM_BASE;
         // loads: PE0 at 134, PE1 at 219 (INPUT region for the graph input, else OUTPUT); a load of
         // several segments (blocked INT8 inputs) reads `count` segments `stride` units apart
         for (base, banks, pe) in [(134, b0, 0), (219, b1, 1)] {
@@ -269,6 +500,9 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 continue;
             }
             if h >> 8 == 0xD0 {
+                if cls == CLS_PREFETCH {
+                    continue; // checked above
+                }
                 // an SRAM-to-SRAM copy (class 0xD0): `count` segments, source and destination
                 // strides at words +1 and +3, both addresses in SRAM [R]
                 let (count, seg) = (u64::from(h & 0xFF).max(1), u64::from(c.low(base)));
@@ -283,8 +517,8 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             let len = u64::from(c.low(base));
             let stride = u64::from(c.get(base + 1));
             let sram_stride = u64::from(c.get(base + 3));
-            if count == 0 || len == 0 || stride == 0 || sram_stride == 0 {
-                k.fail(format!("PE{pe} load has an empty descriptor"));
+            if count == 0 || len == 0 || stride < len || sram_stride < len {
+                k.fail(format!("PE{pe} load is empty or its segments overlap"));
             }
             // The stride need not equal the segment length. Check the
             // end of the last segment, even for a nonzero INPUT offset.
@@ -297,28 +531,34 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 k.fail(format!("PE{pe} load lands in bank {bank}, which the command does not name"));
             }
         }
-        // second operand of an elementwise command, quantizer, or fused linear; a convolution with
-        // a fused addition reads its own input (with the rows around it) through this descriptor
-        // (word 99 holds its kernel; passes after the first fetch no weights)
-        let conv_add = cls != CLS_LINEAR && (c.get(130) != 0 || c.get(99) != 0);
+        // second load of a prefetch, or second operand of an elementwise command or quantizer, whose
+        // operands have one size, or the input of a command with a kernel (see `two_operands`)
+        let residual = matches!(cls, CLS_LINEAR | CLS_LINEAR_INT8) && c.get(13) & 0x1_4200 == 0x1_4200;
+        let kernel = residual || c.get(99) != 0;
         for (base, pe) in [(126, 0), (211, 1)] {
-            if c.high(base) == 0 {
+            let h = c.high(base);
+            if c.get(base) == 0 || copies(base + 2) {
                 continue;
             }
-            let units = if conv_add { u64::from(c.low(base)) } else { u64::from(c.get(base + 1)) };
-            k.dram(&format!("PE{pe} second operand"), Region::Output, c.get(base + 2), units);
-            k.sram(&format!("PE{pe} second operand"), c.get(base + 3), units);
-            if pe == 0 && cls == CLS_LINEAR && c.get(13) == 0x1_6280 {
-                // In a linear plus residual, operand 2 holds the full
-                // INT8 K vector. The other load is only this PE's N tile.
-                let width = c.high(97).div_ceil(64);
-                let n = c.low(94).div_ceil(64);
-                if c.low(126) != width || c.get(127) != width || c.low(134) != n || c.get(135) != n {
-                    k.fail("linear residual loads do not match K and N".into());
-                }
-            } else if pe == 0 && !conv_add && units != u64::from(c.get(135)) {
-                k.fail(format!("operands of different sizes ({units:#x} and {:#x} units)", c.get(135)));
+            let (blocks, units, stride) = (u64::from(h & 0x3f), u64::from(c.low(base)), u64::from(c.get(base + 1)));
+            // INPUT is possible on commands that compute, too: DX-COM's driving graphs have it
+            let region = if h & !0x3f == 0x100 { Region::Input } else { Region::Output };
+            if matches!(region, Region::Output) && h & !0x3f != 0x300 || blocks == 0 || units == 0 || stride < units {
+                k.fail(format!("PE{pe} second operand: invalid descriptor {:#010x}, {stride:#x} apart", c.get(base)));
+                continue;
             }
+            k.dram(&format!("PE{pe} second operand"), region, c.get(base + 2), (blocks - 1) * stride + units);
+            k.sram(&format!("PE{pe} second operand"), c.get(base + 3), blocks * units);
+            let main = u64::from(c.high(134) & 0x3fff) * u64::from(c.low(134));
+            if pe == 0 && !kernel && compute && (cls == CLS_LINEAR || c.get(130) == 0) && blocks * units != main {
+                k.fail(format!("operands of different sizes ({:#x} and {main:#x} units)", blocks * units));
+            }
+        }
+        if compute {
+            k.loads_apart(c);
+        }
+        if compute && kernel && (c.get(126) != 0 || c.get(211) != 0) {
+            k.two_operands(c, residual);
         }
         // stores: (0x4000 | segments) << 16 | segment units, then stride, DRAM, units, SRAM
         for (base, pe) in [(139, 0), (224, 1)] {
@@ -334,11 +574,16 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
         // weight fetches: length in the high half of the second word; the width in the PE's
         // control word, with the tile shape (outputs, input rows) at 94 / 99 (PE1 85 words on)
         for (base, pe) in [(130, 0), (215, 1)] {
-            if c.get(base) == 0 {
+            if c.get(base) == 0 || copies(base + 2) {
                 continue;
             }
-            let len = u64::from(c.high(base + 1));
-            k.dram(&format!("PE{pe} weight fetch"), Region::Weight, c.get(base + 2), len);
+            // `count` segments, whose stride follows their length, packed in SRAM
+            let (count, seg, stride) = (u64::from(c.get(base) & 0xfff), u64::from(c.high(base + 1)), u64::from(c.low(base + 1)));
+            if c.get(base) & !0xfff != 0x4000 || count == 0 || count > 1 && stride < seg {
+                k.fail(format!("PE{pe} weight fetch has an unknown descriptor {:#x}, {:#x}", c.get(base), c.get(base + 1)));
+            }
+            let len = count * seg;
+            k.dram(&format!("PE{pe} weight fetch"), Region::Weight, c.get(base + 2), count.saturating_sub(1) * stride + seg);
             k.sram(&format!("PE{pe} weight fetch"), c.get(base + 3), len);
             let off = 85 * pe;
             // a partial group (its channels / 16 in the control word) counts as 64 channels; the fetch
@@ -381,6 +626,25 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 let count = u64::from(c.get(base + 1) >> 24) / 0x11;
                 let stride = u64::from(c.get(base + 1) & 0xFFF);
                 let extent = count.saturating_sub(1) * stride + seg;
+                // A layer with a scale per channel (flag 0x200 of word 13) but without biases (0x1_0000)
+                // loads its scales alone. The upper half of each word describes them, as in a load of both.
+                if c.low(base) == 0 && c.get(13) & 0x1_0200 == 0x200 {
+                    let (seg, count) = (u64::from(c.high(base) & 0x1FFF) * 2, u64::from(c.get(base + 1) >> 28));
+                    let stride = u64::from(c.get(base + 1) >> 12 & 0xFFF);
+                    let known =
+                        c.high(base) >> 13 == 1 && c.get(base + 1) & 0x0F00_0FFF == 0 && c.get(base + 4) == 0 && c.get(base + 5) == 0;
+                    // two segments at most, one on the second descriptor, in 256 units of scale memory
+                    if !known || seg == 0 || !(1..=2 - pe as u64).contains(&count) || stride < seg || count * seg > 256 {
+                        k.fail(format!("PE{pe} scale load without biases has an invalid descriptor"));
+                        continue;
+                    }
+                    let what = if pe == 0 { "scale load" } else { "PE1 scale load" };
+                    k.dram(what, Region::Weight, c.get(base + 2), (count - 1) * stride + seg);
+                    continue;
+                }
+                if seg == 0 || count == 0 {
+                    k.fail(format!("PE{pe} scale and bias load is empty"));
+                }
                 k.dram(if pe == 0 { "scale load" } else { "PE1 scale load" }, Region::Weight, c.get(base + 2), extent);
                 k.dram(if pe == 0 { "bias load" } else { "PE1 bias load" }, Region::Weight, c.get(base + 4), extent);
                 // The biases follow the scales, so their distance is the number of scale units. The
@@ -687,5 +951,442 @@ mod tests {
             bad[t].seal();
             assert!(check(&bad, &rp).iter().any(|e| e.contains(&format!("width field {field} "))), "field {field}");
         }
+    }
+
+    fn command(words: &[(usize, u32)]) -> Command {
+        let mut c = Command::default();
+        for &(i, v) in words {
+            c.set(i, v);
+        }
+        c.seal();
+        c
+    }
+
+    /// The command passes, and each edit of it (word, value) gives an issue that contains the text.
+    fn accepts_and_refuses(words: &[(usize, u32)], edits: &[(usize, u32, &str)]) {
+        let r = Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+        let c = command(words);
+        assert_eq!(check(std::slice::from_ref(&c), &r), Vec::<String>::new());
+        for &(word, value, issue) in edits {
+            let mut bad = c.clone();
+            bad.set(word, value);
+            bad.seal();
+            let issues = check(&[bad], &r);
+            assert!(issues.iter().any(|i| i.contains(issue)), "word {word} = {value:#x}: {issues:?}");
+        }
+    }
+
+    const IDLE: [(usize, u32); 2] = [(120, NONE4), (205, NONE4)];
+
+    #[test]
+    fn a_prefetch_copies_inside_sram_on_three_channels() {
+        // 4 blocks of 8 units, 16 apart, packed; then one block each on the other two channels
+        let words = [
+            (125, 0x40),
+            (126, 0x344_0008),
+            (127, 16),
+            (128, 0x400_0000),
+            (129, 0x400_0800),
+            (130, 0x5001),
+            (131, 0x40_0040),
+            (132, 0x400_1000),
+            (133, 0x400_1800),
+            (134, 0xD001_0010),
+            (135, 16),
+            (136, 0x400_2000),
+            (137, 16),
+            (138, 0x400_2800),
+        ];
+        accepts_and_refuses(
+            &[&IDLE[..], &words].concat(),
+            &[
+                (128, 0x400_8FF0, "second operand copy source"),
+                (129, 0x400_8FF0, "second operand copy destination"),
+                (129, 0x400_0010, "source and destination overlap"),
+                (129, 0x100, "second operand copy destination"),
+                (127, 7, "second operand copy: invalid descriptor"),
+                (126, 0x340_0008, "second operand copy: invalid descriptor"),
+                (126, 0x304_0008, "second operand copy: invalid descriptor"),
+                (132, 0x400_8FF0, "weight copy source"),
+                (133, 0x400_8FF0, "weight copy destination"),
+                (133, 0x400_1020, "source and destination overlap"),
+                (133, 0x400_0800, "second operand and PE0 weight transfers land on each other"),
+                (130, 0x4001, "weight copy: invalid descriptor"),
+                (131, 0x40_0020, "weight copy: invalid descriptor"),
+                (134, 0xD000_0010, "main copy: invalid descriptor"),
+                (135, 15, "main copy: invalid descriptor"),
+                (138, 0x400_8FF8, "main copy destination"),
+                (138, 0x400_2008, "source and destination overlap"),
+                (138, 0x400_1838, "weight and PE0 main transfers land on each other"),
+                (134, 0xC001_0010, "both copies inside SRAM and loads from DRAM"),
+                (128, 0x100, "both copies inside SRAM and loads from DRAM"),
+                (125, 0, "control word"),
+                (125, 0x30, "control word"),
+                (125, 0x41, "control word"),
+            ],
+        );
+        // A later channel can read what an earlier one wrote. The other PE cannot.
+        let chain = [(126, 0x341_0008), (127, 8), (128, 0x400_0000), (129, 0x400_0800)];
+        let next = [(125, 0x40), (130, 0x5001), (131, 0x8_0008), (132, 0x400_0800), (133, 0x400_1000)];
+        accepts_and_refuses(&[&IDLE[..], &chain, &next].concat(), &[]);
+        // DX-COM moves two blocks through one scratch block
+        let main = [(134, 0xD001_0008), (135, 8), (136, 0x400_0010), (137, 8), (138, 0x400_0800)];
+        accepts_and_refuses(
+            &[&IDLE[..], &chain, &next, &main].concat(),
+            &[
+                (132, 0x400_0801, "second operand and PE0 main transfers land on each other"),
+                (131, 0x7_0008, "second operand and PE0 main transfers land on each other"),
+                (133, 0x400_0804, "source and destination overlap"),
+            ],
+        );
+        let next = [(211, 0x341_0008), (212, 8), (213, 0x400_1000), (214, 0x400_1800)];
+        accepts_and_refuses(
+            &[&IDLE[..], &chain, &next].concat(),
+            &[
+                (213, 0x400_0800, "reads what the other writes"),
+                (214, 0x400_0000, "reads what the other writes"),
+                (214, 0x400_0807, "land on each other"),
+            ],
+        );
+        // the longest copy of the weight channel takes linear time
+        let long = [(125, 0x40), (130, 0x5FFF), (131, 0x1_0001), (132, 0x400_0000), (133, 0x400_1000)];
+        accepts_and_refuses(&[&IDLE[..], &long].concat(), &[(133, 0x400_0FFE, "source and destination overlap")]);
+        // An SRAM address stays an error on every command that computes.
+        let mut c = command(&[&IDLE[..], &words].concat());
+        c.set(0, CLS_ELEMENTWISE);
+        c.set(120, 0x3F02_3F01);
+        c.set(177, 0x8001_0000);
+        c.seal();
+        let issues = check(&[c], &Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 });
+        assert!(issues.iter().any(|i| i.contains("second operand: invalid descriptor")), "{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("weight fetch: DRAM units 0x4001000")), "{issues:?}");
+    }
+
+    #[test]
+    fn a_prefetch_joins_two_parts_of_different_sizes() {
+        let words = [
+            (126, 0x301_0008),
+            (127, 8),
+            (128, 0x100),
+            (129, 0x400_0000),
+            (134, 0xC001_0020),
+            (135, 0x20),
+            (136, 0x200),
+            (137, 0x20),
+            (138, 0x400_0008),
+        ];
+        accepts_and_refuses(
+            &[&IDLE[..], &words].concat(),
+            &[
+                (127, 0, "invalid descriptor"),
+                (127, 7, "invalid descriptor"),
+                (126, 0x300_0008, "invalid descriptor"),
+                (126, 0x344_0008, "invalid descriptor"),
+                (126, 0x37F_0100, "invalid descriptor"),
+                (126, 0x1_0008, "invalid descriptor"),
+                (137, 1, "segments overlap"),
+                (138, 0x400_0007, "land on each other"),
+                (129, 0x400_0010, "land on each other"),
+                (128, 0x3FF9, "second operand: DRAM units"),
+                (126, 0x301_0010, "land on each other"),
+                (136, 0x3FF0, "PE0 load: DRAM units"),
+                (129, 0x400_8FF9, "second operand: SRAM"),
+            ],
+        );
+        // class 0x101 reads INPUT
+        let c = command(&[&IDLE[..], &words, &[(126, 0x101_0008)]].concat());
+        let issues = check(&[c], &Regions { weight: 0, input: 0x4000, output: 1 << 20 });
+        assert!(issues.iter().any(|i| i.contains("outside INPUT")), "{issues:?}");
+    }
+
+    /// Shape and banks of the FP32 ALU on both PEs, working from SRAM.
+    fn alu(op: u32, mode: u32, units: u32) -> Vec<(usize, u32)> {
+        let format = if mode == 0x4080_2000 { 0x8001_000A } else { 0x8001_0004 };
+        let mut words = vec![(0, CLS_ELEMENTWISE), (1, mode), (13, op)];
+        for pe in [0, 85] {
+            words.extend([(92, format), (94, 0x40_0000), (102, 0x41_0000), (116, units), (118, 4), (125, 1)].map(|(i, v)| (i + pe, v)));
+        }
+        words
+    }
+
+    #[test]
+    fn row_reductions_of_any_live_width_pass() {
+        // 36 rows of 9 live values: a sum on PE0, a maximum on PE1
+        let words = [(121, 0x400_0901), (122, 0x24_0024), (206, 0x500_0901), (207, 0x24_0024), (120, 0x3F01_3F00), (205, 0x3F03_3F02)];
+        accepts_and_refuses(
+            &[&alu(0, 0x4080_2000, 3)[..], &words].concat(),
+            &[
+                (121, 0x600_0901, "reduction"),
+                (121, 0x400_0902, "reduction"),
+                (121, 0x400_0001, "reduction"),
+                (122, 0x23_0024, "reduction"),
+                (116, 2, "reduction"),
+                (113, 0x2000_0001, "reduction"),
+                (120, 0x0401_3F00, "reduction"),
+                (168, 1, "PE1 names banks"),
+                (206, 0x500_0902, "PE1 names banks"),
+                (207, 0x24_0000, "PE1 names banks"),
+                (201, 4, "PE1 names banks"),
+            ],
+        );
+    }
+
+    #[test]
+    fn weights_can_come_in_strided_segments() {
+        // 16 segments of 64 units, 128 apart
+        let fetch = [(125, 1), (130, 0x4010), (131, 0x40_0080), (132, 0x40), (133, 0x400_1000)];
+        accepts_and_refuses(
+            &[&kernel(0x1_0280, 192)[..], &fetch].concat(),
+            &[
+                (130, 0x5010, "unknown descriptor"),
+                (130, 0x4000, "unknown descriptor"),
+                (131, 0x40_003F, "unknown descriptor"),
+                (132, 0x3881, "weight fetch: DRAM units"),
+                (133, 0x400_8C01, "weight fetch: SRAM"),
+            ],
+        );
+    }
+
+    #[test]
+    fn two_operands_of_a_sum_load_apart() {
+        let sum = [
+            (0, CLS_ELEMENTWISE),
+            (1, 0x4040_2000),
+            (13, 0x6080),
+            (83, 1),
+            (120, 0x0102_3F00),
+            (126, 0x301_0004),
+            (127, 4),
+            (128, 0x100),
+            (129, 0x400_0000),
+            (134, 0xC001_0004),
+            (135, 4),
+            (136, 0x200),
+            (137, 4),
+            (138, 0x400_0800),
+            (205, NONE4),
+        ];
+        accepts_and_refuses(
+            &sum,
+            &[
+                (138, 0x400_0003, "words 126 and 134 land on each other"),
+                (135, 3, "segments overlap"),
+                (137, 3, "segments overlap"),
+                (134, 0xC001_0003, "different sizes"),
+            ],
+        );
+    }
+
+    #[test]
+    fn sram_arithmetic_takes_whole_and_broadcast_operands() {
+        let both = [(85, 0x24_0000), (170, 0x24_0000), (120, 0x0201_3F00), (205, 0x0504_3F03)];
+        // whole vectors on both PEs
+        let whole = [&alu(0x8080, 0x4000_0000, 0x24)[..], &both].concat();
+        accepts_and_refuses(
+            &whole,
+            &[
+                (85, 0x25_0000, "PE0 block"),
+                (120, 0x3F01_3F00, "PE0 block"),
+                (170, 0x25_0000, "PE1 names banks"),
+                (201, 0x23, "PE1 names banks"),
+                (120, 0x0101_3F00, "PE0 block"),
+                (205, 0x0501_3F03, "PE0 block"),
+            ],
+        );
+        // a scalar per row of 9 live values, with the rows left apart for the store
+        let spread = [(75, 0x101_0009), (113, 0x2000_0001), (114, 4), (125, 5), (198, 0x2000_0001), (199, 4), (210, 5)];
+        accepts_and_refuses(
+            &[&whole[..], &spread].concat(),
+            &[
+                (75, 0x101_0019, "PE0 block"),
+                (75, 0x105_0050, "PE0 block"),
+                (113, 0x2000_0002, "PE0 block"),
+                (114, 1, "PE0 block"),
+                (114, 0, "PE0 block"),
+                (13, 0x4080, "PE0 block"),
+                (125, 3, "PE0 block"),
+                (199, 5, "PE1 names banks"),
+                (120, 0x0101_3F00, "PE0 block"),
+                (205, 0x0501_3F03, "PE0 block"),
+            ],
+        );
+        // PE1 has one row less and names PE0's length
+        let short = [(116, 0x24), (170, 0x24_0000), (201, 0x23)];
+        accepts_and_refuses(&[&whole[..], &spread, &short].concat(), &[(201, 0x22, "PE1 names banks")]);
+        // PE1 enabled without a shape
+        let mut c = command(&whole);
+        for (word, value) in [(168, 1), (170, 0), (177, 0), (179, 0), (187, 0), (201, 0), (203, 0)] {
+            c.set(word, value);
+        }
+        c.seal();
+        assert!(check(&[c], &Regions::default()).iter().any(|i| i.contains("PE1 names banks")));
+        // 0x800 rows spread over four banks from bank 13, where the command names no other bank
+        let wide = [
+            &alu(0x8080, 0x4000_0000, 0x800)[..],
+            &[(75, 0x101_0010), (85, 0x800_0000), (113, 0x2000_0001), (114, 4), (125, 5)],
+            &[(120, 0x010D_3F00), (177, 0x8001_0000), (205, NONE4)],
+        ]
+        .concat();
+        accepts_and_refuses(&wide, &[(120, 0x010F_3F00, "PE0 block"), (120, 0x0111_3F00, "PE0 block"), (120, 0x0E0D_3F00, "PE0 block")]);
+    }
+
+    #[test]
+    fn a_layout_copy_can_belong_to_a_later_store() {
+        let words = [
+            (0, CLS_LINEAR_INT8),
+            (1, 0x2040_2000),
+            (13, 0x88),
+            (85, 0x4_0000),
+            (92, 0x8001_0004),
+            (113, 0x4000_0001),
+            (114, 1),
+            (115, 4),
+            (116, 0x1_0004),
+            (120, 0x3F0E_3F00),
+            (125, 5),
+            (177, 0x8001_0000),
+            (205, NONE4),
+        ];
+        accepts_and_refuses(&words, &[(125, 3, "PE0 block"), (115, 5, "PE0 block"), (85, 0, "PE0 block"), (114, 2, "PE0 block")]);
+    }
+
+    /// A command with a kernel: 128 outputs and `k` inputs over 9 x 32 input and 8 x 32 output pixels.
+    fn kernel(op: u32, k: u32) -> Vec<(usize, u32)> {
+        vec![
+            (0, CLS_LINEAR),
+            (1, 0x2000_0200),
+            (13, op),
+            (83, 0x4000),
+            (94, 0x80_0080),
+            (95, 0x8_0020),
+            (96, 0x100),
+            (97, k << 16 | 9),
+            (98, 0x20 << 16 | 0x80),
+            (99, k << 16 | 0x18C0),
+            (113, 0x2000_0004),
+            (120, 0x0302_0001),
+            (125, 1),
+            (177, 0x8001_0000),
+            (205, NONE4),
+        ]
+    }
+
+    #[test]
+    fn a_residual_loads_the_input_and_the_output_image() {
+        // 192 inputs: three blocks of 288 units, 512 apart. Residual: two blocks of 256 units
+        let loads = [
+            (126, 0x303_0120),
+            (127, 0x200),
+            (128, 0x800),
+            (129, 0x400_0800),
+            (134, 0xC002_0100),
+            (135, 0x100),
+            (136, 0x200),
+            (137, 0x100),
+            (138, 0x400_1800),
+        ];
+        accepts_and_refuses(
+            &[&kernel(0x1_6280, 192)[..], &loads].concat(),
+            &[
+                (126, 0x302_0120, "residual loads"),
+                (126, 0x303_0100, "residual loads"),
+                (127, 0x11F, "invalid descriptor"),
+                (134, 0xC001_0100, "residual loads"),
+                (129, 0x400_0810, "residual loads"),
+                (137, 0xFF, "segments overlap"),
+                (138, 0x400_1000, "residual loads"),
+                (134, 0xC002_0080, "residual loads"),
+                (97, 256 << 16 | 9, "residual loads"),
+                (94, 0x40_0040, "residual loads"),
+                (127, 0, "invalid descriptor"),
+                (134, 0, "residual loads"),
+                (129, 0x400_5000, "residual loads"),
+                (13, 0x1_0280, "neither adds nor multiplies"),
+                (128, 0x3B00, "second operand: DRAM units"),
+                (129, 0x400_8F00, "second operand: SRAM"),
+            ],
+        );
+        // an idle PE1 loads for the next command, but not over what PE0 loads
+        let idle = [(211, 0x301_0120), (212, 0x120), (213, 0x800), (214, 0x400_2000)];
+        accepts_and_refuses(
+            &[&kernel(0x1_6280, 192)[..], &loads, &idle].concat(),
+            &[(214, 0x400_0800, "words 126 and 211 land on each other"), (214, 0x400_1880, "words 134 and 211 land on each other")],
+        );
+        // both channels bring the input image, or the main one a small part into the result's bank
+        for edits in [
+            [(134, 0xC003_0120), (135, 0x200), (136, 0x200), (137, 0x120), (138, 0x400_0800)],
+            [(134, 0xC001_0001), (135, 1), (136, 0x200), (137, 1), (138, 0x400_1000)],
+        ] {
+            let mut c = command(&[&kernel(0x1_6280, 192)[..], &loads].concat());
+            for (word, value) in edits {
+                c.set(word, value);
+            }
+            c.seal();
+            let r = Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+            assert!(check(&[c], &r).iter().any(|i| i.contains("residual loads")));
+        }
+        // the residual flags are enough: word 99 can be clear
+        accepts_and_refuses(
+            &[&kernel(0x1_6280, 192)[..], &loads, &[(99, 0)]].concat(),
+            &[(134, 0xC001_0100, "residual loads"), (126, 0x302_0120, "residual loads")],
+        );
+    }
+
+    #[test]
+    fn a_product_of_two_tensors_loads_both() {
+        // 192 x 128 values are 384 units
+        let loads = [
+            (126, 0x303_0120),
+            (127, 0x120),
+            (128, 0x800),
+            (129, 0x400_0800),
+            (134, 0xC001_0180),
+            (135, 0x180),
+            (136, 0x200),
+            (137, 0x180),
+            (138, 0x400_0000),
+        ];
+        accepts_and_refuses(
+            &[&kernel(0x80, 192)[..], &loads].concat(),
+            &[
+                (134, 0xC001_0100, "tensor product"),
+                (126, 0x301_0120, "tensor product"),
+                (94, 0x40_0040, "tensor product"),
+                (13, 0x1_0280, "neither adds nor multiplies"),
+            ],
+        );
+    }
+
+    #[test]
+    fn scales_can_come_without_biases() {
+        let words = [
+            (0, CLS_LINEAR),
+            (1, 0x2000_0000),
+            (13, 0x280),
+            (83, 0x140),
+            (120, 0x3F02_0001),
+            (125, 1),
+            (144, 0x2010_0000),
+            (145, 0x1002_0000),
+            (146, 0x970),
+            (147, 0x800_0000),
+            (177, 0x8001_0000),
+            (205, NONE4),
+        ];
+        accepts_and_refuses(
+            &words,
+            &[
+                (13, 0x1_0280, "outside WEIGHT"), // the layer adds biases
+                (145, 0x1002_0020, "without biases"),
+                (145, 0x1001_F000, "without biases"),
+                (13, 0, "load is empty"),
+                (145, 0x0002_0000, "without biases"),
+                (145, 0x3002_0000, "without biases"),
+                (144, 0x2000_0000, "without biases"),
+                (144, 0xE010_0000, "without biases"),
+                (148, 1, "without biases"),
+                (146, 0x3FF0, "scale load: DRAM units"),
+            ],
+        );
     }
 }
