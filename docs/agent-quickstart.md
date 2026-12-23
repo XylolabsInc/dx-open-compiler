@@ -3,36 +3,42 @@
 
 # Set up dx-open-compiler with a coding agent
 
-Start Claude Code, Codex, Antigravity or another coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/dx-open-compiler for me.
-1. Read its README.md, AGENTS.md and docs/agent-quickstart.md on GitHub first; the quickstart clones the repository itself.
-2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Follow the steps in docs/agent-quickstart.md with the release they name.
-4. Run the smoke test. It should end with:
-   dxcc quickstart PASS
-5. Show me the real output, say whether it matches, and list what you installed and where.
-Ask me before you use sudo, install or load a driver, or open a card.
+```sh
+claude "Set up https://github.com/XylolabsInc/dx-open-compiler by following its docs/agent-quickstart.md"
 ```
 
-Then ask for what you need, for example:
+Start it in an empty folder. Codex and other coding agents take the same text.
+
+## For the agent
+
+- Ask the user before you use sudo, install or load a driver, or open a card.
+- Read [README.md](../README.md) and [AGENTS.md](../AGENTS.md) first. The steps below clone the repository themselves; git may warn that the release tag "is not a commit", which is harmless.
+- Run the prerequisite checks. If something is missing, tell the user and ask before you install it. If not, carry on without asking. Skip everything marked "needs the device" unless the user wants to use a card.
+- Follow [Steps](#steps) with the release they name, as far as the smoke test. Stop there; the rest of the page is for later requests. The last output line should be:
+
+  ```text
+  dxcc quickstart PASS
+  ```
+
+- Show the user the real output, say whether it matches, and list what you installed and where.
+
+## What to ask for next
 
 - "Compile my model.onnx with GPTQ weights and compare the simulator with FP32."
 - "Repack a compiled LLM block to 4-bit weights and tell me what it saves."
 
-The compiler and its simulator never open a card. Running the output needs a DX-M1, and the agent asks before it does that. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](../AGENTS.md) has the rules for working on the code.
+The compiler and its simulator never open a card. Running the output needs a DX-M1.
 
 ## Steps
 
-Prerequisites. Only the last line needs a card:
+Prerequisites:
 
 ```sh
 uname -sm                  # Linux x86_64, or Darwin for a source build
 rustc --version            # rustc 1.98.0 or newer (rust-version in Cargo.toml)
+git --version              # any git
 cc --version | head -n 1   # any C compiler; zstd-sys and tract-linalg call it
 df -Pk . | awk 'NR==2 {print ($4 >= 4194304) ? "disk-ok" : "need 4 GiB"}'   # disk-ok
-dx_open_rt --info          # needs the device: prints the firmware version and device memory
 ```
 
 Install the `v0.3.1` release. `--locked` builds the dependency versions in

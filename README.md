@@ -23,7 +23,15 @@ DEEPX DX-M1. It also simulates compiled linear layers on the host, checks
 command streams before they reach a card, packs weights to 7, 6, 5, 4 or 2 bits,
 and builds `.dxpack` bundles for [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
-## Quickstart for humans
+## Quickstart with agents
+
+```sh
+claude "Set up https://github.com/XylolabsInc/dx-open-compiler by following its docs/agent-quickstart.md"
+```
+
+Codex and other coding agents take the same text.
+
+## Slowstart for humans
 
 On Linux x86-64 you need only curl and tar. This installs `dxcc` in `~/.local/bin`, makes a small test model, compiles it and compares the compiled file with the original on a simulated DX-M1:
 
@@ -45,21 +53,7 @@ sample 3: cos(sim, fp32) 0.999982 rel_rms 6.655e-3
 
 The cosine (`cos(sim, fp32)`) is 1 when the compiled model gives the same output as the float one, and `rel_rms` is the relative error. `linear.dxnn` is ready for the card; [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) runs it there.
 
-On macOS, or to build it yourself, install Rust 1.98 or newer and a C compiler, clone this repository and run `./scripts/install.sh`. [docs/README.md](docs/README.md) explains the pipeline.
-
-## Quickstart for agents
-
-Start Claude Code, Codex or another coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/dx-open-compiler for me.
-Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
-docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
-dxcc quickstart PASS
-Ask me before you use sudo, install a driver or open a card.
-```
-
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
+On macOS, or to build it yourself, install Rust 1.98 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/README.md](docs/README.md) explains the pipeline.
 
 ## Compile and check a model
 
