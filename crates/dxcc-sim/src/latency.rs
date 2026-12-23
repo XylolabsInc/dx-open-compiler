@@ -73,7 +73,7 @@ impl Graph {
             work.device_tensor_bytes += step.loads.iter().chain(&step.stores).map(|t| t.total()).sum::<usize>();
             for f in &step.fetches {
                 work.weight_bytes += f.len;
-                if step.kind != "multiply-constant" {
+                if !f.float {
                     work.weight_codes += f.len * 8 / usize::from(f.bits);
                 }
             }

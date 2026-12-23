@@ -8,10 +8,10 @@ use dxcc_target::m1a_pack::unpack_rows;
 
 use crate::decode::{
     Activation, Compute, Convert, Dot, Fetch, ImageOp, ImagePe, Kind, PREFIX_CHANNELS, Pe, Prefix, Region, SRAM_BYTES, Span, Step,
-    Transfer, Transpose, Vector, VectorOperand, Window, disjoint,
+    Transfer, Transpose, Vector, Window, disjoint,
 };
 use crate::metadata::Io;
-use crate::sram::{Alu, Op, WRAPPED};
+use crate::sram::Alu;
 use crate::{Error, Graph, Result, fp24};
 
 fn buffer<T: Clone>(value: T, size: usize) -> Result<Vec<T>> {
@@ -96,6 +96,7 @@ struct Machine<'a> {
     sram: Memory,
     weights: &'a [u8],
     tiles: BTreeMap<usize, &'a Fetch>,
+    vector_padding: BTreeMap<usize, (usize, usize)>,
     /// Scale, bias and the layer that loaded them.
     prefix: [Vec<Option<(f32, f32, usize)>>; 2],
     /// A table has returned a zero whose exponent wrapped, so later products may overflow.
@@ -119,6 +120,7 @@ impl Graph {
             sram: Memory::new(SRAM_BYTES)?,
             weights: &self.weights,
             tiles: BTreeMap::new(),
+            vector_padding: BTreeMap::new(),
             prefix: std::array::from_fn(|_| vec![None; PREFIX_CHANNELS]),
             wrapped: false,
             command: 0,
@@ -159,6 +161,7 @@ impl<'a> Machine<'a> {
     /// Forget the weight tiles that a write covers.
     fn drop_tiles(&mut self, at: usize, len: usize) {
         self.tiles.retain(|&start, f| start >= at + len || start + f.len <= at);
+        self.vector_padding.retain(|&start, &mut (_, end)| start >= at + len || end <= at);
     }
 
     fn write_sram(&mut self, at: usize, bytes: &[u8], kind: Kind) {
@@ -186,8 +189,14 @@ impl<'a> Machine<'a> {
             self.load(ld)?;
         }
         for f in &step.fetches {
-            self.write_sram(f.dest, &self.weights[f.source..f.source + f.len], Kind::Weight);
-            self.tiles.insert(f.dest, f);
+            let bytes = &self.weights[f.source..f.source + f.len];
+            if f.float && (0..f.len / 4).any(|i| !f32_at(bytes, i).is_finite()) {
+                return Err(self.error(f.word + 2, "a constant operand is not finite"));
+            }
+            self.write_sram(f.dest, bytes, if f.float { Kind::F32 } else { Kind::Weight });
+            if !f.float {
+                self.tiles.insert(f.dest, f);
+            }
         }
         for p in &step.prefixes {
             self.load_prefix(p);
@@ -197,7 +206,13 @@ impl<'a> Machine<'a> {
             Compute::Convert(c) => self.convert(c)?,
             Compute::Vector(v) => self.vector(v)?,
             Compute::Transpose(t) => self.transpose(t)?,
-            Compute::Sram(op) => self.alu(op)?,
+            Compute::Sram(ops) => {
+                let out = ops.iter().map(|op| self.alu_result(op)).collect::<Result<Vec<_>>>()?;
+                for (op, (values, wrapped)) in ops.iter().zip(out) {
+                    self.wrapped |= wrapped;
+                    self.write_sram(op.dst, &values.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(), Kind::F32);
+                }
+            }
             Compute::Image(img) => {
                 let out = img.pes.iter().enumerate().map(|(i, pe)| self.image(&img.op, pe, 120 + 85 * i)).collect::<Result<Vec<_>>>()?;
                 for (pe, (bytes, lanes)) in img.pes.iter().zip(out) {
@@ -208,14 +223,9 @@ impl<'a> Machine<'a> {
                 // Both PEs read the current operands before either one writes its result.
                 let out = d.pes.iter().map(|pe| self.dot(d, pe)).collect::<Result<Vec<_>>>()?;
                 for (pe, (bytes, lanes)) in d.pes.iter().zip(out) {
-                    match pe.out_stride {
-                        Some(stride) => {
-                            let blocks = bytes.chunks_exact(pe.pixels() * LANES).zip(lanes.chunks_exact(pe.pixels()));
-                            for (i, (block, lanes)) in blocks.enumerate() {
-                                self.write_sram_lanes(pe.dest + i * stride * LANES, block, d.kind, lanes);
-                            }
-                        }
-                        None => self.write_sram_lanes(pe.dest, &bytes, d.kind, &lanes),
+                    let (len, pitch, _) = pe.result_layout(d.kind, d.average.is_some());
+                    for (i, (block, lanes)) in bytes.chunks_exact(len).zip(lanes.chunks_exact(len / UNIT)).enumerate() {
+                        self.write_sram_lanes(pe.dest + i * pitch, block, d.kind, lanes);
                     }
                 }
             }
@@ -275,23 +285,33 @@ impl<'a> Machine<'a> {
             lanes.extend_from_slice(known);
         }
         self.write_sram_lanes(t.sram, &rows, kind, &lanes);
+        if t.padding != 0 {
+            let tail = t.sram + t.total();
+            let end = tail + t.padding;
+            self.drop_tiles(tail, t.padding);
+            self.sram.tags[tail / UNIT..end / UNIT].fill(None);
+            self.vector_padding.insert(t.sram, (t.total(), end));
+        }
         Ok(())
     }
 
     fn store(&mut self, t: &Transfer) -> Result<()> {
         let kind = t.kind.ok_or_else(|| self.error(t.word, "store has no operand type"))?;
-        let (all, lanes) = self
-            .sram
-            .read_lanes(t.sram, t.total(), kind)
-            .or_else(|| {
-                // An FP32 row moves unchanged from the WEIGHT fetch of the previous command to this store.
-                self.tiles
-                    .get(&t.sram)
-                    .filter(|f| kind == Kind::F32 && f.bits == 8 && f.partial == 0 && f.len == t.total() && f.command + 1 == self.command)
-                    .and_then(|_| self.sram.read_lanes(t.sram, t.total(), Kind::Weight))
-            })
-            .ok_or_else(|| self.error(t.word + 4, "store reads absent or differently typed SRAM data"))?;
-        for (i, (row, lanes)) in all.chunks_exact(t.bytes).zip(lanes.chunks_exact(t.bytes / UNIT)).enumerate() {
+        // A contiguous FP32 row can move unchanged from the preceding WEIGHT fetch.
+        let source_kind = if kind == Kind::F32
+            && t.sram_stride == t.bytes
+            && self.tiles.get(&t.sram).is_some_and(|f| f.bits == 8 && f.partial == 0 && f.len == t.total() && f.command + 1 == self.command)
+        {
+            Kind::Weight
+        } else {
+            kind
+        };
+        for i in 0..t.count {
+            let at = t.sram + i * t.sram_stride;
+            let (row, lanes) = self
+                .sram
+                .read_lanes(at, t.bytes, source_kind)
+                .ok_or_else(|| self.error(t.word + 4, format!("store reads absent or differently typed SRAM data at {at:#x}")))?;
             self.output.write_lanes(t.dram + i * t.stride, row, kind, lanes);
         }
         Ok(())
@@ -310,49 +330,78 @@ impl<'a> Machine<'a> {
 
     fn convert(&mut self, c: &Convert) -> Result<()> {
         let count = c.pixels * c.pitch;
-        let src = self.sram(c.source, 4 * count, Kind::F32, 138)?;
-        let mut dst = vec![0; count];
-        let mut lanes = vec![KNOWN; count / LANES];
-        for block in 0..c.pitch / LANES {
+        if c.output_kind == Kind::F32 {
+            let (src, lanes) = self.sram_lanes(c.source, count, Kind::I8, c.source_word)?;
+            let mut dst = f32::NAN.to_le_bytes().repeat(count);
             for p in 0..c.pixels {
-                for lane in 0..LANES {
-                    let x = fp24::truncate(f32_at(src, p * c.pitch + block * LANES + lane));
-                    if x.is_infinite() {
-                        return Err(self.error(13, "no recording covers an infinite operand of a conversion"));
+                for ch in 0..c.valid {
+                    let at = (ch / LANES * c.pixels + p) * LANES + ch % LANES;
+                    if known(lanes, at) {
+                        let value = c.function.eval(f32::from(src[at] as i8), 0.0);
+                        if !value.is_finite() {
+                            return Err(self.error(13, "dequantization produced a non-finite result"));
+                        }
+                        let to = (p * c.pitch + ch) * 4;
+                        dst[to..to + 4].copy_from_slice(&value.to_le_bytes());
                     }
-                    let y = c.function.eval(x, 0.0);
-                    if !x.is_nan() && !y.is_finite() {
-                        return Err(self.error(13, "a conversion overflows"));
-                    }
-                    let at = (block * c.pixels + p) * LANES + lane;
-                    dst[at] = fp24::code(y) as u8;
-                    mark(&mut lanes, at, !x.is_nan());
                 }
+            }
+            self.write_sram(c.dest, &dst, Kind::F32);
+            return Ok(());
+        }
+        let constant = c.constant.map(|(at, off)| self.sram(at, 4 * count, Kind::F32, 133).map(|bytes| (bytes, off))).transpose()?;
+        let size = if c.input_kind == Kind::I8 { count } else { 4 * count };
+        let (src, src_lanes) = self.sram_lanes(c.source, size, c.input_kind, c.source_word)?;
+        let mut dst = vec![0; count];
+        let mut lanes = vec![0; count / LANES];
+        for p in 0..c.pixels {
+            for ch in 0..c.valid {
+                let at = (ch / LANES * c.pixels + p) * LANES + ch % LANES;
+                let x = if c.input_kind == Kind::I8 {
+                    if !known(src_lanes, at) {
+                        continue;
+                    }
+                    f32::from(src[at] as i8)
+                } else {
+                    fp24::truncate(f32_at(src, p * c.pitch + ch))
+                };
+                if x.is_infinite() {
+                    return Err(self.error(13, "no recording covers an infinite operand of a conversion"));
+                }
+                if x.is_nan() {
+                    continue;
+                }
+                let y = if let Some((b, offset)) = constant {
+                    let value = c.function.eval(x, fp24::truncate(f32_at(b, p * c.pitch + ch)));
+                    if offset == 0.0 { value } else { fp24::add(value, offset) }
+                } else {
+                    c.function.eval(x, 0.0)
+                };
+                if !y.is_finite() {
+                    return Err(self.error(13, "a conversion overflows"));
+                }
+                dst[at] = fp24::code(y) as u8;
+                mark(&mut lanes, at, true);
             }
         }
         self.write_sram_lanes(c.dest, &dst, Kind::I8, &lanes);
         Ok(())
     }
 
-    fn alu(&mut self, op: &Alu) -> Result<()> {
-        let rhs = op.rhs.map(|a| self.fp24_operand(a, op.repeat)).transpose()?.unwrap_or_default();
-        let lhs = self.fp24_operand(op.src, op.count)?;
-        let unknown = lhs.iter().chain(&rhs).any(|x| x.is_nan());
-        let mut out = op.eval(&lhs, &rhs);
-        self.wrapped |= matches!(op.op, Op::Table(_)) && out.iter().any(|v| v.abs() == WRAPPED);
-        // A recorded RMSNorm ends in infinities. Products that overflow after a wrapped table explain them.
-        let product = self.wrapped && matches!(op.op, Op::Multiply);
-        if out.iter().any(|x| if x.is_nan() { !unknown } else { x.is_infinite() && !product }) {
-            return Err(self.error(13, "non-finite SRAM result"));
-        }
-        // A sum produces one value per row. The other lanes of its last unit are zero in a recording.
-        out.resize(out.len().next_multiple_of(16), 0.);
-        self.write_sram(op.dst, &out.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(), Kind::F32);
-        Ok(())
+    fn alu_result(&self, op: &Alu) -> Result<(Vec<f32>, bool)> {
+        let lhs = self.fp24_operand(op.src, op.count, op.word)?;
+        let rhs = op.rhs.map(|a| self.fp24_operand(a, op.repeat, op.word)).transpose()?.unwrap_or_default();
+        op.eval(&lhs, &rhs, self.wrapped).map_err(|reason| self.error(13, reason))
     }
 
     /// FP32 values in SRAM, computed or fetched whole from the WEIGHT region, as the ALU reads them.
-    fn fp24_operand(&self, addr: usize, count: usize) -> Result<Vec<f32>> {
+    fn fp24_operand(&self, addr: usize, count: usize, word: usize) -> Result<Vec<f32>> {
+        if let Some(&(live, _)) = self.vector_padding.get(&addr).filter(|(_, end)| addr + 4 * count <= *end) {
+            let bytes = self.sram(addr, live.min(4 * count), Kind::F32, word)?;
+            let mut values: Vec<_> = (0..bytes.len() / 4).map(|i| fp24::truncate(f32_at(bytes, i))).collect();
+            values.resize(count, f32::NAN);
+            return Ok(values);
+        }
         if let Some(bytes) = self.sram.read(addr, 4 * count, Kind::F32) {
             return Ok((0..count).map(|i| fp24::truncate(f32_at(bytes, i))).collect());
         }
@@ -361,78 +410,81 @@ impl<'a> Machine<'a> {
             .get(&addr)
             .filter(|f| f.bits == 8 && f.partial == 0 && f.len == 4 * count)
             .and_then(|_| self.sram.read(addr, 4 * count, Kind::Weight))
-            .ok_or_else(|| self.error(120, "uninitialized SRAM operand"))?;
-        let values: Vec<f32> = (0..count).map(|i| fp24::truncate(f32_at(bytes, i))).collect();
+            .ok_or_else(|| self.error(word, "uninitialized SRAM operand"))?;
+        let values: Vec<_> = (0..count).map(|i| fp24::truncate(f32_at(bytes, i))).collect();
         if values.iter().any(|v| !v.is_finite()) {
-            return Err(self.error(120, "a constant operand is not finite"));
+            return Err(self.error(word, "a constant operand is not finite"));
         }
         Ok(values)
     }
 
     fn vector(&mut self, v: &Vector) -> Result<()> {
-        let compact = v.dest_row != 0;
         let in_count = v.read_count();
-        let in_bytes = in_count * if v.input_kind == Kind::I8 { 1 } else { 4 };
-        let (first, first_lanes) = self.sram_lanes(v.source, in_bytes, v.input_kind, 120)?;
-        let second = match v.second {
-            Some(VectorOperand::Tensor(at)) => Some(self.fp24_operand(at, in_count)?),
-            Some(VectorOperand::Constant(at)) => {
-                let bytes = self.sram(at, 4 * in_count, Kind::Weight, 133)?;
-                Some((0..in_count).map(|i| fp24::truncate(f32_at(bytes, i))).collect())
-            }
-            None => None,
-        };
-        let mut dst = Vec::with_capacity(v.count * if v.output_kind == Kind::F32 { 4 } else { 1 });
+        let first = self.sram(v.source, 4 * in_count, Kind::F32, 120)?;
+        let second = v.second.map(|at| self.sram(at, 4 * v.operand_count(), Kind::F32, 120)).transpose()?;
+        let mut dst = if v.output_kind == Kind::F32 { f32::NAN.to_le_bytes().repeat(v.count) } else { vec![0; v.count] };
         let mut lanes = vec![0; v.count.div_ceil(LANES)];
         for i in 0..v.valid {
-            let at = if compact { i / v.dest_row * v.source_row + i % v.dest_row } else { i };
-            let a = match v.input_kind {
-                Kind::I8 if known(first_lanes, at) => f32::from(first[at] as i8),
-                Kind::I8 => f32::NAN,
-                _ => fp24::truncate(f32_at(first, at)),
-            };
-            let unknown = a.is_nan() || second.as_ref().is_some_and(|b| b[at].is_nan());
-            if a.is_infinite() || second.as_ref().is_some_and(|b| b[at].is_infinite()) {
+            let (at, out) = v.rows.as_ref().map_or((i, i), |r| {
+                let (row, group, lane) = (i / r.width % r.rows, i / (r.width * r.rows), i % r.width);
+                (row * r.input[0] + group * r.input[1] + lane, row * r.output[0] + group * r.output[1] + lane)
+            });
+            let a = fp24::truncate(f32_at(first, at % in_count));
+            let b = second.map(|b| fp24::truncate(f32_at(b, at)));
+            if a.is_infinite() || b.is_some_and(f32::is_infinite) {
                 return Err(self.error(13, "no recording covers an infinite vector operand"));
             }
-            let y = match &second {
-                Some(b) => v.function.eval(fp24::mul(a, v.scales.0), fp24::mul(b[at], v.scales.1)),
+            if a.is_nan() || b.is_some_and(f32::is_nan) {
+                continue;
+            }
+            let y = match b {
+                Some(b) => v.function.eval(fp24::mul(a, v.scales.0), fp24::mul(b, v.scales.1)),
                 None => v.function.eval(a, 0.0),
             };
             let y = if v.offset != 0.0 { fp24::add(y, v.offset) } else { y };
-            if !unknown && !y.is_finite() {
+            if !y.is_finite() {
                 return Err(self.error(13, "vector arithmetic produced a non-finite result"));
             }
             if v.output_kind == Kind::I8 {
-                dst.push(fp24::code(y) as u8);
-                mark(&mut lanes, i, !unknown);
+                dst[out] = fp24::code(y) as u8;
+                mark(&mut lanes, out, true);
             } else {
-                dst.extend(y.to_le_bytes());
+                dst[4 * out..4 * out + 4].copy_from_slice(&y.to_le_bytes());
             }
         }
         if v.output_kind == Kind::I8 {
-            dst.resize(v.count, 0);
             self.write_sram_lanes(v.dest, &dst, v.output_kind, &lanes);
         } else {
-            dst.extend((v.valid..v.count).flat_map(|_| f32::NAN.to_le_bytes()));
             self.write_sram(v.dest, &dst, v.output_kind);
         }
         Ok(())
     }
 
     fn transpose(&mut self, t: &Transpose) -> Result<()> {
-        let in_pitch = t.columns.next_multiple_of(16);
-        let out_pitch = t.rows.next_multiple_of(16);
-        let src = self.sram(t.source, 4 * t.rows * in_pitch, Kind::F32, 120)?;
-        let mut dst: Vec<_> = (0..t.output_bytes() / 4).flat_map(|_| f32::NAN.to_le_bytes()).collect();
-        for r in 0..t.rows {
-            for c in 0..t.columns {
-                let from = 4 * (r * in_pitch + c);
-                let to = 4 * (c * out_pitch + r);
-                dst[to..to + 4].copy_from_slice(&src[from..from + 4]);
+        let lanes = t.lanes();
+        let size = UNIT / lanes;
+        let in_pitch = t.columns.next_multiple_of(lanes);
+        let out_pitch = t.rows.next_multiple_of(lanes);
+        let (src, known_lanes) = self.sram_lanes(t.source, size * t.groups * t.rows * in_pitch, t.kind, 120)?;
+        let mut dst = if t.kind == Kind::F32 { f32::NAN.to_le_bytes().repeat(t.output_bytes() / 4) } else { vec![0; t.output_bytes()] };
+        let mut result_lanes = vec![0; t.output_bytes() / UNIT];
+        for g in 0..t.groups {
+            for r in 0..t.rows {
+                for c in 0..t.columns {
+                    let from = (g * t.rows + r) * in_pitch + c;
+                    let to = (g * t.columns + c) * out_pitch + r;
+                    dst[size * to..size * (to + 1)].copy_from_slice(&src[size * from..size * (from + 1)]);
+                    if t.kind == Kind::I8 {
+                        mark(&mut result_lanes, to, known(known_lanes, from));
+                    }
+                }
             }
         }
-        self.write_sram(t.dest, &dst, Kind::F32);
+        if t.kind == Kind::I8 {
+            self.write_sram_lanes(t.dest, &dst, t.kind, &result_lanes);
+        } else {
+            self.write_sram(t.dest, &dst, t.kind);
+        }
         Ok(())
     }
 
@@ -441,19 +493,48 @@ impl<'a> Machine<'a> {
         let mut groups = Vec::new();
         let mut at = pe.weights;
         while groups.len() < pe.outputs / LANES {
-            let f = self.tiles.get(&at).ok_or_else(|| self.error(120 + pe.base, format!("no weight fetch at SRAM byte {at:#x}")))?;
+            let f = self
+                .tiles
+                .range(..=at)
+                .next_back()
+                .map(|(_, f)| *f)
+                .filter(|f| at < f.dest + f.len)
+                .ok_or_else(|| self.error(120 + pe.base, format!("no weight fetch at SRAM byte {at:#x}")))?;
             let full_group = rows * usize::from(f.bits) * LANES / 8;
-            let (group_count, lanes) = if f.partial == 0 {
-                if !f.len.is_multiple_of(full_group) {
+            let remaining = pe.outputs / LANES - groups.len();
+            let (group_count, lanes, group_bytes) = if f.partial == 0 {
+                let offset = at - f.dest;
+                if !f.len.is_multiple_of(full_group) || !offset.is_multiple_of(full_group) {
                     return Err(Error::Command {
                         command: f.command,
                         word: f.word + 1,
                         reason: "fetched bytes do not hold whole weight groups".into(),
                     });
                 }
-                (f.len / full_group, LANES)
-            } else if f.len == rows * f.partial {
-                (1, f.partial)
+                let available = (f.len - offset) / full_group;
+                // One driving fetch packs consecutive full groups for the two PEs.
+                // Both banks must partition that fetch at the same group boundary.
+                // A later fetch can supply the remaining groups, including a partial last group.
+                if offset != 0 || available > remaining {
+                    let shared = op.pes.iter().filter(|other| other.base != pe.base && other.weight_rows() == rows).any(|other| {
+                        let size = other.outputs / LANES * full_group;
+                        if offset != 0 {
+                            other.weights == f.dest && size == offset
+                        } else {
+                            other.weights == at + remaining * full_group && size >= (available - remaining) * full_group
+                        }
+                    });
+                    if !shared {
+                        return Err(Error::Command {
+                            command: f.command,
+                            word: f.word + 1,
+                            reason: "fetched weight groups do not match the tile output channels".into(),
+                        });
+                    }
+                }
+                (available.min(remaining), LANES, full_group)
+            } else if at == f.dest && f.len == rows * f.partial {
+                (1, f.partial, f.len)
             } else {
                 return Err(Error::Command {
                     command: f.command,
@@ -461,23 +542,23 @@ impl<'a> Machine<'a> {
                     reason: "fetched bytes do not match the partial weight group".into(),
                 });
             };
-            if groups.len() + group_count > pe.outputs / LANES || (lanes < LANES && groups.len() + 1 != pe.outputs / LANES) {
+            if lanes < LANES && groups.len() + 1 != pe.outputs / LANES {
                 return Err(Error::Command {
                     command: f.command,
                     word: f.word + 1,
                     reason: "fetched weight groups do not match the tile output channels".into(),
                 });
             }
-            let group_bytes = f.len / group_count;
-            if op.result_segments().any(|area| !disjoint(area, (at, f.len))) {
+            let used_bytes = group_count * group_bytes;
+            if op.result_segments().any(|area| !disjoint(area, (at, used_bytes))) {
                 return Err(self.error(120 + pe.base, "convolution result overlaps a weight tile"));
             }
-            let s = self.sram(at, f.len, Kind::Weight, 120 + pe.base)?;
+            let s = self.sram(at, used_bytes, Kind::Weight, 120 + pe.base)?;
             for g in s.chunks_exact(group_bytes) {
                 let codes = if f.bits == 8 { g.iter().map(|&v| v as i8).collect() } else { unpack_rows(g, f.bits) };
                 groups.push((lanes, codes));
             }
-            at += f.len;
+            at += group_count * group_bytes;
         }
         Ok(groups)
     }
@@ -498,6 +579,10 @@ impl<'a> Machine<'a> {
                         ImageOp::Upsample { scale, offset } => {
                             let i = (y / 2) * w.input_w + x / 2;
                             fp24::code(fp24::affine(f32::from(code_at(bytes, in_px, Some(i), c, w.pad_code)), scale, offset))
+                        }
+                        ImageOp::GlobalAverage(recip) => {
+                            let sum = (0..in_px).map(|i| i32::from(code_at(bytes, in_px, Some(i), c, w.pad_code))).sum();
+                            average_code(sum, recip)
                         }
                         ImageOp::MaxPool | ImageOp::AveragePool(_) => {
                             let mut sum = 0;
@@ -588,11 +673,22 @@ impl<'a> Machine<'a> {
     fn dot(&self, op: &Dot, pe: &Pe) -> Result<(Vec<u8>, Vec<u64>)> {
         let pixels = pe.pixels();
         let w = &pe.window;
-        let groups = self.tile_groups(op, pe)?;
+        let (groups, matrix_lanes) = if op.tensor_weights {
+            let (bytes, lanes) = self.sram_lanes(pe.weights, pe.weight_rows() * LANES, Kind::I8, 120 + pe.base)?;
+            let valid = lanes.iter().fold(KNOWN, |all, l| all & l);
+            let weights = bytes.iter().enumerate().map(|(i, &x)| if (valid >> (i % LANES)) & 1 == 1 { x as i8 } else { 0 }).collect();
+            (vec![(LANES, weights)], valid)
+        } else {
+            (self.tile_groups(op, pe)?, KNOWN)
+        };
         let input = self.conv_input(pe, &groups)?;
         let residual =
             pe.residual_segments().map(|(at, len)| self.sram_lanes(at, len, Kind::I8, 120 + pe.base)).collect::<Result<Vec<_>>>()?;
-        let coeff = self.coefficients(op, pe, &groups)?;
+        let coeff = if let Some(affine) = op.affine {
+            (0..pe.outputs).map(|ch| ((matrix_lanes >> ch) & 1 != 0).then_some(affine)).collect()
+        } else {
+            self.coefficients(op, pe, &groups)?
+        };
         let mut dst = vec![0; pixels * pe.outputs * if op.kind == Kind::F32 { 4 } else { 1 }];
         let mut known_lanes = vec![KNOWN; dst.len() / UNIT];
         let mut patch = Vec::with_capacity(pe.weight_rows());
@@ -634,7 +730,7 @@ impl<'a> Machine<'a> {
                     }
                     for (l, acc) in acc.into_iter().enumerate() {
                         let ch = g * LANES + l;
-                        let blocked = (g * pixels + pixel) * LANES + l;
+                        let blocked = if pe.out_interleaved { pixel * pe.outputs + ch } else { (g * pixels + pixel) * LANES + l };
                         let in_block = pixel * LANES + l;
                         let at = 4 * (pixel * pe.outputs + ch);
                         let Some((s, b)) = coeff[ch].filter(|_| residual.is_none_or(|(_, lanes)| known(lanes, in_block))) else {
@@ -659,7 +755,7 @@ impl<'a> Machine<'a> {
                         if let Some((r, true)) = residual_value {
                             y = fp24::add(y, r);
                         }
-                        if y.is_nan() || (op.kind == Kind::F32 && !y.is_finite()) {
+                        if y.is_nan() || ((op.kind == Kind::F32 || op.affine.is_some()) && !y.is_finite()) {
                             return Err(self.error(13, "MAC output arithmetic produced a non-finite result"));
                         }
                         if op.kind == Kind::I8 {
@@ -705,6 +801,7 @@ fn average_code(sum: i32, recip: u32) -> i8 {
 mod tests {
     use super::*;
     use crate::decode::{Function, Limits, SramCopy, decode};
+    use crate::sram::Op;
     use dxcc_command::Command;
     use dxcc_target::m1a::BANK_BYTES;
 
@@ -725,6 +822,7 @@ mod tests {
             tiles: BTreeMap::new(),
             prefix: std::array::from_fn(|_| vec![None; PREFIX_CHANNELS]),
             wrapped: false,
+            vector_padding: BTreeMap::new(),
             command: 0,
         }
     }
@@ -739,7 +837,7 @@ mod tests {
     }
 
     fn vector_command(units: u32, fields: &[(usize, u32)]) -> Command {
-        let mut cmd = command(fields);
+        let mut cmd = command(&[]);
         for (word, value) in [
             (92, 0x8001_0004),
             (94, 0x40_0000),
@@ -758,11 +856,18 @@ mod tests {
         ] {
             cmd.set(word, value);
         }
+        for &(word, value) in fields {
+            cmd.set(word, value);
+        }
         cmd
     }
 
     fn decoded(cmd: &mut Command) -> Result<Step> {
-        decode(cmd.low(2) as usize, cmd.seal(), Limits { input: 512, input_kind: Kind::F32, output: 512, weights: 8192 })
+        decoded_before(cmd, None)
+    }
+
+    fn decoded_before(cmd: &mut Command, next: Option<&Command>) -> Result<Step> {
+        decode(cmd.low(2) as usize, cmd.seal(), next, Limits { input: 512, input_kind: Kind::F32, output: 512, weights: 8192 })
     }
 
     fn rejects(cmd: &Command, edits: &[(usize, u32)], word: usize, message: &str) {
@@ -797,7 +902,19 @@ mod tests {
     fn conversion_keeps_unknown_lanes() {
         let mut m = machine();
         m.write_sram(0, &values(), Kind::F32);
-        m.convert(&Convert { pixels: 1, pitch: 64, source: 0, dest: OUT, function: Function::Affine(1.0, 0.0) }).unwrap();
+        m.convert(&Convert {
+            pixels: 1,
+            pitch: 64,
+            valid: 64,
+            source: 0,
+            source_word: 120,
+            dest: OUT,
+            input_kind: Kind::F32,
+            output_kind: Kind::I8,
+            constant: None,
+            function: Function::Affine(1.0, 0.0),
+        })
+        .unwrap();
         assert_eq!(m.sram.lanes[OUT / UNIT], without(5));
     }
 
@@ -810,7 +927,18 @@ mod tests {
             m.write_sram(RESIDUAL, &fill(second), Kind::F32);
             m
         };
-        let convert = |scale| Convert { pixels: 1, pitch: 64, source: 0, dest: OUT, function: Function::Affine(scale, 0.0) };
+        let convert = |scale| Convert {
+            pixels: 1,
+            pitch: 64,
+            valid: 64,
+            source: 0,
+            source_word: 120,
+            dest: OUT,
+            input_kind: Kind::F32,
+            output_kind: Kind::I8,
+            constant: None,
+            function: Function::Affine(scale, 0.0),
+        };
         load(3e38, 1.0).convert(&convert(1.0)).unwrap();
         load(f32::INFINITY, 1.0).convert(&convert(1.0)).unwrap_err();
         load(3e38, 1.0).convert(&convert(2.0)).unwrap_err();
@@ -822,12 +950,11 @@ mod tests {
                 count: 64,
                 valid: 64,
                 function: Function::Add,
-                second: Some(VectorOperand::Tensor(RESIDUAL)),
+                second: Some(RESIDUAL),
                 scales: (1.0, 1.0),
-                input_kind: Kind::F32,
                 output_kind,
-                source_row: 0,
-                dest_row: 0,
+                rows: None,
+                period: None,
                 offset: 0.0,
             };
             load(3e38, 1.0).vector(&add).unwrap();
@@ -839,7 +966,32 @@ mod tests {
 
     #[test]
     fn sram_products_overflow_only_after_a_wrapped_table() {
-        let alu = |op, rhs| Alu { src: 0, dst: OUT, count: 64, rhs, row: 1, repeat: 64, scale: 1.0, bias: 0.0, other: 1.0, op };
+        let alu = |op, rhs| Alu {
+            src: 0,
+            dst: OUT,
+            count: 64,
+            rhs,
+            row: 1,
+            repeat: 64,
+            scale: 1.0,
+            bias: 0.0,
+            other: 1.0,
+            op,
+            layout: None,
+            word: 120,
+        };
+        let run = |m: &mut Machine, op| {
+            m.run(Box::leak(Box::new(Step {
+                index: 0,
+                fields: Vec::new(),
+                kind: "sram-alu",
+                loads: Vec::new(),
+                stores: Vec::new(),
+                fetches: Vec::new(),
+                prefixes: Vec::new(),
+                compute: Compute::Sram(vec![op]),
+            })))
+        };
         let load = |v: f32| {
             let mut m = machine();
             m.write_sram(0, &v.to_le_bytes().repeat(64), Kind::F32);
@@ -848,39 +1000,39 @@ mod tests {
         // breakpoints up to 1, and zeros outside
         let mut table = dxcc_target::m1a_graph::Pwl::linear(0.0);
         table.breaks = std::array::from_fn(|i| 2f32.powi(i as i32 - 14));
-        let table = || Op::Table(Function::Table(Box::new(table.clone())));
+        let table = || Op::Table { function: Function::Table(Box::new(table.clone())), shifts: Some([10, 5, -10, -5]) };
 
-        load(1e30).alu(&alu(Op::Multiply, Some(0))).unwrap_err();
-        for op in [Op::Affine, Op::Square, Op::Sum { width: 64 }, table()] {
+        run(&mut load(1e30), alu(Op::Multiply, Some(0))).unwrap_err();
+        for op in [Op::Affine, Op::Square, Op::Reduce { width: 64, max: false }, table()] {
             let mut m = load(f32::INFINITY);
             m.wrapped = true;
-            m.alu(&alu(op, None)).unwrap_err();
+            run(&mut m, alu(op, None)).unwrap_err();
         }
 
         let mut m = load(3000.0);
-        m.alu(&alu(table(), None)).unwrap();
+        run(&mut m, alu(table(), None)).unwrap();
         assert!(m.wrapped);
         m.write_sram(0, &1e30f32.to_le_bytes().repeat(64), Kind::F32);
-        m.alu(&alu(Op::Multiply, Some(OUT))).unwrap();
+        run(&mut m, alu(Op::Multiply, Some(OUT))).unwrap();
         assert_eq!(f32_at(m.sram(OUT, 256, Kind::F32, 0).unwrap(), 0), f32::INFINITY);
         // no recording adds a wrapped zero to another table
-        load(3000.0).alu(&alu(table(), Some(0))).unwrap_err();
+        run(&mut load(3000.0), alu(table(), Some(0))).unwrap_err();
     }
 
     #[test]
     fn constants_from_the_weights_are_finite() {
-        let fetch = Fetch { command: 0, word: 130, source: 0, dest: 0, len: 256, bits: 8, partial: 0 };
+        let fetch = Fetch { command: 0, word: 130, source: 0, dest: 0, len: 256, bits: 8, partial: 0, float: false };
         for (v, ok) in [(2.0f32, true), (f32::INFINITY, false), (f32::NAN, false)] {
             let mut m = machine();
             m.write_sram(0, &v.to_le_bytes().repeat(64), Kind::Weight);
             m.tiles.insert(0, &fetch);
-            assert_eq!(m.fp24_operand(0, 64).is_ok(), ok, "{v}");
+            assert_eq!(m.fp24_operand(0, 64, 120).is_ok(), ok, "{v}");
         }
     }
 
     #[test]
     fn vectors_keep_unknown_lanes() {
-        let vector = |input_kind, output_kind| Vector {
+        let vector = Vector {
             source: 0,
             dest: OUT,
             count: 64,
@@ -888,20 +1040,15 @@ mod tests {
             function: Function::Affine(1.0, 0.0),
             second: None,
             scales: (1.0, 1.0),
-            input_kind,
-            output_kind,
-            source_row: 0,
-            dest_row: 0,
+            output_kind: Kind::I8,
+            rows: None,
+            period: None,
             offset: 0.0,
         };
         let mut m = machine();
         m.write_sram(0, &values(), Kind::F32);
-        m.vector(&vector(Kind::F32, Kind::I8)).unwrap();
+        m.vector(&vector).unwrap();
         assert_eq!(m.sram.lanes[OUT / UNIT], without(5));
-        m.write_sram_lanes(0, &[1; 64], Kind::I8, &[without(5)]);
-        m.vector(&vector(Kind::I8, Kind::F32)).unwrap();
-        let out = m.sram.read(OUT, 256, Kind::F32).unwrap();
-        assert!((0..64).all(|i| f32_at(out, i).is_nan() == (i == 5)));
     }
 
     #[test]
@@ -957,6 +1104,7 @@ mod tests {
             &cmd,
             &[(125, 0x40, "expected 0x0"), (210, 0, "expected 0x40"), (223, BASE + 11, "SRAM copy overlap"), (167, 1, "unsupported word")],
         );
+        rejects(&cmd, &[(223, BASE + 6)], 221, "SRAM copy destinations overlap");
         let mut both = cmd.clone();
         for (word, value) in [(126, 0x341_0001), (127, 1), (128, BASE + 30), (129, BASE + 1)] {
             both.set(word, value);
@@ -967,20 +1115,21 @@ mod tests {
         rejects(&both, &[(128, BASE + 6)], 213, "SRAM copies in different PEs overlap");
         let mut m = machine();
         assert!(matches!(m.run(&step), Err(Error::Command { word: 213, .. })));
-        for (unit, code) in [(0, 7), (2, 13), (8, 21)] {
-            m.write_sram(unit * UNIT, &[code; UNIT], Kind::I8);
+        for kind in [Kind::I8, Kind::F32] {
+            for (unit, code) in [(0, 7), (2, 13), (8, 21)] {
+                m.write_sram(unit * UNIT, &[code; UNIT], kind);
+            }
+            m.run(&step).unwrap();
+            for (unit, code) in [(6, 7), (7, 13), (14, 7), (16, 21)] {
+                assert_eq!(m.sram.read(unit * UNIT, UNIT, kind).unwrap(), [code; UNIT]);
+            }
+            assert!(m.sram.read(15 * UNIT, UNIT, kind).is_none());
         }
-        m.run(&step).unwrap();
-        for (unit, code) in [(6, 7), (7, 13), (14, 7), (16, 21)] {
-            assert_eq!(m.sram.read(unit * UNIT, UNIT, Kind::I8).unwrap(), [code; UNIT]);
-        }
-        assert!(m.sram.read(15 * UNIT, UNIT, Kind::I8).is_none());
+        m.write_sram(2 * UNIT, &[0; UNIT], Kind::I8);
+        assert!(matches!(m.run(&step), Err(Error::Command { word: 213, reason, .. }) if reason.contains("no complete F32")));
         m.write_sram(2 * UNIT, &[0; UNIT], Kind::F32);
-        assert!(matches!(m.run(&step), Err(Error::Command { word: 213, reason, .. }) if reason.contains("no complete I8")));
-        for unit in [0, 8] {
-            m.write_sram(unit * UNIT, &[0; UNIT], Kind::F32);
-        }
-        assert!(matches!(m.run(&step), Err(Error::Command { word: 217, reason, .. }) if reason.contains("no complete I8")));
+        m.write_sram(8 * UNIT, &[0; UNIT], Kind::I8);
+        assert!(matches!(m.run(&step), Err(Error::Command { word: 217, reason, .. }) if reason.contains("no complete F32")));
         for kind in [Kind::U8, Kind::Weight] {
             m.write_sram(0, &[0; UNIT], kind);
             assert!(matches!(m.run(&step), Err(Error::Command { word: 213, reason, .. }) if reason.contains("no typed source")));
@@ -1088,7 +1237,7 @@ mod tests {
                 &product,
                 &[(word, 0x4001_0001), (word + 1, 1), (word + 3, 1), (word + 4, BASE + 0x1800)],
                 word,
-                "pitched product keeps its result in SRAM",
+                "pitched operation keeps its result in SRAM",
             );
         }
         let mut quant = vector_command(
@@ -1130,19 +1279,14 @@ mod tests {
         rejects_words(
             &quant,
             &[
-                (17, 2.0f32.to_bits(), "resident addition takes unit operand factors"),
-                (97, 1, "valid channels exceed the vector length"),
-                (97, 0x41_0001, "valid channels exceed the vector length"),
-                (131, 0x1_0001, "FP32 constant length"),
-                (133, BASE + 0x1800, "FP32 constant loads into the wrong bank"),
+                (17, 2.0f32.to_bits(), "constant addition takes unit operand factors"),
+                (97, 1, "unsupported conversion input shape"),
+                (97, 0x41_0001, "unsupported conversion input shape"),
+                (131, 0x1_0001, "FP32 constant differs from the quantizer shape"),
+                (133, BASE + 0x1800, "invalid quantizer constant bank"),
             ],
         );
-        rejects(
-            &quant,
-            &[(134, 0x4001_0004), (135, 4), (137, 4), (138, BASE + 0x1000)],
-            134,
-            "operand load disagrees with the vector shape or residency",
-        );
+        rejects(&quant, &[(134, 0x4001_0004), (135, 4), (137, 4), (138, BASE + 0x1000)], 134, "unsupported word");
         let weights: Vec<_> = [2.0f32; 64].into_iter().chain([1.0; 64]).flat_map(f32::to_le_bytes).collect();
         let src: Vec<_> = (0..64).flat_map(|x| (x as f32).to_le_bytes()).collect();
         let mut m = machine();
@@ -1314,6 +1458,7 @@ mod tests {
         decoded(&mut loaded).unwrap();
         rejects_words(&loaded, &[(138, BASE + 1, "compact copy input loads into the wrong bank")]);
         rejects(&loaded, &[(134, 0x4001_0004), (135, 4), (137, 4)], 134, "load differs from compact copy input");
+        rejects(&loaded, &[(84, 1), (138, BASE + 1)], 84, "source offset requires a resident FP32 copy");
         for word in [87, 113, 114, 115] {
             compact.set(word, 0);
         }
@@ -1358,11 +1503,14 @@ mod tests {
         ]);
         let dequant = decoded(&mut affine).unwrap();
         let check_load = |mut loaded: Command| {
-            for (word, value) in [(125, 1), (134, 0xc001_0001), (135, 1), (137, 1), (138, BASE)] {
+            for (word, value) in [(134, 0xc001_0001), (135, 1), (137, 1), (138, BASE)] {
                 loaded.set(word, value);
             }
-            decoded(&mut loaded).unwrap();
-            rejects_words(&loaded, &[(125, 5, "unsupported value 0x5")]);
+            for control in [1, 5] {
+                loaded.set(125, control);
+                decoded(&mut loaded).unwrap();
+            }
+            rejects_words(&loaded, &[(125, 0, "unsupported value 0x0"), (138, BASE + 1, "conversion loads into the wrong bank")]);
         };
         check_load(affine.clone());
         affine.set(0, 0x808);
@@ -1376,13 +1524,31 @@ mod tests {
         affine.set(116, 1);
         affine.set(118, 0x1e00);
         let requant = decoded(&mut affine).unwrap();
-        check_load(affine);
+        check_load(affine.clone());
         assert!(matches!(m.run(&dequant), Err(Error::Command { word: 120, .. })));
         m.write_sram(0, &[3; UNIT], Kind::I8);
         m.run(&dequant).unwrap();
         assert_eq!(f32_at(m.sram.read(BANK_BYTES, 4 * UNIT, Kind::F32).unwrap(), 0), 7.0);
         m.run(&requant).unwrap();
         assert_eq!(m.sram.read(BANK_BYTES, UNIT, Kind::I8).unwrap(), [7; UNIT]);
+        for (word, value) in [
+            (83, 128),
+            (85, 0x0002_0000),
+            (95, 0x0002_0001),
+            (96, 2),
+            (97, 0x0040_0002),
+            (113, 0x4000_0001),
+            (114, 1),
+            (115, 2),
+            (116, 0x0001_0002),
+        ] {
+            affine.set(word, value);
+        }
+        let pixel_major = decoded(&mut affine).unwrap();
+        rejects_words(&affine, &[(115, 1, "expected 0x2")]);
+        m.write_sram(0, &[[3; UNIT], [5; UNIT]].concat(), Kind::I8);
+        m.run(&pixel_major).unwrap();
+        assert_eq!(m.sram.read(BANK_BYTES, 2 * UNIT, Kind::I8).unwrap(), [[7; UNIT], [11; UNIT]].concat());
     }
 
     fn depthwise_five_command() -> Command {
@@ -1443,7 +1609,7 @@ mod tests {
                 (114, 1, "invalid result block pitch"),
                 (120, 0x0301_0001, "convolution result overlaps an input"),
                 (120, 0x0303_0001, "convolution result overlaps a residual"),
-                (125, 0x41, "a result with a stride must stay in SRAM"),
+                (125, 0x41, "strided result needs residency"),
                 (210, 1, "unsupported value 0x1"),
             ],
         );
@@ -1557,6 +1723,8 @@ mod tests {
         both.set(186, 0x21);
         decoded(&mut both).unwrap();
         rejects_words(&both, &[(186, 0x2_0021, "a gap between input blocks that this command loads")]);
+        rejects(&both, &[(219, 0xc001_0007), (220, 7), (222, 7)], 219, "convolution load differs from the operand extent");
+        rejects(&both, &[(101, 0x1_0021), (103, 1)], 219, "convolution load overlaps another operand");
 
         conv.set(125, 0x41);
         conv.set(113, 0x2000_0000);
@@ -1609,7 +1777,7 @@ mod tests {
         let mut m = machine();
         m.write_sram(0, &[1; 128], Kind::I8);
         m.write_sram(TILE, &vec![0; 64 * lanes], Kind::Weight);
-        let fetch = Fetch { command: 0, word: 130, source: 0, dest: TILE, len: 64 * lanes, bits: 8, partial: lanes % 64 };
+        let fetch = Fetch { command: 0, word: 130, source: 0, dest: TILE, len: 64 * lanes, bits: 8, partial: lanes % 64, float: false };
         m.tiles.insert(TILE, Box::leak(Box::new(fetch)));
         m.prefix[0].fill(Some((1.0, 2.0, 1)));
         let pe = Pe {
@@ -1627,8 +1795,21 @@ mod tests {
             residual_stride: 2,
             in_stride: 2,
             out_stride: None,
+            out_interleaved: false,
         };
-        (m, Dot { layer, pes: vec![pe], kind, activation: Activation::None, residual: None, average: None })
+        (
+            m,
+            Dot {
+                layer,
+                pes: vec![pe],
+                kind,
+                activation: Activation::None,
+                residual: None,
+                average: None,
+                affine: None,
+                tensor_weights: false,
+            },
+        )
     }
 
     #[test]
@@ -1674,5 +1855,1230 @@ mod tests {
             op.pes[0].residual = Some(RESIDUAL);
             assert!(run(&op).iter().enumerate().all(|(i, y)| y.is_nan() == (i >= 16)));
         }
+    }
+    #[test]
+    fn fp32_compaction_and_expansion_use_each_row_pitch() {
+        let mut compact = vector_command(
+            4,
+            &[
+                (0, 0x2020),
+                (1, 0x4000_0000),
+                (13, 0x80),
+                (17, ONE),
+                (83, 1),
+                (85, 0x4_0002),
+                (86, 0x8_0002),
+                (87, 0x2_0000),
+                (116, 4),
+                (118, 4),
+                (120, 0x3f01_3f00),
+                (125, 5),
+            ],
+        );
+        let c = decoded(&mut compact).unwrap();
+        compact.set(87, 0x3_0000);
+        assert!(matches!(decoded(&mut compact), Err(Error::Command { word: 87, .. })));
+        let expand = decoded(&mut vector_command(
+            4,
+            &[
+                (0, 0x2020),
+                (1, 0x4000_0000),
+                (13, 0x80),
+                (17, ONE),
+                (85, 0x4_0000),
+                (113, 0x2000_0002),
+                (114, 4),
+                (116, 4),
+                (118, 4),
+                (120, 0x3f02_3f01),
+                (125, 5),
+            ],
+        ))
+        .unwrap();
+        let mut m = machine();
+        let x: Vec<_> = (0..256).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        m.write_sram(0, &x, Kind::F32);
+        m.run(&c).unwrap();
+        m.run(&expand).unwrap();
+        let bytes = m.sram.read(2 * BANK_BYTES, 8 * UNIT, Kind::F32).unwrap();
+        assert_eq!([0, 31, 64, 95].map(|i| f32_at(bytes, i)), [0.0, 31.0, 128.0, 159.0]);
+        assert!([32, 63, 96, 127].iter().all(|&i| f32_at(bytes, i).is_nan()));
+    }
+
+    #[test]
+    fn affine_input_conversion_can_read_resident_fp32_rows() {
+        let mut cmd = vector_command(
+            2,
+            &[
+                (0, 0x820),
+                (1, 0x4000_0000),
+                (13, 0x60_0088),
+                (14, 127),
+                (15, 0xffff_ff80),
+                (17, ONE),
+                (83, 129),
+                (85, 0x8_0004),
+                (86, 0x4_0002),
+                (87, 0x4_0000),
+                (94, 0x40_0040),
+                (95, 0x2_0001),
+                (96, 2),
+                (97, 0x3_0002),
+                (98, 0x1_0000),
+                (101, 0x21),
+                (113, 0x2000_0000),
+                (116, 2),
+                (118, 0x1e00),
+                (119, 0x4000_0001),
+                (120, 0x3f01_3f00),
+                (125, 5),
+            ],
+        );
+        let step = decoded(&mut cmd).unwrap();
+        rejects_words(&cmd, &[(97, 0x0041_0002, "unsupported conversion input shape"), (120, 0x3f00_3f00, "conversion operands overlap")]);
+        rejects(&cmd, &[(134, 0x4001_0004), (135, 4), (137, 4), (138, BASE)], 134, "transfer size differs from conversion shape");
+        rejects(
+            &cmd,
+            &[(134, 0xc001_0008), (135, 8), (137, 8), (138, BASE), (139, 0x4001_0001), (140, 1), (142, 1), (143, BASE + 0x1800)],
+            141,
+            "OUTPUT store overlaps a load",
+        );
+        let mut m = machine();
+        assert!(matches!(m.run(&step), Err(Error::Command { word: 120, .. })));
+        let x: Vec<_> = (0..128).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        m.write_sram(0, &x, Kind::F32);
+        m.run(&step).unwrap();
+        let (out, lanes) = m.sram_lanes(BANK_BYTES, 2 * UNIT, Kind::I8, 120).unwrap();
+        assert_eq!((&out[..3], &out[64..67]), (&[0, 1, 2][..], &[64, 65, 66][..]));
+        assert_eq!(lanes, [7, 7]);
+
+        for (word, value) in [(1, 0x4040_2000), (13, 0x60_1088), (54, ONE), (70, ONE)] {
+            cmd.set(word, value);
+        }
+        let table = decoded(&mut cmd).unwrap();
+        rejects_words(&cmd, &[(17, 2.0f32.to_bits(), "expected 0x3f800000")]);
+        m.run(&table).unwrap();
+        let (out, lanes) = m.sram_lanes(BANK_BYTES, 2 * UNIT, Kind::I8, 120).unwrap();
+        assert_eq!((&out[..3], &out[64..67]), (&[1, 2, 3][..], &[65, 66, 67][..]));
+        assert_eq!(lanes, [7, 7]);
+    }
+
+    #[test]
+    fn int8_copies_transpose_units_from_dram_or_sram() {
+        let mut cmd = command(&[
+            (0, 0x808),
+            (1, 0x2040_2000),
+            (13, 0x88),
+            (14, 127),
+            (15, 0xffff_ff80),
+            (17, ONE),
+            (83, 1),
+            (85, 0x6_0001),
+            (86, 0x3_0002),
+            (87, 0x1_0000),
+            (92, 0x8001_0004),
+            (94, 0x40_0000),
+            (102, 0x41_0000),
+            (116, 6),
+            (120, 0x3f01_3f00),
+            (125, 5),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+        ]);
+        let resident = decoded(&mut cmd).unwrap();
+        for (word, value) in [(134, 0xc001_0006), (135, 6), (137, 6), (138, BASE)] {
+            cmd.set(word, value);
+        }
+        let loaded = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (86, 0x0003_0000, "INT8 copy rows disagree"),
+                (87, 0x0002_0000, "expected 0x10000"),
+                (138, BASE + 1, "INT8 copy loads into the wrong bank"),
+            ],
+        );
+        let mut short = cmd.clone();
+        for (word, value) in [(134, 0xc001_0005), (135, 5), (137, 5)] {
+            short.set(word, value);
+        }
+        assert!(decoded(&mut short).unwrap_err().to_string().contains("INT8 load differs from the copy size"));
+        let mut m = machine();
+        assert!(matches!(m.run(&resident), Err(Error::Command { word: 120, .. })));
+        let x = (0..6).flat_map(|i| [0xab + i; UNIT]).collect::<Vec<_>>();
+        m.output = Memory::new(x.len()).unwrap();
+        m.output.write(0, &x, Kind::I8);
+        for step in [&loaded, &resident] {
+            m.run(step).unwrap();
+            let out = m.sram.read(BANK_BYTES, x.len(), Kind::I8).unwrap();
+            assert_eq!([0, 1, 2, 3, 4, 5].map(|i| out[i * UNIT]), [0xab, 0xae, 0xac, 0xaf, 0xad, 0xb0]);
+        }
+    }
+
+    #[test]
+    fn grouped_int8_transpose_and_interleave_preserve_lane_validity() {
+        let mut cmd = command(&[
+            (0, 0x808),
+            (1, 0x2000_0000),
+            (4, 0x8000_0000),
+            (5, 0x3_0000),
+            (6, 0x0402_0000),
+            (92, 0x8001_0008),
+            (94, 0x40_0000),
+            (102, 0x41_0000),
+            (113, 0x2000_0040),
+            (114, 2),
+            (120, 0x3f01_3f00),
+            (125, 5),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+        ]);
+        let transpose = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (6, 0x0400_0000, "invalid transpose group count"),
+                (113, 0x2000_0080, "expected 0x20000040"),
+                (120, 0x3f00_3f00, "INT8 transpose operands overlap"),
+                (125, 1, "unsupported value"),
+            ],
+        );
+        for (word, value) in [(134, 0xc001_0006), (135, 6), (137, 6), (138, BASE)] {
+            cmd.set(word, value);
+        }
+        let loaded = decoded(&mut cmd).unwrap();
+        rejects(&cmd, &[(138, BASE + 1)], 134, "transpose load differs from its input");
+        cmd.set(134, 0x4001_0006);
+        let limits = Limits { input: 512, input_kind: Kind::I8, output: 512, weights: 8192 };
+        let error = decode(0, cmd.seal(), None, limits).expect_err("INT8 transpose accepted an INPUT load");
+        assert!(matches!(&error, Error::Command { word: 134, reason, .. } if reason == "INT8 transpose loads only from OUTPUT"), "{error}");
+        let mut cmd = command(&[
+            (0, 0x808),
+            (1, 0x2040_2000),
+            (13, 0x88),
+            (14, 127),
+            (15, 0xffff_ff80),
+            (17, ONE),
+            (85, 0x4_0000),
+            (92, 0x8001_0004),
+            (94, 0x40_0000),
+            (102, 0x41_0000),
+            (113, 0x4000_0001),
+            (114, 2),
+            (115, 2),
+            (116, 0x1_0004),
+            (120, 0x3f02_3f01),
+            (125, 5),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+        ]);
+        let interleave = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (114, 3, "invalid INT8 interleave geometry"),
+                (116, 4, "expected 0x10004"),
+                (120, 0x3f01_3f01, "INT8 interleave operands overlap"),
+            ],
+        );
+        let mut m = machine();
+        let mut x = [0; 6 * UNIT];
+        for (i, row) in x.as_chunks_mut::<UNIT>().0.iter_mut().enumerate() {
+            row[..2].copy_from_slice(&[i as u8, 10 + i as u8]);
+        }
+        m.write_sram_lanes(0, &x, Kind::I8, &[3, 1, 3, 3, 3, 3]);
+        m.write_sram(BANK_BYTES, &[99; 4 * UNIT], Kind::I8);
+        m.run(&transpose).unwrap();
+        m.output = Memory::new(x.len()).unwrap();
+        m.output.write_lanes(0, &x, Kind::I8, &[3, 1, 3, 3, 3, 3]);
+        m.run(&loaded).unwrap();
+        m.run(&interleave).unwrap();
+        let (out, lanes) = m.sram_lanes(2 * BANK_BYTES, 4 * UNIT, Kind::I8, 120).unwrap();
+        let rows: Vec<_> = out.as_chunks::<UNIT>().0.iter().map(|row| &row[..3]).collect();
+        assert_eq!(rows, [&[0, 1, 2], &[3, 4, 5], &[10, 11, 12], &[13, 14, 15]]);
+        assert_eq!(lanes, [7, 7, 5, 7]);
+    }
+
+    #[test]
+    fn dense_seven_uses_kernel_taps_at_both_strides() {
+        let mut conv = command(&[
+            (0, 0x808),
+            (1, 0x2000_0000),
+            (13, 0x1_0288),
+            (14, 127),
+            (15, 0xffff_ff80),
+            (83, 128),
+            (92, 0x8102_0100),
+            (93, 0x800_0000),
+            (94, 0x40_0040),
+            (95, 0x1_0002),
+            (96, 2),
+            (97, 0x2_0007),
+            (98, 0x9_0040),
+            (99, 0x2_39c0),
+            (102, 0x41_0000),
+            (113, 0x2000_0000),
+            (116, 2),
+            (118, 0x1e00),
+            (119, 0x2000_0001),
+            (120, 0x3f01_0200),
+            (125, 0x41),
+            (130, 0x4001),
+            (131, 0x62_0062),
+            (133, BASE + 0x1000),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+        ]);
+        let mut weights = vec![0; 98 * UNIT];
+        weights[48 * UNIT..49 * UNIT].fill(1);
+        weights[97 * UNIT..98 * UNIT].fill(2);
+        conv.set(101, 0x21);
+        rejects_words(
+            &conv,
+            &[
+                (99, 0x2_4200, "unsupported filter geometry"),
+                (100, 4, "unsupported convolution padding"),
+                (101, 0, "unsupported stride"),
+                (92, 0x8100_0100, "unsupported pixel chunk"),
+            ],
+        );
+        rejects(&conv, &[(92, 0x8001_0101), (93, 0x0400_0001), (99, 0x1_39c0), (131, 0x31_0031)], 99, "unsupported filter geometry");
+        for (stride, want) in [(1, 21), (2, 24)] {
+            conv.set(101, 0x21 * stride);
+            let step = decoded(&mut conv).unwrap();
+            let mut m = machine();
+            m.weights = &weights;
+            let mut input = [0; 7 * 9 * UNIT];
+            for (i, row) in input.as_chunks_mut::<UNIT>().0.iter_mut().enumerate() {
+                row[..2].fill((i % 9) as u8 + 1);
+            }
+            m.write_sram(0, &input, Kind::I8);
+            m.prefix[0].fill(Some((1.0, 0.0, 0)));
+            m.run(&step).unwrap();
+            let bytes = m.sram.read(OUT, 2 * UNIT, Kind::I8).unwrap();
+            assert_eq!(&bytes[..UNIT], &[18; UNIT]);
+            assert_eq!(&bytes[UNIT..], &[want; UNIT]);
+        }
+    }
+
+    #[test]
+    fn store_segments_use_their_own_sram_and_dram_pitches() {
+        let mut cmd = command(&[(0, 0x800), (120, NONE), (125, 2), (139, 0x4002_0001), (140, 2), (142, 3), (143, BASE)]);
+        let step = decoded(&mut cmd).unwrap();
+        let mut m = machine();
+        m.output = Memory::new(3 * UNIT).unwrap();
+        m.write_sram(0, &[11; UNIT], Kind::I8);
+        assert!(matches!(m.run(&step), Err(Error::Command { word: 143, .. })));
+        m.write_sram(3 * UNIT, &[17; UNIT], Kind::I8);
+        m.run(&step).unwrap();
+        assert_eq!(m.output.read(0, UNIT, Kind::I8).unwrap(), [11; UNIT]);
+        assert_eq!(m.output.read(2 * UNIT, UNIT, Kind::I8).unwrap(), [17; UNIT]);
+        assert!(m.output.read(UNIT, UNIT, Kind::I8).is_none());
+        rejects_words(
+            &cmd,
+            &[
+                (140, 0, "DMA segments overlap"),
+                (141, 7, "OUTPUT range"),
+                (142, 0, "SRAM store segments overlap"),
+                (94, 0x41_0000, "invalid store channel descriptor"),
+            ],
+        );
+        rejects(&cmd, &[(224, 0x4001_0001), (225, 1), (227, 1), (228, BASE + 1)], 226, "OUTPUT stores overlap");
+        for b in [0, 85] {
+            let mut single = command(&[(0, 0x800), (120, NONE), (139 + b, 0x4001_0002), (140 + b, 2), (142 + b, 2), (143 + b, BASE)]);
+            decoded(&mut single).unwrap();
+            rejects_words(&single, &[(142 + b, 3, "single-segment SRAM store pitch differs from its length")]);
+        }
+    }
+
+    #[test]
+    fn standalone_global_average_reads_each_pe_channel_slice() {
+        let mut cmd = command(&[(0, 0x808), (1, 0x2000_0100), (10, 0x4000_0000), (11, 2), (12, 1 << 23)]);
+        for b in [0, 85] {
+            for (word, value) in [
+                (83, 64),
+                (92, 0x8001_0001),
+                (94, 0x80_0040),
+                (95, 0x1_0001),
+                (96, 1),
+                (97, 0x40_0002),
+                (98, 0x1_0000),
+                (101, 0x21),
+                (102, 0x41_0000),
+                (113, 0x2000_0000),
+                (116, 1),
+                (118, 0x1e00),
+                (119, 0x4000_0001),
+                (125, 5),
+            ] {
+                cmd.set(word + b, value);
+            }
+        }
+        cmd.set(120, 0x3f01_3f00);
+        cmd.set(205, 0x3f02_3f00);
+        cmd.set(188, 2);
+        let step = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (11, 0, "invalid average window size"),
+                (12, 0, "expected 0x800000"),
+                (188, 3, "invalid global average channel offset"),
+                (188, 4, "invalid global average channel offset"),
+                (205, 0x3f00_3f00, "pool/resize result overlaps an input"),
+                (205, 0x3f01_3f00, "pool/resize results overlap"),
+            ],
+        );
+        let mut m = machine();
+        for (i, x) in [0, 3, -2, -3].into_iter().enumerate() {
+            m.write_sram(i * UNIT, &[x as u8; UNIT], Kind::I8);
+        }
+        m.run(&step).unwrap();
+        assert_eq!(m.sram.read(BANK_BYTES, UNIT, Kind::I8).unwrap(), [2; UNIT]);
+        assert_eq!(m.sram.read(2 * BANK_BYTES, UNIT, Kind::I8).unwrap(), [(-3i8) as u8; UNIT]);
+    }
+
+    #[test]
+    fn strided_result_without_residency_needs_a_matching_store_or_tile() {
+        let mut cmd = depthwise_five_command();
+        cmd.set(125, 0x41);
+        let mut store = command(&[(0, 0x800), (2, 1), (120, NONE), (139, 0x4002_0002), (140, 2), (142, 5), (143, BASE + 0x1001)]);
+        let step = decoded_before(&mut cmd, Some(store.seal())).unwrap();
+        assert_eq!(step.writes()[1..], [(TILE + UNIT, 2 * UNIT), (TILE + 6 * UNIT, 2 * UNIT)]);
+        for (word, value) in [(2, 0x0001_0001), (142, 4), (143, BASE + 0x1000)] {
+            let mut wrong = store.clone();
+            wrong.set(word, value);
+            assert!(matches!(decoded_before(&mut cmd, Some(wrong.seal())), Err(Error::Command { word: 125, .. })));
+        }
+        let mut tile = cmd.clone();
+        tile.set(2, 1);
+        tile.set(104, 11);
+        decoded_before(&mut cmd, Some(tile.seal())).unwrap();
+        tile.set(104, 10);
+        assert!(matches!(decoded_before(&mut cmd, Some(tile.seal())), Err(Error::Command { word: 125, .. })));
+    }
+
+    #[test]
+    fn grouped_fp32_rows_transpose_chunks_and_use_unit_offsets() {
+        let mut cmd = vector_command(
+            8,
+            &[
+                (0, 0x2020),
+                (1, 0x4000_0000),
+                (13, 0x80),
+                (17, ONE),
+                (83, 1),
+                (84, 1),
+                (85, 0x8_0002),
+                (86, 0x4_0002),
+                (87, 0x2_0000),
+                (104, 2),
+                (116, 8),
+                (118, 4),
+                (120, 0x3f01_3f00),
+                (125, 5),
+            ],
+        );
+        let first = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (17, ONE + 1, "expected 0x3f800000"),
+                (84, u32::MAX, "SRAM input range"),
+                (104, u32::MAX, "SRAM result range"),
+                (86, 0x0004_0000, "empty compact copy"),
+                (86, 0x0004_0001, "FP32 copy groups exceed the input pitch"),
+                (87, 0, "expected 0x20000"),
+            ],
+        );
+        rejects(&cmd, &[(125, 1)], 104, "destination offset requires a resident FP32 result");
+        for (word, v) in [(84, 2), (104, 0), (113, 0x2000_0004), (114, 4), (120, 0x3f02_3f01)] {
+            cmd.set(word, v);
+        }
+        let second = decoded(&mut cmd).unwrap();
+        rejects_words(&cmd, &[(114, 3, "expected 0x4")]);
+        let mut m = machine();
+        let x: Vec<_> = (0..128).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        m.write_sram(UNIT, &x, Kind::F32);
+        m.run(&first).unwrap();
+        let out = m.sram.read(BANK_BYTES + 2 * UNIT, 8 * UNIT, Kind::F32).unwrap();
+        assert_eq!([0, 32, 64, 96].map(|i| f32_at(out, i)), [0., 64., 32., 96.]);
+        m.run(&second).unwrap();
+        assert_eq!(m.sram.read(2 * BANK_BYTES, 8 * UNIT, Kind::F32).unwrap(), x);
+    }
+
+    #[test]
+    fn secondary_prefetch_reads_fp32_input() {
+        let mut cmd = command(&[(120, NONE), (126, 0x0101_0001), (127, 1), (128, 2), (129, BASE)]);
+        let step = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (126, 0x0101_0000, "empty DMA transfer"),
+                (128, 8, "INPUT range"),
+                (129, BASE - 1, "expected a 64-byte SRAM unit address"),
+                (129, BASE + 18 * 0x800, "SRAM range"),
+                (124, 1, "unsupported word"),
+            ],
+        );
+        let mut m = machine();
+        m.input = Memory::new(3 * UNIT).unwrap();
+        m.input.write(2 * UNIT, &1.5f32.to_le_bytes().repeat(16), Kind::F32);
+        m.run(&step).unwrap();
+        let bytes = m.sram.read(0, UNIT, Kind::F32).unwrap();
+        assert_eq!(f32_at(bytes, 15), 1.5);
+    }
+
+    #[test]
+    fn concatenation_prefetch_tags_the_constant_and_sram_copies_preserve_it() {
+        let mut cmd = command(&[
+            (120, NONE),
+            (125, 0x40),
+            (126, 0x0301_0001),
+            (127, 1),
+            (129, BASE),
+            (130, 0x4001),
+            (131, 0x1_0001),
+            (133, BASE + 2),
+            (134, 0xc001_0001),
+            (135, 1),
+            (136, 1),
+            (137, 1),
+            (138, BASE + 1),
+        ]);
+        let load = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (129, BASE + 1, "concatenation must start at a bank"),
+                (131, 0x0001_0002, "weight fetch length halves differ"),
+                (132, 128, "WEIGHT range"),
+                (133, BASE + 1, "concatenation slices or constant are out of order"),
+            ],
+        );
+        let copy = decoded(&mut command(&[
+            (120, NONE),
+            (125, 0x40),
+            (130, 0x5001),
+            (131, 0x1_0001),
+            (132, BASE + 2),
+            (133, BASE + 4),
+            (134, 0xd001_0001),
+            (135, 1),
+            (136, BASE + 4),
+            (137, 1),
+            (138, BASE + 5),
+        ]))
+        .unwrap();
+        let mut m = machine();
+        let weight = 3.0f32.to_le_bytes().repeat(16);
+        m.weights = &weight;
+        m.output = Memory::new(2 * UNIT).unwrap();
+        m.output.write(0, &[0; 2 * UNIT], Kind::I8);
+        assert!(matches!(m.run(&load), Err(Error::Command { word: 136, .. })));
+        m.output.write(0, &[0; 2 * UNIT], Kind::F32);
+        let invalid = f32::NAN.to_le_bytes().repeat(16);
+        m.weights = &invalid;
+        assert!(matches!(m.run(&load), Err(Error::Command { word: 132, .. })));
+        m.weights = &weight;
+        m.run(&load).unwrap();
+        m.run(&copy).unwrap();
+        assert_eq!(m.sram.read(5 * UNIT, UNIT, Kind::F32).unwrap(), weight);
+        assert!(m.sram.read(5 * UNIT, UNIT, Kind::I8).is_none());
+    }
+
+    #[test]
+    fn vector_add_repeats_one_operand_or_reads_pitched_constant_rows() {
+        let mut cmd = vector_command(
+            2,
+            &[
+                (0, 0x2020),
+                (1, 0x4040_2000),
+                (13, 0x6080),
+                (17, ONE),
+                (21, ONE),
+                (83, 1),
+                (85, 0x2_0001),
+                (86, 0x1_0002),
+                (87, 1),
+                (88, 0x1_0000),
+                (89, 0x2_0000),
+                (113, 0x2000_0001),
+                (114, 1),
+                (115, 2),
+                (116, 2),
+                (118, 4),
+                (120, 0x0201_3f00),
+                (125, 5),
+            ],
+        );
+        let repeat = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (85, 0x0002_0002, "invalid elementwise row shape"),
+                (89, 0x0001_0000, "expected 0x20000"),
+                (120, 0x0101_3f00, "vector result overlaps its first operand"),
+                (120, 0x0200_3f00, "vector result overlaps its second operand"),
+            ],
+        );
+        for (word, v) in
+            [(1, 0x4000_0000), (86, 0x4_0002), (88, 0x1_0004), (125, 0x45), (130, 0x4001), (131, 0x8_0008), (133, BASE + 0x1000)]
+        {
+            cmd.set(word, v);
+        }
+        let pitched = decoded(&mut cmd).unwrap();
+        rejects_words(&cmd, &[(114, 4, "expected 0x1"), (131, 0x0007_0007, "FP32 constant length differs from the operand pitch")]);
+        rejects(&cmd, &[(120, 0x0001_3f00), (133, BASE)], 120, "vector operands overlap a load or fetch");
+        let mut m = machine();
+        let x: Vec<_> = (0..128).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let constant = 2.5f32.to_le_bytes().repeat(128);
+        m.weights = &constant;
+        m.write_sram(0, &x, Kind::F32);
+        m.write_sram(2 * BANK_BYTES, &0.5f32.to_le_bytes().repeat(16), Kind::F32);
+        m.run(&repeat).unwrap();
+        assert_eq!(f32_at(m.sram.read(BANK_BYTES, 2 * UNIT, Kind::F32).unwrap(), 16), 16.5);
+        m.run(&pitched).unwrap();
+        assert_eq!(f32_at(m.sram.read(BANK_BYTES, 2 * UNIT, Kind::F32).unwrap(), 16), 66.5);
+    }
+
+    #[test]
+    fn sram_broadcast_checks_the_live_width_and_clears_expanded_padding() {
+        let mut cmd = command(&[
+            (0, 0x2020),
+            (1, 0x4000_0000),
+            (13, 0x8080),
+            (17, ONE),
+            (21, ONE),
+            (75, 0x0101_0009),
+            (85, 0x0002_0000),
+            (92, 0x8001_0004),
+            (94, 0x0040_0000),
+            (102, 0x0041_0000),
+            (113, 0x2000_0001),
+            (114, 4),
+            (116, 2),
+            (118, 4),
+            (120, 0x0102_3f00),
+            (125, 5),
+            (177, 0x8001_0000),
+            (179, 0x0040_0000),
+            (187, 0x0041_0000),
+        ]);
+        let step = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (75, 0x0101_0000, "invalid broadcast"),
+                (75, 0x0101_000a, "invalid broadcast"),
+                (75, 0x0101_0010, "padded broadcast result expects nine live values"),
+                (114, 3, "expected 0x4"),
+                (125, 1, "expected 0x5"),
+            ],
+        );
+        for word in [113, 114] {
+            cmd.set(word, 0);
+        }
+        cmd.set(125, 1);
+        let add_subtract = [0x4080, 0xc080].map(|op| {
+            cmd.set(13, op);
+            rejects_words(&cmd, &[(17, ONE + 1, "expected 0x3f800000"), (18, 1, "expected 0x0")]);
+            if op == 0x4080 {
+                rejects_words(&cmd, &[(21, ONE + 1, "expected 0x3f800000")]);
+            } else {
+                cmd.set_f32(21, 0.5);
+            }
+            decoded(&mut cmd).unwrap()
+        });
+        let mut m = machine();
+        m.write_sram(0, &4.0f32.to_le_bytes().repeat(32), Kind::F32);
+        let mut bias = 0.0f32.to_le_bytes().repeat(16);
+        bias[..4].copy_from_slice(&2.0f32.to_le_bytes());
+        bias[4..8].copy_from_slice(&3.0f32.to_le_bytes());
+        m.write_sram(OUT, &bias, Kind::F32);
+        m.write_sram(TILE, &99.0f32.to_le_bytes().repeat(128), Kind::F32);
+        m.run(&step).unwrap();
+        let result = m.sram.read(TILE, 8 * UNIT, Kind::F32).unwrap();
+        for (i, want) in [8.0, 12.0].into_iter().enumerate() {
+            assert!((0..9).all(|j| f32_at(result, 64 * i + j) == want));
+            assert!((9..64).all(|j| f32_at(result, 64 * i + j).is_nan()));
+        }
+        for (step, expected) in add_subtract.iter().zip([[6., 7.], [3., 2.5]]) {
+            m.run(step).unwrap();
+            let row = m.sram.read(TILE, 2 * UNIT, Kind::F32).unwrap();
+            assert_eq!([0, 16].map(|i| f32_at(row, i)), expected);
+            assert!(f32_at(row, 9).is_nan() && f32_at(row, 25).is_nan());
+        }
+    }
+
+    #[test]
+    fn paired_sram_tables_check_range_reduction_words() {
+        let mut cmd = command(&[(0, 0x2020), (1, 0x4000_0000), (13, 0x1080), (17, ONE), (120, 0x3f02_3f00), (205, 0x3f03_3f01)]);
+        for b in [0, 85] {
+            for (word, value) in [(85, 0x0001_0000), (92, 0x8001_0004), (94, 0x0040_0000), (102, 0x0041_0000), (116, 1), (118, 4), (125, 1)]
+            {
+                cmd.set(word + b, value);
+            }
+        }
+        for i in 0..15 {
+            cmd.set_f32(24 + i, i as f32 + 1.0);
+        }
+        for word in 55..71 {
+            cmd.set_f32(word, 2.0);
+        }
+        let plain = decoded(&mut cmd).unwrap();
+        rejects_words(&cmd, &[(74, 0x0404_fcfc, "unsupported word")]);
+        for (word, value) in [(71, 1), (72, cmd.get(38) >> 8), (73, cmd.get(24) >> 8), (74, 0x0404_fcfc)] {
+            cmd.set(word, value);
+        }
+        let shifted = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[(72, 0, "expected 0x417000"), (74, 0x0404_fcfd, "unsupported value"), (177, 0x8001_000a, "expected 0x80010004")],
+        );
+        let mut m = machine();
+        let operand = [0.5f32, 5.0, 16.0].into_iter().chain([0.0; 13]).flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        m.write_sram(0, &operand, Kind::F32);
+        m.write_sram(OUT, &operand, Kind::F32);
+        for (step, expected) in [(&plain, [2.0; 3]), (&shifted, [32.0, 2.0, 0.125])] {
+            m.run(step).unwrap();
+            for bank in [TILE, RESIDUAL] {
+                let result = m.sram.read(bank, UNIT, Kind::F32).unwrap();
+                assert_eq!([0, 1, 2].map(|i| f32_at(result, i)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn row_constants_quantize_into_blocks_and_dequantize_back_to_rows() {
+        let mut cmd = vector_command(
+            4,
+            &[
+                (0, 0x820),
+                (1, 0x4040_2000),
+                (13, 0x60_6088),
+                (14, 127),
+                (15, 0xffff_ff80),
+                (17, ONE),
+                (21, ONE),
+                (83, 129),
+                (85, 0x10_0004),
+                (86, 0x8_0002),
+                (87, 0x4_0001),
+                (88, 0x4_0008),
+                (89, 0x2_0004),
+                (94, 0x80_0080),
+                (95, 0x2_0001),
+                (96, 2),
+                (97, 0x80_0002),
+                (98, 0x1_0000),
+                (101, 0x21),
+                (113, 0x2000_0000),
+                (116, 4),
+                (118, 0x1e00),
+                (119, 0x4000_0001),
+                (120, 0x0201_3f00),
+                (125, 0x45),
+                (130, 0x4001),
+                (131, 0x10_0010),
+                (133, BASE + 0x1000),
+            ],
+        );
+        let quantize = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (88, 0x0004_0004, "expected 0x40008"),
+                (89, 0x0001_0004, "expected 0x20004"),
+                (125, 0x41, "expected 0x45"),
+                (120, 0x0202_3f00, "conversion result overlaps its constant"),
+            ],
+        );
+        let dequantize = decoded(&mut command(&[
+            (0, 0x2008),
+            (1, 0x2080_2000),
+            (13, 0x80),
+            (17, 0.5f32.to_bits()),
+            (83, 128),
+            (85, 0x4_0000),
+            (92, 0x8001_0004),
+            (94, 0x80_0080),
+            (95, 0x2_0001),
+            (96, 2),
+            (97, 0x80_0002),
+            (98, 0x1_0000),
+            (101, 0x21),
+            (102, 0x41_0000),
+            (113, 0x4000_0004),
+            (114, 8),
+            (115, 8),
+            (116, 0x4_0010),
+            (118, 0x1e04),
+            (119, 0x4000_0001),
+            (120, 0x3f03_3f01),
+            (125, 5),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+        ]))
+        .unwrap();
+        let mut m = machine();
+        let x: Vec<_> = [2.0f32, 4.0, 6.0, 8.0].into_iter().flat_map(|x| x.to_le_bytes().repeat(64)).collect();
+        let b: Vec<_> = [1.0f32, 2.0, 3.0, 4.0].into_iter().flat_map(|x| x.to_le_bytes().repeat(64)).collect();
+        m.weights = &b;
+        m.write_sram(0, &x, Kind::F32);
+        m.run(&quantize).unwrap();
+        let codes = m.sram.read(BANK_BYTES, 4 * UNIT, Kind::I8).unwrap();
+        assert_eq!([0, 64, 128, 192].map(|i| codes[i]), [3, 9, 6, 12]);
+        m.run(&dequantize).unwrap();
+        let values = m.sram.read(3 * BANK_BYTES, 16 * UNIT, Kind::F32).unwrap();
+        assert_eq!([0, 64, 128, 192].map(|i| f32_at(values, i)), [1.5, 3.0, 4.5, 6.0]);
+    }
+
+    #[test]
+    fn fp32_transpose_uses_the_last_chunk_width() {
+        let mut cmd = command(&[
+            (0, 0x2008),
+            (1, 0x2000_0000),
+            (4, 0x8000_0000),
+            (5, 0x1_0000),
+            (6, 0x0602_0000),
+            (92, 0x8001_0008),
+            (94, 0x40_0000),
+            (102, 0x41_0000),
+            (113, 0x2000_0020),
+            (114, 19),
+            (118, 4),
+            (120, 0x3f01_3f00),
+            (125, 1),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+        ]);
+        let step = decoded(&mut cmd).unwrap();
+        cmd.set(6, 0x2002_0000);
+        decoded(&mut cmd).unwrap(); // Earlier row encodings name the full chunk.
+        rejects_words(&cmd, &[(6, 0x0802_0000, "unsupported value")]);
+        let mut m = machine();
+        let x: Vec<_> = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        m.write_sram(0, &x, Kind::F32);
+        m.run(&step).unwrap();
+        assert_eq!(f32_at(m.sram.read(BANK_BYTES + 18 * UNIT, UNIT, Kind::F32).unwrap(), 0), 18.);
+        assert!(m.sram.read(BANK_BYTES + 19 * UNIT, UNIT, Kind::F32).is_none());
+    }
+
+    #[test]
+    fn resident_int8_view_counts_units_in_groups_of_four() {
+        let mut cmd = command(&[
+            (0, 0x2008),
+            (1, 0x2080_2000),
+            (13, 0x80),
+            (83, 1),
+            (85, 0x1_0001),
+            (92, 0x8001_0004),
+            (94, 0x40_0000),
+            (102, 0x41_0000),
+            (116, 4),
+            (118, 4),
+            (120, 0x3f01_3f00),
+            (125, 5),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+            (210, 4),
+        ]);
+        let step = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (116, 5, "INT8 view takes groups of four"),
+                (85, 0x0004_0001, "expected 0x10001"),
+                (210, 0, "expected 0x4"),
+                (120, 0x3f00_3f00, "INT8 view operands overlap"),
+            ],
+        );
+        let mut m = machine();
+        m.write_sram(0, &[0; 4 * UNIT], Kind::F32);
+        assert!(matches!(m.run(&step), Err(Error::Command { word: 120, .. })));
+        m.write_sram(0, &[0xac; 4 * UNIT], Kind::I8);
+        m.run(&step).unwrap();
+        assert_eq!(m.sram.read(BANK_BYTES, 4 * UNIT, Kind::I8).unwrap(), [0xac; 4 * UNIT]);
+    }
+
+    #[test]
+    fn int8_mac_can_write_channel_groups_consecutively_per_pixel() {
+        let cmd = &mut command(&[
+            (0, 0x808),
+            (1, 0x2000_0000),
+            (13, 0x1_0288),
+            (14, 127),
+            (15, 0xffff_ff80),
+            (83, 128),
+            (92, 0x8102_0100),
+            (93, 0x800_0000),
+            (94, 0x80_0080),
+            (95, 0x2_0001),
+            (96, 2),
+            (97, 0x2_0002),
+            (98, 0x1_0080),
+            (99, 0x2_0840),
+            (101, 0x21),
+            (102, 0x41_0000),
+            (113, 0x4000_0001),
+            (114, 2),
+            (115, 2),
+            (116, 0x1_0004),
+            (118, 0x1e00),
+            (119, 0x4000_0001),
+            (120, 0x3f01_0200),
+            (125, 0x41),
+            (130, 0x4001),
+            (131, 0x4_0004),
+            (133, BASE + 0x1000),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+        ]);
+        let step = decoded(cmd).unwrap();
+        rejects_words(
+            cmd,
+            &[
+                (104, 1, "pixel-major INT8 output offset must name a row"),
+                (114, 3, "expected 0x2"),
+                (115, 1, "expected 0x2"),
+                (116, 4, "expected 0x10004"),
+            ],
+        );
+        let weights = [[1; UNIT], [0; UNIT], [3; UNIT], [0; UNIT]].concat();
+        let mut m = machine();
+        m.weights = &weights;
+        m.write_sram(0, &[[2; UNIT], [3; UNIT]].concat(), Kind::I8);
+        m.prefix[0].fill(Some((1.0, 0.0, 0)));
+        m.run(&step).unwrap();
+        let out = m.sram.read(OUT, 4 * UNIT, Kind::I8).unwrap();
+        assert_eq!([0, 1, 2, 3].map(|i| out[i * UNIT]), [2, 6, 3, 9]);
+    }
+
+    #[test]
+    fn fp32_mac_loads_its_input_beside_a_pitched_residual() {
+        let mut cmd = command(&[
+            (0, 0x2008),
+            (1, 0x2000_0000),
+            (13, 0x1_6280),
+            (21, ONE),
+            (83, 128),
+            (92, 0x8102_0100),
+            (93, 0x800_0000),
+            (94, 0x80_0080),
+            (95, 0x2_0001),
+            (96, 2),
+            (97, 0x40_0002),
+            (98, 0x1_0080),
+            (99, 0x40_0840),
+            (101, 0x21),
+            (102, 0x41_0001),
+            (113, 0x4000_0004),
+            (114, 8),
+            (115, 8),
+            (116, 0x4_0010),
+            (118, 0x1e04),
+            (119, 0x4000_0001),
+            (120, 0x0301_0200),
+            (125, 0x41),
+            (130, 0x4001),
+            (131, 0x80_0080),
+            (133, BASE + 0x1000),
+            (134, 0xc001_0002),
+            (135, 2),
+            (137, 2),
+            (138, BASE),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+            (210, 0x40),
+            (215, 0x4001),
+            (216, 0x80_0080),
+            (218, BASE + 0x2800),
+            (219, 0xc001_0002),
+            (220, 2),
+            (221, 2),
+            (222, 2),
+            (223, BASE + 0x2000),
+        ]);
+        let mut next = cmd.clone();
+        for (word, value) in [(2, 1), (120, 0x0301_0204), (126, 0), (134, 0)] {
+            next.set(word, value);
+        }
+        let step = decoded_before(&mut cmd, Some(next.seal())).unwrap();
+        rejects(&cmd, &[], 219, "unexpected prefetch");
+        let mut wrong = cmd.clone();
+        wrong.set(223, BASE + 0x2001);
+        assert!(matches!(decoded_before(&mut wrong, Some(&next)), Err(Error::Command { word: 219, .. })));
+        rejects_words(&cmd, &[(104, 1, "FP32 result tile crosses a row"), (114, 7, "invalid FP32 result row pitch")]);
+
+        let weights = [0; 128 * UNIT];
+        let mut m = machine();
+        m.weights = &weights;
+        m.output = Memory::new(4 * UNIT).unwrap();
+        m.output.write(0, &[11; 4 * UNIT], Kind::I8);
+        m.prefix[0].fill(Some((1.0, 0.0, 0)));
+        for (unit, value) in [(0, 1), (1, 2), (3, 3), (4, 4)] {
+            m.write_sram(3 * BANK_BYTES + unit * UNIT, &[value; UNIT], Kind::I8);
+        }
+        m.run(&step).unwrap();
+        let out = m.sram.read(OUT, 16 * UNIT, Kind::F32).unwrap();
+        assert_eq!([0, 64, 128, 192].map(|i| f32_at(out, i)), [1., 3., 2., 4.]);
+        assert_eq!(m.sram.read(4 * BANK_BYTES, 2 * UNIT, Kind::I8).unwrap(), [11; 2 * UNIT]);
+    }
+
+    #[test]
+    fn two_pe_reductions_read_live_columns_before_writing() {
+        let mut cmd = command(&[(0, 0x2020), (1, 0x4080_2000), (120, 0x3f02_3f00), (205, 0x3f03_3f01)]);
+        for b in [0, 85] {
+            for (word, v) in
+                [(92, 0x8001_000a), (94, 0x40_0000), (102, 0x41_0000), (116, 1), (118, 4), (121, 0x0500_0901), (122, 0x2_0002), (125, 1)]
+            {
+                cmd.set(word + b, v);
+            }
+        }
+        let max = decoded(&mut cmd).unwrap();
+        cmd.set(121, 0x0400_0901);
+        cmd.set(206, 0x0400_0901);
+        let sum = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (121, 0x0400_0801, "no recording covers a sum of this width"),
+                (121, 0x0500_1001, "no recording covers a sum of this width"),
+                (121, 0x0400_0902, "unsupported value"),
+                (122, 0x0002_0000, "invalid reduction extent"),
+                (205, 0x3f02_3f01, "ALU results overlap"),
+            ],
+        );
+        rejects(&cmd, &[(205, 0x3f03_3f02)], 120, "ALU result overlaps an operand");
+        for (word, value) in [(125, 0x41), (130, 0x4001), (131, 0x0001_0001), (133, BASE + 0x2000)] {
+            cmd.set(word, value);
+        }
+        let fetch = decoded(&mut cmd).unwrap();
+        assert_eq!(fetch.fetches[0].len, UNIT);
+        rejects_words(
+            &cmd,
+            &[
+                (131, 0x0002_0002, "FP32 constant differs from the reduction row"),
+                (133, BASE + 0x800, "FP32 constant fetch overlaps an ALU operand"),
+                (133, BASE + 0x1000, "load or fetch overlaps a result"),
+            ],
+        );
+        let mut m = machine();
+        for (bank, rows) in [(0, [1., 2.]), (1, [3., 4.])] {
+            let x: Vec<_> =
+                rows.into_iter().flat_map(|v| (0..16).flat_map(move |i| (if i < 9 { v } else { 99.0f32 }).to_le_bytes())).collect();
+            m.write_sram(bank * BANK_BYTES, &x, Kind::F32);
+        }
+        m.run(&max).unwrap();
+        let row = |m: &Machine, bank| {
+            let bytes = m.sram.read(bank * BANK_BYTES, UNIT, Kind::F32).unwrap();
+            std::array::from_fn::<_, 16, _>(|i| f32_at(bytes, i))
+        };
+        assert_eq!(row(&m, 2)[..2], [1., 2.]);
+        assert_eq!(row(&m, 3)[..2], [3., 4.]);
+        assert!(row(&m, 3)[2..].iter().all(|x| x.is_nan()));
+        m.run(&sum).unwrap();
+        assert_eq!(row(&m, 2)[..2], [9., 18.]);
+        assert_eq!(row(&m, 3)[..2], [27., 36.]);
+        assert_eq!(row(&m, 3)[2..], [0.; 14]);
+    }
+
+    #[test]
+    fn tensor_matrix_product_uses_int8_weights_and_pitched_fp32_rows() {
+        let mut cmd = command(&[
+            (0, 0x2008),
+            (1, 0x2000_0000),
+            (13, 0x80),
+            (17, 0.5f32.to_bits()),
+            (83, 128),
+            (92, 0x8102_0100),
+            (93, 0x800_0000),
+            (94, 0x80_0040),
+            (95, 0x2_0001),
+            (96, 2),
+            (97, 0x2_0002),
+            (98, 0x1_0040),
+            (99, 0x2_0840),
+            (101, 0x21),
+            (102, 0x41_0000),
+            (104, 4),
+            (113, 0x4000_0004),
+            (114, 8),
+            (115, 8),
+            (116, 0x4_0008),
+            (118, 0x1e04),
+            (119, 0x4000_0001),
+            (120, 0x3f01_0200),
+            (125, 5),
+            (126, 0x0301_0002),
+            (127, 2),
+            (129, BASE),
+            (134, 0xc001_0002),
+            (135, 2),
+            (136, 2),
+            (137, 2),
+            (138, BASE + 0x1000),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+        ]);
+        let step = decoded(&mut cmd).unwrap();
+        rejects_words(
+            &cmd,
+            &[
+                (134, 0, "missing INT8 matrix operand"),
+                (138, BASE + 0x1001, "INT8 matrix loads into the wrong bank"),
+                (129, BASE + 1, "load destination disagrees with convolution input bank"),
+            ],
+        );
+        rejects(&cmd, &[(134, 0xc001_0001), (135, 1), (137, 1)], 134, "INT8 matrix load differs from the weight geometry");
+        rejects(&cmd, &[(120, 0x3f02_0200), (104, 0)], 120, "convolution result overlaps a matrix operand");
+        let mut m = machine();
+        m.output = Memory::new(4 * UNIT).unwrap();
+        let mut input = [0; 2 * UNIT];
+        input[..2].copy_from_slice(&[2, 3]);
+        input[UNIT..UNIT + 2].copy_from_slice(&[4, 1]);
+        m.output.write(0, &input, Kind::I8);
+        m.output.write_lanes(2 * UNIT, &[[4; UNIT], [2; UNIT]].concat(), Kind::I8, &[KNOWN, without(2)]);
+        m.run(&step).unwrap();
+        assert!(m.sram.read(BANK_BYTES, UNIT, Kind::F32).is_none());
+        for (unit, answer) in [(4, 7.), (12, 9.)] {
+            let row = m.sram.read(BANK_BYTES + unit * UNIT, 4 * UNIT, Kind::F32).unwrap();
+            assert_eq!(f32_at(row, 0), answer);
+            assert!(f32_at(row, 2).is_nan());
+        }
+        for (word, value) in [
+            (0, 0x808),
+            (1, 0x2100_2000),
+            (13, 0x188),
+            (14, 127),
+            (15, 0xffff_ff80),
+            (16, ONE),
+            (18, ONE),
+            (21, 0.5f32.to_bits()),
+            (104, 0),
+            (113, 0x2000_0000),
+            (114, 0),
+            (115, 0),
+            (116, 2),
+            (118, 0x1e00),
+        ] {
+            cmd.set(word, value);
+        }
+        let int8 = decoded(&mut cmd).unwrap();
+        rejects_words(&cmd, &[(16, 0, "expected 0x3f800000"), (21, ONE, "expected 0x3f000000")]);
+        m.run(&int8).unwrap();
+        let (result, lanes) = m.sram_lanes(OUT, 2 * UNIT, Kind::I8, 120).unwrap();
+        assert_eq!([result[0], result[UNIT]], [8, 10]);
+        assert_eq!(lanes, [without(2); 2]);
+
+        for (word, value) in [
+            (1, 0x2000_0800),
+            (125, 0x41),
+            (126, 0),
+            (127, 0),
+            (129, 0),
+            (130, 0x4001),
+            (131, 0x0002_0002),
+            (133, BASE + 0x1000),
+            (134, 0),
+            (135, 0),
+            (136, 0),
+            (137, 0),
+            (138, 0),
+        ] {
+            cmd.set(word, value);
+        }
+        let packed = decoded(&mut cmd).unwrap();
+        let weights = [[4; UNIT], [2; UNIT]].concat();
+        // Recreate the machine so its borrowed weights outlive the last run.
+        let mut m = machine();
+        m.weights = &weights;
+        m.write_sram(0, &input, Kind::I8);
+        m.run(&packed).unwrap();
+        let (result, lanes) = m.sram_lanes(OUT, 2 * UNIT, Kind::I8, 120).unwrap();
+        assert_eq!([result[0], result[UNIT]], [8, 10]);
+        assert_eq!(lanes, [KNOWN; 2]);
+    }
+
+    #[test]
+    fn split_vector_prefetch_marks_only_the_declared_short_tile_padding() {
+        let mut prefetch = command(&[
+            (120, NONE),
+            (134, 0xc001_0002),
+            (135, 2),
+            (137, 2),
+            (138, BASE),
+            (219, 0xc001_0001),
+            (220, 1),
+            (221, 2),
+            (222, 1),
+            (223, BASE + 0x800),
+        ]);
+        let mut load = decoded(&mut prefetch).unwrap();
+        let mut cmd = command(&[(0, 0x2020), (1, 0x4080_2000), (120, 0x3f02_3f00), (205, 0x3f03_3f01)]);
+        for b in [0, 85] {
+            for (word, v) in
+                [(92, 0x8001_000a), (94, 0x40_0000), (102, 0x41_0000), (116, 1), (118, 4), (121, 0x0400_1001), (122, 0x2_0002), (125, 1)]
+            {
+                cmd.set(word + b, v);
+            }
+        }
+        let sum = decoded(&mut cmd).unwrap();
+        load.bind_split_prefetch(&sum).unwrap();
+        prefetch.set(221, 3);
+        let mut noncontiguous = decoded(&mut prefetch).unwrap();
+        assert!(matches!(noncontiguous.bind_split_prefetch(&sum), Err(Error::Command { word: 221, .. })));
+        let mut m = machine();
+        m.output = Memory::new(3 * UNIT).unwrap();
+        m.output.write(0, &2.0f32.to_le_bytes().repeat(48), Kind::F32);
+        m.write_sram(BANK_BYTES + UNIT, &99.0f32.to_le_bytes().repeat(16), Kind::F32);
+        assert!(matches!(m.run(&sum), Err(Error::Command { word: 120, .. })));
+        m.run(&load).unwrap();
+        m.run(&sum).unwrap();
+        let out = m.sram.read(3 * BANK_BYTES, UNIT, Kind::F32).unwrap();
+        assert_eq!(f32_at(out, 0), 32.0);
+        assert!(f32_at(out, 1).is_nan());
+        assert!(m.sram.read(BANK_BYTES + UNIT, UNIT, Kind::F32).is_none());
+        m.write_sram(BANK_BYTES + UNIT, &[7; UNIT], Kind::I8);
+        assert!(matches!(m.run(&sum), Err(Error::Command { word: 205, .. })));
+    }
+
+    #[test]
+    fn weight_groups_can_start_inside_a_fetch() {
+        let (_, mut d) = layer(64, 1, Kind::F32);
+        let mut bytes = vec![1; 128 * UNIT];
+        bytes[64 * UNIT..].fill(2);
+        let f = Fetch { command: 0, word: 130, source: 0, dest: TILE, len: bytes.len(), bits: 8, partial: 0, float: false };
+        let mut m = machine();
+        m.write_sram(TILE, &bytes, Kind::Weight);
+        let incomplete = Fetch { len: 65 * UNIT, ..f };
+        m.tiles.insert(TILE, &incomplete);
+        assert!(matches!(m.tile_groups(&d, &d.pes[0]), Err(Error::Command { word: 131, .. })));
+        m.tiles.insert(TILE, &f);
+        assert!(matches!(m.tile_groups(&d, &d.pes[0]), Err(Error::Command { word: 131, .. })));
+        let mut other = d.pes[0].clone();
+        other.base = 85;
+        other.weights += 64 * UNIT;
+        d.pes.push(other);
+        assert_eq!(m.tile_groups(&d, &d.pes[0]).unwrap()[0].1, vec![1; 64 * UNIT]);
+        assert_eq!(m.tile_groups(&d, &d.pes[1]).unwrap()[0].1, vec![2; 64 * UNIT]);
+        d.pes[1].weights += UNIT;
+        assert!(matches!(m.tile_groups(&d, &d.pes[1]), Err(Error::Command { word: 131, .. })));
+
+        let partial = Fetch { len: 32 * UNIT, partial: 32, ..f };
+        m.tiles.insert(TILE, &partial);
+        d.pes[0].weights += UNIT;
+        assert!(matches!(m.tile_groups(&d, &d.pes[0]), Err(Error::Command { word: 131, .. })));
     }
 }

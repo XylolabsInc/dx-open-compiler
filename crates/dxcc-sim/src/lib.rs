@@ -98,7 +98,14 @@ impl Graph {
             return Err(Error::Format("rmap length disagrees with the declared command count or is empty".into()));
         }
         let limits = Limits { input: m.input_bytes, input_kind: m.inputs[0].kind, output: m.output_bytes, weights: m.weight.len() };
-        let steps = commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, limits)).collect::<Result<Vec<_>>>()?;
+        let mut steps =
+            commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, commands.get(i + 1), limits)).collect::<Result<Vec<_>>>()?;
+        for i in 1..steps.len() {
+            let (previous, next) = steps.split_at_mut(i);
+            if commands[i - 1].high(2) == commands[i].high(2) {
+                previous[i - 1].bind_split_prefetch(&next[0])?;
+            }
+        }
         Ok(Self {
             name: m.graph,
             inputs: m.inputs,
@@ -159,10 +166,8 @@ impl Graph {
         for step in &self.steps {
             *coverage.kinds.entry(step.kind).or_default() += 1;
             coverage.fields.entry(step.kind).or_default().extend(&step.fields);
-            if step.kind != "multiply-constant" {
-                for f in &step.fetches {
-                    *coverage.weight_fetches.entry(f.bits).or_default() += 1;
-                }
+            for f in step.fetches.iter().filter(|f| !f.float) {
+                *coverage.weight_fetches.entry(f.bits).or_default() += 1;
             }
         }
         coverage

@@ -163,11 +163,12 @@ fn io(t: Tensor, region: &str, region_bytes: usize) -> Result<Io> {
             }
             (3, h.checked_mul(*w).ok_or_else(|| bad("shape overflows"))?, false)
         }
-        (Kind::F32, [1, c], [1, e], None) if c == e => (*c, 1, false),
-        (Kind::F32, [1, c, h, w], [1, eh, ew, ec], tr)
-            if (c, h, w) == (ec, eh, ew) && (tr == Some(transpose) || (tr.is_none() && t.shape == t.shape_encoded)) =>
-        {
-            (*c, h.checked_mul(*w).ok_or_else(|| bad("shape overflows"))?, tr.is_some())
+        (Kind::F32, [1, axes @ .., channels], _, None) if axes.len() <= 2 && t.shape == t.shape_encoded => {
+            let pixels = axes.iter().try_fold(1_usize, |size, &axis| size.checked_mul(axis)).ok_or_else(|| bad("shape overflows"))?;
+            (*channels, pixels, false)
+        }
+        (Kind::F32, [1, c, h, w], [1, eh, ew, ec], Some(tr)) if (c, h, w) == (ec, eh, ew) && tr == transpose => {
+            (*c, h.checked_mul(*w).ok_or_else(|| bad("shape overflows"))?, true)
         }
         _ => return Err(bad("unsupported shape, encoded shape or transpose")),
     };
@@ -264,6 +265,63 @@ impl<'a> Metadata<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untransposed_fp32_aligns_the_last_axis() {
+        for shape in [vec![1, 6, 3], vec![1, 2, 3, 3]] {
+            let size = 6 * 64;
+            let t = Tensor {
+                name: "x".into(),
+                dtype: "FLOAT32".into(),
+                dtype_encoded: "FLOAT32".into(),
+                layout: "ALIGNED".into(),
+                shape_encoded: shape.clone(),
+                shape,
+                align_unit: 16,
+                transpose: None,
+                scale: None,
+                bias: None,
+                memory: Region { name: "INPUT".into(), size, offset: 0, kind: "DRAM".into() },
+            };
+            let io = io(t, "INPUT", size).unwrap();
+            let values: Vec<_> = (1..=18).map(|i| i as f32).collect();
+            let bytes = io.encode_f32(&values).unwrap();
+            for (row, values) in bytes.as_chunks::<64>().0.iter().zip(values.as_chunks::<3>().0) {
+                assert_eq!(row[..12], values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+                assert_eq!(row[12..], [0; 52]);
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_fp32_rows_require_matching_shape_and_storage() {
+        let tensor = || Tensor {
+            name: "history".into(),
+            dtype: "FLOAT32".into(),
+            dtype_encoded: "FLOAT32".into(),
+            layout: "ALIGNED".into(),
+            shape_encoded: vec![1, 3, 8],
+            shape: vec![1, 3, 8],
+            align_unit: 64,
+            transpose: None,
+            scale: None,
+            bias: None,
+            memory: Region { name: "INPUT".into(), size: 768, offset: 0, kind: "DRAM".into() },
+        };
+        type Edit = fn(&mut Tensor);
+        let cases: [(Edit, &str); 3] = [
+            (|t| t.shape_encoded.swap(1, 2), "unsupported shape"),
+            (|t| t.memory.size = 256, "size disagrees"),
+            (|t| t.memory.offset = 64, "lies outside the memory region"),
+        ];
+        for (edit, reason) in cases {
+            let mut t = tensor();
+            edit(&mut t);
+            assert!(matches!(io(t, "INPUT", 768), Err(Error::Format(message)) if message.contains(reason)));
+        }
+        let layout = io(tensor(), "INPUT", 768).unwrap();
+        assert_eq!((layout.channels, layout.row, layout.pixels), (8, 64, 3));
+    }
 
     #[test]
     fn logical_codes_move_into_blocks_of_64_channels() {
