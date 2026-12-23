@@ -884,6 +884,35 @@ fn fused_residual_with_a_table_and_a_partial_group_runs_on_two_pes() {
     }
 }
 
+/// DX-COM lets one PE's second channel load the image of the other PE.
+#[test]
+fn a_second_channel_can_load_the_other_pes_image() {
+    let (h, w) = (8, 6);
+    let at = |c, n, k| ConvSpec { c, n, h, w, k, s: 1, depthwise: false };
+    let mut sum = noise_conv(1, 2, at(16, 32, 3), 5.0, true);
+    sum.residual = Some((0, 0.4375));
+    let cnn = cnn_graph(
+        vec![image(32, h, w, -1.0), image(16, h, w, -7.0), image(32, h, w, 5.0), image(64, h, w, 0.0)],
+        vec![noise_conv(0, 1, at(32, 16, 1), -7.0, true), sum, noise_conv(2, 3, at(32, 64, 1), 0.0, false)],
+    );
+    let (mut file, _) = cnn_file(&cnn);
+    let x: Vec<f32> = (0..32 * h * w).map(|j| ((j * 97 % 139) as f32 - 69.5) / 47.0).collect();
+    let want = Graph::from_dxnn(&file).unwrap().run(&x).unwrap();
+    let mut cmds = dxcc_command::decode(file.section(RMAP).unwrap()).unwrap();
+    let i = cmds.iter().position(|c| c.get(126) != 0 && c.get(211) != 0 && c.get(129) != c.get(214)).unwrap();
+    for word in 126..130 {
+        let (own, other) = (cmds[i].get(word), cmds[i].get(word + 85));
+        cmds[i].set(word, other);
+        cmds[i].set(word + 85, own);
+    }
+    file.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut cmds, true));
+    assert_eq!(Graph::from_dxnn(&file).unwrap().run(&x).unwrap(), want);
+    let bank = cmds[i].get(129);
+    cmds[i].set(129, bank + 1);
+    file.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut cmds, true));
+    assert!(matches!(Graph::from_dxnn(&file), Err(Error::Command { command, word: 129, .. }) if command == i));
+}
+
 /// DX-M1 recordings of YOLO11n return, past channel 80 of a flat FP32 output, the biases that an
 /// earlier layer left in scale memory. Without such a layer the lanes are unknown.
 #[test]

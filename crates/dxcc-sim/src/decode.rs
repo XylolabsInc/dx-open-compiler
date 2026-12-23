@@ -1770,8 +1770,10 @@ impl Words<'_> {
             if (pe.residual.is_some() || dot.tensor_weights)
                 && let Some(load) = self.second_load(126 + b, Kind::I8)?
             {
-                self.ensure(129 + b, load.sram == pe.source, "load destination disagrees with convolution input bank")?;
-                self.check_dot_load(dot, &load, Some((pe, Image)))?;
+                // Like the main channel, this one can bring the other PE's image.
+                let target = std::iter::once(pe).chain(&dot.pes).find(|p| p.source == load.sram && (!dot.tensor_weights || p.base == b));
+                self.ensure(129 + b, target.is_some(), "load destination disagrees with convolution input bank")?;
+                self.check_dot_load(dot, &load, target.map(|p| (p, Image)))?;
                 step.loads.push(load);
             }
         }
