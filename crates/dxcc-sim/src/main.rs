@@ -118,7 +118,7 @@ enum Command {
         /// Use the fit from before the silicon calibration (4.861 µs per command)
         #[arg(long)]
         legacy: bool,
-        /// Also print the work counts the estimate is built from
+        /// Also print the work counts of the graph
         #[arg(long)]
         work: bool,
     },

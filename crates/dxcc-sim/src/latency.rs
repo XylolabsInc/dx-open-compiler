@@ -4,7 +4,8 @@
 //! Approximate serial latency for one frame on one DX-M1 core.
 
 use crate::Graph;
-use crate::decode::Compute;
+use crate::decode::{Compute, Step};
+use dxcc_target::m1a::LANES;
 
 /// Work counts for one frame. DMA counts include padded bytes and repeated transfers.
 #[derive(Clone, Copy, Debug, Default)]
@@ -23,26 +24,28 @@ pub struct Work {
 /// Which constants [`Graph::approximate_latency_with`] uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Calibration {
-    /// DX-M1 silicon (2026-12-21): 0.913 µs per command, the slowest of the DRAM stream, the
-    /// weight-row feed and the MAC arrays, device tensor DMA, and 53.9 µs per synchronous call.
+    /// DX-M1 silicon (2026-12-21 and 2026-12-23): per command, an issue cost plus the slower of its
+    /// DMA and its passes over the weights, and 53.9 µs per synchronous call.
     #[default]
     Silicon,
     /// The earlier linear fit to FFN and projection timings (4.861 µs per command, 74.2 µs per call).
     Legacy,
 }
 
-/// Cost of one command (`w1-cmd`: chains of 4 to 258 small commands, device time
-/// -2.08 + 0.913 x commands µs, R² 1.0000).
-pub const COMMAND_US: f64 = 0.913;
-/// Weight and prefix bytes per µs from DRAM on one core (41.9 GB per second, `w2b`).
-pub const DRAM_BYTES_PER_US: f64 = 41_900.0;
-/// Weight codes per µs through the weight-row feed: 0.92 rows of 64 weights per cycle at 1 GHz (`w2b`, `w3a`).
-pub const ROW_CODES_PER_US: f64 = 0.92 * 64.0 * 1000.0;
-/// Padded MACs per µs, fitted (2,800 per cycle at 1 GHz; linear layers reach 1,891 and the best
-/// measured convolution 2,396 of the 4,096 the arrays hold).
-pub const MACS_PER_US: f64 = 2800.0 * 1000.0;
-/// Device tensor loads and stores, fitted: µs per byte (about 37.5 GB per second).
-pub const TENSOR_US_PER_BYTE: f64 = 2.668e-5;
+/// Issue cost of a command, and of the short vector and SRAM copy commands.
+pub const ISSUE_US: f64 = 0.70;
+pub const SRAM_ISSUE_US: f64 = 0.088;
+/// Time to feed one row of 64 weights to the arrays (0.91 rows per cycle at 1 GHz).
+pub const ROW_US: f64 = 1.10e-3;
+/// Extra time per row when a layer has `WIDE_ROWS` or more weights per output.
+pub const WIDE_ROW_US: f64 = 0.39e-3;
+pub const WIDE_ROWS: usize = 7_680;
+/// Output pixels that one PE computes per pass over the weights.
+pub const PASS_PIXELS: usize = 32;
+/// Bytes per µs that the core's DMA reads and writes, and its cost per segment.
+pub const READ_BYTES_PER_US: f64 = 42_800.0;
+pub const WRITE_BYTES_PER_US: f64 = 28_400.0;
+pub const SEGMENT_US: f64 = 0.061;
 /// Synchronous call overhead outside `inf_time` on the ABI-3 path, driver 3.2.2 (`w6-dispatch`).
 pub const CALL_US: f64 = 53.9;
 /// Marginal host input and output cost per byte of small transfers (`w6-dispatch`: 3.48 and 2.31 GB per second).
@@ -95,15 +98,10 @@ impl Graph {
     pub fn approximate_latency_with(&self, calibration: Calibration) -> ApproximateLatency {
         let work = self.work();
         match calibration {
-            Calibration::Silicon => {
-                let stream = (work.weight_bytes as f64 / DRAM_BYTES_PER_US)
-                    .max(work.weight_codes as f64 / ROW_CODES_PER_US)
-                    .max(work.macs as f64 / MACS_PER_US);
-                ApproximateLatency {
-                    npu_us: COMMAND_US * work.commands as f64 + stream + TENSOR_US_PER_BYTE * work.device_tensor_bytes as f64,
-                    host_dma_us: CALL_US + INPUT_US_PER_BYTE * work.input_bytes as f64 + OUTPUT_US_PER_BYTE * work.output_bytes as f64,
-                }
-            }
+            Calibration::Silicon => ApproximateLatency {
+                npu_us: self.steps.iter().map(step_us).sum(),
+                host_dma_us: CALL_US + INPUT_US_PER_BYTE * work.input_bytes as f64 + OUTPUT_US_PER_BYTE * work.output_bytes as f64,
+            },
             Calibration::Legacy => ApproximateLatency {
                 npu_us: 115.885_108
                     + LEGACY_COMMAND_US * work.commands as f64
@@ -114,4 +112,28 @@ impl Graph {
             },
         }
     }
+}
+
+/// NPU time of one command. Both PEs share the first pass over their weights. For more output pixels
+/// than one pass holds, each PE goes over its weights again and the slower one counts.
+fn step_us(step: &Step) -> f64 {
+    let read = step.loads.iter().map(|t| t.total()).sum::<usize>()
+        + step.fetches.iter().map(|f| f.len).sum::<usize>()
+        + step.prefixes.iter().map(|p| 2 * p.count * p.len).sum::<usize>();
+    let written: usize = step.stores.iter().map(|t| t.total()).sum();
+    let segments: usize = step.loads.iter().chain(&step.stores).map(|t| t.count).sum();
+    let dma = read as f64 / READ_BYTES_PER_US + written as f64 / WRITE_BYTES_PER_US + SEGMENT_US * segments as f64;
+    let (mut first, mut repeats, mut wide) = (0, 0, 0);
+    if let Compute::Dot(dot) = &step.compute {
+        for pe in &dot.pes {
+            let rows = pe.outputs.div_ceil(LANES) * pe.weight_rows();
+            first += rows;
+            repeats = repeats.max(rows * (pe.pixels().div_ceil(PASS_PIXELS) - 1));
+            if pe.weight_rows() >= WIDE_ROWS {
+                wide += rows;
+            }
+        }
+    }
+    let issue = if matches!(step.kind, "sram-alu" | "copy-sram") { SRAM_ISSUE_US } else { ISSUE_US };
+    issue + dma.max(ROW_US * (first + repeats) as f64) + WIDE_ROW_US * wide as f64
 }

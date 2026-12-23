@@ -9,7 +9,7 @@ use dxcc::{Lcg, pack_file};
 use dxcc_container::Dxnn;
 use dxcc_emit::{LinearLayer, Profile, emit_linear};
 use dxcc_sim::Graph;
-use dxcc_sim::latency::{CALL_US, COMMAND_US, Calibration, LEGACY_COMMAND_US};
+use dxcc_sim::latency::{CALL_US, Calibration, ISSUE_US, LEGACY_COMMAND_US};
 use dxcc_target::m1a_pack::{Width, Widths};
 use std::path::Path;
 
@@ -58,8 +58,15 @@ fn decode_layers_estimate_within_ten_percent_of_silicon() {
         let legacy = g.approximate_latency_with(Calibration::Legacy);
         let commands = g.work().commands as f64;
         assert!(legacy.npu_us > 115.0 + LEGACY_COMMAND_US * commands, "W{bits}: legacy {:.1} µs", legacy.npu_us);
-        assert!(t.npu_us >= COMMAND_US * commands);
+        assert!(t.npu_us >= ISSUE_US * commands);
     }
+}
+
+/// Kit `w2f`: a layer with 7,680 or more inputs feeds its rows more slowly.
+#[test]
+fn wide_layer_estimate_within_ten_percent_of_silicon() {
+    let t = Graph::from_dxnn(&linear(8192, 1024, 8, &mut Lcg::new(12))).unwrap().approximate_latency();
+    assert!(within(t.npu_us, 262.0, 0.10), "{:.1} µs estimated, 262 µs on silicon", t.npu_us);
 }
 
 #[test]
