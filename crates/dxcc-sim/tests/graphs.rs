@@ -1190,7 +1190,7 @@ fn one_table_rmsnorm_overflows_above_its_range() {
 
 #[test]
 fn rmsnorm_in_sram_follows_its_formula_over_all_input_ranges() {
-    for width in [64, 128, 1024, 2560] {
+    for width in [64, 128, 1024, 2560, 4032] {
         let gamma: Vec<f32> = (0..width).map(|i| 0.5 + (i % 13) as f32 / 8.0).collect();
         let graph = Graph::from_dxnn(&norm_graph(&gamma)).unwrap();
         // These reach all three tables of the root, each with and without an exponent shift.
@@ -1236,9 +1236,6 @@ fn refuses_vector_forms_without_a_recording() {
     file.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut commands, true));
     let error = Graph::from_dxnn(&file).err().expect("the overflowed broadcast is accepted");
     assert!(matches!(&error, Error::Command { word: 75, reason, .. } if reason == "invalid broadcast"), "{error}");
-
-    let wide = norm_graph(&[1.0; 2624]);
-    assert!(Graph::from_dxnn(&wide).err().unwrap().to_string().contains("no recording covers a sum"));
 
     // A product takes no factors, with a DRAM operand or with a constant.
     let mut g = dxcc_target::m1a_graph::GraphBuilder::new(64);
