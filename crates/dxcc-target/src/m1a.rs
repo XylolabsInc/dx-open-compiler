@@ -110,7 +110,8 @@ pub struct Plan {
     pub loads: Vec<ScaleLoad>,
     /// per tile: scale-memory position of the PE0 and PE1 tile's first channel
     pub scale_pos: Vec<(usize, usize)>,
-    /// (out bank, first weight bank) per (PE, buffer parity)
+    /// (out bank, first weight bank) per (PE, parity). Output parity follows compute commands,
+    /// while weight parity follows channel tiles.
     buffers: Vec<((usize, usize), (u32, u32))>,
     /// Pixels sharing weights. INT8 data is grouped by 64 channels, then pixel.
     pub pixels: usize,
@@ -725,7 +726,9 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
         c.set(116, px * (a / 16) as u32);
     }
     c.set(114, (a / 16) as u32);
-    let (ob0, wb0) = p.buffer(0, parity);
+    let weight_parity = p.parity(t);
+    let (ob0, _) = p.buffer(0, parity);
+    let (_, wb0) = p.buffer(0, weight_parity);
     c.set_bytes(120, [batch_input.unwrap_or(0) as u8, wb0 as u8, ob0 as u8, NO_EVENT]);
     let pre = p.prefetched(t);
     // control: 0x1 compute, 0x40 weight fetch on this slot, partial flag when the slot's fetch is
@@ -747,7 +750,7 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
     c.set(125, ctrl0);
     if pre {
         if p.partial_tile(t) {
-            let (_, wb1) = p.buffer(1, parity);
+            let (_, wb1) = p.buffer(1, weight_parity);
             partial_fetch(&mut c, p, 130, prefix_units, sram(wb1) + (p.pe1_full(t) * p.kw / UNIT) as u32);
         }
         if split_load(p, t) {
@@ -779,7 +782,8 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
         c.set(199, (b / 16) as u32);
         c.set(200, 4 * px);
         c.set_halves(201, 4, px * (b / 16) as u32);
-        let (ob1, wb1) = p.buffer(1, parity);
+        let (ob1, _) = p.buffer(1, parity);
+        let (_, wb1) = p.buffer(1, weight_parity);
         c.set_bytes(205, [NO_EVENT, wb1 as u8, ob1 as u8, NO_EVENT]);
         c.set(210, ctrl1);
     } else {

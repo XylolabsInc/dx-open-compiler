@@ -54,7 +54,9 @@ impl Files {
 
     fn cli(&self, args: &[&str], success: bool) {
         let result = Command::new(env!("CARGO_BIN_EXE_dxcc")).current_dir(&self.0).args(args).output().unwrap();
-        assert_eq!(result.status.success(), success, "{args:?}: {}", String::from_utf8_lossy(&result.stderr));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), success, "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
     }
 
     fn run(&self, args: &[&str], x: &[f32], n: usize) -> Vec<f32> {
@@ -84,6 +86,163 @@ impl Drop for Files {
 
 fn signal(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i * 47 % 239) as f32 - 119.) / 160.).collect()
+}
+
+#[test]
+fn device_split_prefill_ffn_matches_packed_decode_per_row() {
+    let t = Files::new("device-split-prefill");
+    let (d, f, rows) = (128, 256, 16);
+    t.matrix("13", 2 * f, d, |i, row| row[i % d] = 3);
+    t.matrix("2", d, f, |i, row| {
+        row[i] = 17;
+        row[f - d + i] = (-11i8) as u8;
+    });
+    let table: Vec<f32> = (-15..=15).map(|x| x as f32).chain([1.0; 32]).chain([0.0; 32]).collect();
+    t.vector("silu", &table);
+    t.vector("b13", &[0.03125; 512]);
+    t.vector("b2", &[-0.125; 128]);
+    fs::write(t.0.join("ffn2.json"), r#"{"inv_x":16,"k":256}"#).unwrap();
+    let flags = ["ffn2", ".", "--device-split", "--compact-ops"];
+    t.cli(&[&flags[..], &["-o", "decode.raw.dxnn"]].concat(), true);
+    t.cli(&[&flags[..], &["--prefill-seq", "16", "--two-plane-down", "-o", "prompt.raw.dxnn"]].concat(), true);
+    for (raw, packed) in [("decode.raw.dxnn", "decode.dxnn"), ("prompt.raw.dxnn", "prompt.dxnn")] {
+        t.cli(&["pack", "--bits", "auto", "--compact-prefetch", raw, packed], true);
+    }
+    let decode_file = Dxnn::read(t.0.join("decode.dxnn")).unwrap();
+    let prompt_file = Dxnn::read(t.0.join("prompt.dxnn")).unwrap();
+    let path = ["compiled_data", "M1A_4K", "npu_0", "weight"];
+    assert!(decode_file.section(&path).unwrap() == prompt_file.section(&path).unwrap());
+
+    let decode = dxcc_sim::Graph::read(t.0.join("decode.dxnn")).unwrap();
+    let prompt = dxcc_sim::Graph::read(t.0.join("prompt.dxnn")).unwrap();
+    let x = signal(d * rows);
+    let nchw: Vec<_> = (0..d).flat_map(|c| x.chunks_exact(d).map(move |row| row[c])).collect();
+    let y = prompt.run(&nchw).unwrap();
+    for (r, row) in x.chunks_exact(d).enumerate() {
+        for (c, v) in decode.run(row).unwrap().into_iter().enumerate() {
+            assert_eq!(y[c * rows + r].to_bits(), v.to_bits(), "row {r}, channel {c}");
+        }
+    }
+}
+
+fn prefill_rows(t: &Files, file: &str, x: &[f32], k: usize) -> Vec<f32> {
+    let rows = x.len() / k;
+    let nchw: Vec<_> = (0..k).flat_map(|c| x.chunks_exact(k).map(move |row| row[c])).collect();
+    let y = dxcc_sim::Graph::read(t.0.join(file)).unwrap().run(&nchw).unwrap();
+    let n = y.len() / rows;
+    (0..rows).flat_map(|r| (0..n).map(move |c| (r, c))).map(|(r, c)| y[c * rows + r]).collect()
+}
+
+#[test]
+fn prefill_linear_matches_the_decode_graph_per_row() {
+    use dxcc_emit::{LinearLayer, Profile, emit_linear};
+    use dxcc_target::m1a::M1a;
+    use dxcc_target::{LinearData, LinearSpec};
+    let t = Files::new("prefill-linear");
+    let (k, n, rows) = (2560, 2048, 16);
+    // Small codes, so that the same matrix also fits 4 bits.
+    let weight = |i: usize, j: usize| ((i * 31 + j * 17 + i * j % 13) % 15) as i8 - 7;
+    t.matrix("", n, k, |i, row| row.iter_mut().enumerate().for_each(|(j, v)| *v = weight(i, j) as u8));
+    let (s, b): (Vec<f32>, Vec<f32>) = (0..n).map(|i| (1. / (64 + i % 7) as f32, i as f32 / 512. - 2.)).unzip();
+    t.vector("s", &s);
+    t.vector("b", &b);
+    let (inv, off) = (100., -3.);
+    let layer = LinearLayer {
+        spec: LinearSpec { k, n, flat_input: true },
+        input_name: "x".into(),
+        output_name: "y".into(),
+        input_shape: vec![1, k],
+        output_shape: vec![1, n],
+        op_type: "Gemm".into(),
+        node_name: "linear".into(),
+        node_inputs: vec!["x".into()],
+        attrs: Default::default(),
+        calib_num: 0,
+        calib_method: "minmax".into(),
+    };
+    let q: Vec<i8> = (0..n).flat_map(|i| (0..k).map(move |j| weight(i, j))).collect();
+    let data = LinearData { q: &q, scale: &s, bias: &b, inv, off };
+    emit_linear(&M1a, &layer, &data, &Profile::own()).unwrap().write(t.0.join("decode.raw.dxnn")).unwrap();
+    t.cli(&["prefill-linear", ".", "--rows", "16", "--inv", "100", "--off", "-3", "-o", "prompt.raw.dxnn"], true);
+    let x = signal(k * rows);
+    for bits in ["8", "6", "4"] {
+        for name in ["decode", "prompt"] {
+            let (raw, packed) = (format!("{name}.raw.dxnn"), format!("{name}.dxnn"));
+            t.cli(&["pack", "--bits", bits, "--compact-prefetch", &raw, &packed], true);
+            t.cli(&["validate", &packed], true);
+        }
+        let path = ["compiled_data", "M1A_4K", "npu_0", "weight"];
+        let read = |name: &str| Dxnn::read(t.0.join(name)).unwrap();
+        assert!(read("decode.dxnn").section(&path).unwrap() == read("prompt.dxnn").section(&path).unwrap(), "W{bits}: weights");
+        let decode = dxcc_sim::Graph::read(t.0.join("decode.dxnn")).unwrap();
+        let y = prefill_rows(&t, "prompt.dxnn", &x, k);
+        for (r, (row, got)) in x.chunks_exact(k).zip(y.chunks_exact(n)).enumerate() {
+            let want = decode.run(row).unwrap();
+            assert!(want.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits()), "W{bits}, row {r}");
+        }
+    }
+}
+
+#[test]
+fn prefill_linear_matches_the_arithmetic_over_three_chunks() {
+    let t = Files::new("prefill-linear-chunks");
+    let (k, n, rows, inv, off) = (4096, 832, 65, 128., 2.);
+    let code = |i: usize, j: usize| ((i * 7 + j * 5 + i * j % 11) % 251) as i32 - 125;
+    t.matrix("", n, k, |i, row| row.iter_mut().enumerate().for_each(|(j, v)| *v = code(i, j) as i8 as u8));
+    let (s, b): (Vec<f32>, Vec<f32>) = (0..n).map(|i| (1. / (1024 + 64 * (i % 7)) as f32, 500. - i as f32)).unzip();
+    t.vector("s", &s);
+    t.vector("b", &b);
+    t.cli(&["prefill-linear", ".", "--rows", "65", "--inv", "128", "--off", "2", "-o", "p.dxnn"], true);
+    t.cli(&["validate", "p.dxnn"], true);
+    // Quarter codes: exact in FP24, ties included.
+    let x: Vec<f32> = (0..k * rows).map(|i| ((i * 47 % 479) as f32 - 239.) / 512.).collect();
+    let y = prefill_rows(&t, "p.dxnn", &x, k);
+    for (r, (x, y)) in x.chunks_exact(k).zip(y.chunks_exact(n)).enumerate() {
+        let q: Vec<_> = x.iter().map(|v| (v * inv + off).round_ties_even().clamp(-128., 127.) as i32).collect();
+        for (i, got) in y.iter().enumerate() {
+            let sum: i32 = q.iter().enumerate().map(|(j, q)| q * code(i, j)).sum();
+            let want = sum as f32 * s[i] + b[i];
+            assert!(
+                (want - got).abs() <= 1e-4 * ((sum as f32 * s[i]).abs() + b[i].abs()) + 1e-3,
+                "row {r}, output {i}: {got}, expected {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prefill_linear_rows_do_not_depend_on_their_neighbours() {
+    let t = Files::new("prefill-linear-planes");
+    let (k, n) = (512, 256);
+    t.matrix("", n, k, |i, row| row.iter_mut().enumerate().for_each(|(j, v)| *v = ((i * 7 + j * 5) % 251) as u8));
+    for (rows, planes) in [(16, true), (2, true), (128, false), (2, false)] {
+        let (count, out) = (rows.to_string(), format!("r{rows}{planes}.dxnn"));
+        let mut args = vec!["prefill-linear", ".", "--rows", &count, "--inv", "120", "-o", &out];
+        if planes {
+            args.extend(["--two-plane", "256"]);
+        }
+        t.cli(&args, true);
+        t.cli(&["validate", &out], true);
+    }
+    for (rows, planes) in [(16, true), (128, false)] {
+        let x = signal(rows * k);
+        let wide = prefill_rows(&t, &format!("r{rows}{planes}.dxnn"), &x, k);
+        for (r, (x, wide)) in x.chunks_exact(2 * k).zip(wide.chunks_exact(2 * n)).enumerate() {
+            let two = prefill_rows(&t, &format!("r2{planes}.dxnn"), x, k);
+            assert!(two.iter().any(|&v| v != 0.));
+            assert!(wide.iter().zip(&two).all(|(a, b)| a.to_bits() == b.to_bits()), "{rows} rows, pair {r}");
+        }
+    }
+    for bad in [
+        &["--rows", "1", "--inv", "1"][..],
+        &["--rows", "129", "--inv", "1"],
+        &["--rows", "65", "--inv", "1", "--two-plane", "256"],
+        &["--rows", "16", "--inv", "nan"],
+        &["--rows", "16", "--inv", "1", "--two-plane", "0"],
+        &["--rows", "16", "--inv", "1", "--two-plane", "256", "--off", "1"],
+    ] {
+        t.cli(&[&["prefill-linear", ".", "-o", "bad.dxnn"], bad].concat(), false);
+    }
 }
 
 #[test]

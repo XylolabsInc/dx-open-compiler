@@ -160,6 +160,22 @@ impl Matrix {
     }
 }
 
+pub fn prefill_linear(dir: &Path, rows: usize, inv: f32, off: f32, plane_k: Option<f32>) -> Result<NpuGraph> {
+    let matrix = Matrix::read(dir, "")?;
+    ensure!(
+        matrix.rows.is_multiple_of(64) && matrix.cols.is_multiple_of(64),
+        "N={} and K={} must be multiples of 64",
+        matrix.rows,
+        matrix.cols
+    );
+    ensure!(inv.is_finite() && inv > 0.0 && off.is_finite(), "invalid --inv {inv} or --off {off}");
+    if let Some(ratio) = plane_k {
+        ensure!(ratio.is_finite() && ratio >= 1.0, "--two-plane takes the ratio of the two planes, 1 or more, not {ratio}");
+        ensure!(off == 0.0, "--two-plane does not take --off");
+    }
+    Ok(m1a_graph::prefill_projection(matrix.cols, matrix.rows, rows, matrix.projection(inv, off), plane_k)?)
+}
+
 fn activation(path: &Path) -> Result<Box<dyn Activation>> {
     let t = npy::read(path)?.data;
     match t.len() {
@@ -241,6 +257,10 @@ pub fn ffn2(
     }
     if let Some(seq) = prefill_seq {
         ensure!(stop == FfnStage::Out, "--until is not supported with --prefill-seq");
+        if device {
+            ensure!(compact && two_plane_down, "device-split prefill needs --compact-ops and --two-plane-down");
+            return Ok((m1a_graph::prefill_ffn_device_split(&m, seq)?, m.d, m.f));
+        }
         m.device_split = false;
         m.one_plane_in = true;
         return Ok((m1a_graph::prefill_ffn(&m, seq, two_plane_down)?, m.d, m.f));

@@ -199,6 +199,26 @@ enum Cmd {
         #[arg(long)]
         two_plane: bool,
     },
+    /// Build a prefill graph of one quantized linear layer, with the weight tiles of the layer's placed decode graph
+    PrefillLinear {
+        /// Directory with q.npy (INT8 [N, K]), s.npy and optional b.npy (FP32 [N])
+        dir: PathBuf,
+        /// Tokens per call: 2 to 128, or 2 to 64 with --two-plane
+        #[arg(long)]
+        rows: usize,
+        /// The device stores the input as x * inv + off, computed in FP24, rounded (ties to even) and clamped to INT8
+        #[arg(long, allow_hyphen_values = true)]
+        inv: f32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        off: f32,
+        /// Split the input into two INT8 planes on the device: high + low / K, with the ratio K >= 1 and no --off
+        #[arg(long, value_name = "K")]
+        two_plane: Option<f32>,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
     /// Build a gated feed-forward block with two INT8 planes at the down projection
     Ffn2 {
         /// q13.npy (int8 [2F, D]: gate rows, then up rows), s13.npy, q2.npy (int8 [D, F]), s2.npy,
@@ -213,7 +233,8 @@ enum Cmd {
         /// Stop after a stage and output it (x-planes, gate-up, combined, silu, product, planes, down)
         #[arg(long)]
         until: Option<String>,
-        /// Split the input into its two planes on the device (graph input [1, D] instead of [1, 2D])
+        /// Split each FP32 input row into two planes on the device. With --prefill-seq,
+        /// use --compact-ops and --two-plane-down to keep the decode weight tiles.
         #[arg(long)]
         device_split: bool,
         /// Build the block over this many tokens at once (a prefill block): the host writes both
@@ -1084,6 +1105,10 @@ fn main() -> Result<()> {
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
+        Cmd::PrefillLinear { dir, rows, inv, off, two_plane, output, profile } => {
+            let g = graphs::prefill_linear(&dir, rows, inv, off, two_plane)?;
+            graphs::write_decoder("prefill_linear", g, &output, &profile)?;
+        }
         Cmd::Rmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
             let g = graphs::rmsnorm(d, eps, gamma.as_deref(), fast_rsqrt)?;
             graphs::write_decoder("rmsnorm", g, &output, &profile)?;

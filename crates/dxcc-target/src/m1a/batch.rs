@@ -85,7 +85,13 @@ pub(super) fn input_load(c: &mut Command, p: &Plan, tile: Tile, bank: u32) {
     c.set(138, sram(bank));
 }
 
-pub(crate) fn linear_commands(spec: LinearSpec, seq: usize, place: Placement, first: usize) -> Result<(Plan, Vec<Command>), TargetError> {
+pub(crate) fn linear_commands(
+    spec: LinearSpec,
+    seq: usize,
+    place: Placement,
+    first: usize,
+    decode_tiles: bool,
+) -> Result<(Plan, Vec<Command>), TargetError> {
     let LinearSpec { k, n, .. } = spec;
     if !(1..=128).contains(&seq)
         || !(LANES..=12288).contains(&k)
@@ -95,26 +101,52 @@ pub(crate) fn linear_commands(spec: LinearSpec, seq: usize, place: Placement, fi
     {
         return unsupported(format!("prefill K={k}, N={n}, S={seq}"));
     }
-    let mut p = plan_inner(spec, Schedule::Prefill)?;
+    let mut p = plan_inner(spec, if decode_tiles { Schedule::Placed } else { Schedule::Prefill })?;
+    if p.wide {
+        return unsupported("prefill with a decode tile wider than one scale load");
+    }
+    p.buffers.clear();
     p.place(seq, place);
-    // First minimize channel tiles, reserving at least one bank per active
-    // input/output. Then use two I/O buffers if they fit, and maximize rows.
+    // Keep the channel tiles and reserve weight banks at INT8 size, including for later packing.
     let (a, b) = (p.pe0[0], p.pe1[0]);
-    let w1 = banks(a * k);
-    let weights = w1 + banks(b * k);
+    let (w0, w1) = (banks(a * k), banks(b * k));
+    let weights = w0 + w1;
     let io = |rows| banks(k * rows) + banks(4 * a * rows) + banks(4 * b * rows);
-    p.double_buffered = weights + 2 * io(1) <= SRAM_BANKS;
+    let alternate_weights = decode_tiles && p.tiles() > 1 && 2 * (weights + io(1)) <= SRAM_BANKS;
+    let weight_banks = if alternate_weights { 2 * weights } else { weights };
+    p.double_buffered = weight_banks + 2 * io(1) <= SRAM_BANKS;
     let copies = if p.double_buffered { 2 } else { 1 };
-    let sizes = chunks(seq, |n| weights + copies * io(n) <= SRAM_BANKS)?;
-    let input = |parity| (weights + parity * io(sizes[0])) as u32;
-    for parity in 0..copies {
-        let out = input(parity) + banks(k * sizes[0]) as u32;
-        p.buffers.push(((0, parity), (out, 0)));
-        if b > 0 {
-            p.buffers.push(((1, parity), (out + banks(4 * a * sizes[0]) as u32, w1 as u32)));
+    let sizes = chunks(seq, |n| weight_banks + copies * io(n) <= SRAM_BANKS)?;
+    let max_rows = sizes[0];
+    let in_banks = banks(k * max_rows) as u32;
+    let mut inputs = [0; 2];
+    if alternate_weights {
+        // Same order as decode: first input, then each PE's output followed by its weights
+        // for each parity. Put the second input after the decode buffers.
+        let mut next = in_banks;
+        for parity in 0..2 {
+            for (pe, channels, weights) in [(0, a, w0), (1, b, w1)] {
+                if channels > 0 {
+                    let weight = next + banks(4 * channels * max_rows) as u32;
+                    p.buffers.push(((pe, parity), (next, weight)));
+                    next = weight + weights as u32;
+                }
+            }
+        }
+        inputs[1] = next;
+    } else {
+        for (parity, input) in inputs.iter_mut().take(copies).enumerate() {
+            *input = (weights + parity * io(max_rows)) as u32;
+            let out = *input + in_banks;
+            p.buffers.push(((0, parity), (out, 0)));
+            if b > 0 {
+                p.buffers.push(((1, parity), (out + banks(4 * a * max_rows) as u32, w0 as u32)));
+            }
         }
     }
 
+    // With only one weight set, end the tile with a standalone store before fetching into it again.
+    let drain_tile = decode_tiles && !alternate_weights;
     let mut cmds = Vec::new();
     let mut pending = None;
     for t in 0..p.tiles() {
@@ -123,19 +155,25 @@ pub(crate) fn linear_commands(spec: LinearSpec, seq: usize, place: Placement, fi
             // Parity runs across tiles. A three-chunk tile flips the starting bank.
             let parity = (t * sizes.len() + i) % copies;
             let tile = Tile { t, parity, start, rows: rows as u32 };
-            let mut c = linear(&p, tile, first + cmds.len(), Some(input(parity)));
+            let mut c = linear(&p, tile, first + cmds.len(), Some(inputs[parity]));
             if let Some(prev) = pending.take() {
                 store_results(&mut c, &p, prev);
             }
             cmds.push(c);
             start += tile.rows;
-            let last = t + 1 == p.tiles() && i + 1 == sizes.len();
-            if p.double_buffered && !last {
+            let tile_end = i + 1 == sizes.len();
+            let last = t + 1 == p.tiles() && tile_end;
+            if p.double_buffered && !(last || (drain_tile && tile_end)) {
                 pending = Some(tile);
             } else {
                 cmds.push(store_command(&p, tile, first + cmds.len(), last));
             }
         }
+    }
+    // No reference shows how an idle PE1 is described in a command that stores nothing for it.
+    let undescribed = |c: &Command| c.get(0) == CLS_LINEAR && c.get(177) == 0x8001_0000 && c.high(179) != LANES as u32 && c.get(224) == 0;
+    if decode_tiles && cmds.iter().any(undescribed) {
+        return unsupported(format!("prefill K={k}, N={n}: the last tile leaves one processing element idle"));
     }
     Ok((p, cmds))
 }
@@ -144,6 +182,10 @@ pub(crate) fn linear_commands(spec: LinearSpec, seq: usize, place: Placement, fi
 mod tests {
     use super::*;
     use crate::m1a_check::{Regions, check};
+    use crate::m1a_pack::{Width, Widths, pack_with_prefetch};
+
+    const DECODE_SHAPES: [(usize, usize); 7] =
+        [(2560, 2048), (4096, 896), (4096, 832), (2560, 6528), (2560, 6400), (3264, 2560), (3200, 2560)];
 
     // Test the largest shapes without allocating or packing an 800 MB weight matrix.
     fn stream(k: usize, n: usize, seq: usize) -> (Plan, Vec<Command>) {
@@ -153,7 +195,7 @@ mod tests {
             c.set_halves(2, 1, i as u32);
         }
         let place = Placement { layer: Some(3), dram_in: Some(dram), ..Default::default() };
-        let (plan, tiles) = linear_commands(LinearSpec { k, n, flat_input: false }, seq, place, cmds.len()).unwrap();
+        let (plan, tiles) = linear_commands(LinearSpec { k, n, flat_input: false }, seq, place, cmds.len(), false).unwrap();
         cmds.extend(tiles);
         for (i, c) in cmds.iter_mut().enumerate() {
             assert_eq!(c.low(2), i as u32);
@@ -314,6 +356,157 @@ mod tests {
             }
         }
         assert!((12..=30).all(|px| seen.contains(&(64, px))) && seen.contains(&(128, 24)) && seen.contains(&(192, 36)));
+    }
+
+    #[test]
+    fn prefill_decode_tiles_keep_weight_fetch_boundaries() {
+        let fetches =
+            |commands: &[Command]| crate::m1a_pack::tiles(commands).into_iter().map(|t| (t.pe, t.n, t.k, t.src, t.len)).collect::<Vec<_>>();
+        for (k, n) in DECODE_SHAPES {
+            let spec = LinearSpec { k, n, flat_input: false };
+            let decode = plan_placed(spec, 2, Placement::default()).unwrap();
+            let (_, rows) = linear_commands(spec, 32, Placement::default(), 0, true).unwrap();
+            assert_eq!(fetches(&rows), fetches(&tile_commands(&decode, 0)), "{k}x{n}");
+        }
+    }
+
+    fn bank_mask(bank: u32, bytes: usize) -> u32 {
+        let count = banks(bytes);
+        assert!(bank as usize + count <= SRAM_BANKS, "bank {bank} plus {count} banks");
+        ((1 << count) - 1) << bank
+    }
+
+    fn dma_banks(c: &Command, word: usize, units: u32) -> u32 {
+        let addr = c.get(word);
+        let bank = (addr - SRAM_BASE) / BANK_UNITS;
+        assert_eq!(addr, sram(bank), "word {word}");
+        bank_mask(bank, units as usize * UNIT)
+    }
+
+    fn check_live_banks(cmds: &[Command], bits: u8) {
+        let mut previous = 0;
+        let mut outputs = [0; 2];
+        let mut weights = [0; 2];
+        for (i, c) in cmds.iter().enumerate() {
+            for (pe, off) in [0, 85].into_iter().enumerate() {
+                let count = c.high(139 + off) & 0x3fff;
+                let stored = if count == 0 { 0 } else { dma_banks(c, 143 + off, count * c.low(139 + off)) };
+                assert_eq!(stored, outputs[pe], "command {i}, PE{pe} previous output");
+            }
+            if c.get(0) == CLS_STORE {
+                previous = 0;
+                outputs = [0; 2];
+                continue;
+            }
+            assert_eq!(c.get(0), CLS_LINEAR);
+            let rows = c.low(95) as usize;
+            let k = c.high(99) as usize;
+            let input = bank_mask(c.get(120) & 0xff, k * rows);
+            let loaded = (c.high(134) & 0x3fff) * c.low(134);
+            assert_eq!(input, dma_banks(c, 138, loaded));
+            assert_eq!(input & previous, 0, "command {i} input overlaps the previous compute");
+            let mut live = input;
+            for (pe, off) in [0, 85].into_iter().enumerate() {
+                let [_, wb, ob, _] = c.get(120 + off).to_le_bytes();
+                let channels = c.low(94 + off) as usize;
+                let bytes = channels * k * usize::from(bits) / 8;
+                let weight = bank_mask(u32::from(wb), bytes);
+                let out = bank_mask(u32::from(ob), 4 * rows * channels);
+                if c.get(130 + off) != 0 {
+                    let len = c.high(131 + off);
+                    assert_eq!(len as usize * UNIT, bytes);
+                    weights[pe] = dma_banks(c, 133 + off, len);
+                    assert_eq!(weights[pe] & previous, 0, "command {i}, PE{pe} fetch overlaps the previous compute");
+                }
+                assert_eq!(weight, weights[pe], "command {i}, PE{pe} resident weights");
+                assert_eq!(weight & live, 0, "command {i}, PE{pe} weight overlaps another operand or output");
+                assert_eq!(out & (weight | live | previous), 0, "command {i}, PE{pe} output overlaps a live operand or output");
+                outputs[pe] = out;
+                live |= weight | out;
+            }
+            previous = live;
+        }
+        assert_eq!(outputs, [0; 2], "last outputs were not stored");
+    }
+
+    #[test]
+    fn prefill_decode_tiles_alternate_weight_banks() {
+        // QKV, O, and both FFN shard widths (W13 and W2).
+        for (k, n) in DECODE_SHAPES {
+            let spec = LinearSpec { k, n, flat_input: false };
+            let decode = plan_placed(spec, 2, Placement::default()).unwrap();
+            let decode_cmds = tile_commands(&decode, 0);
+            let weight = vec![1; decode.weight_bytes()];
+            for planes in 1..=2 {
+                let pixels = 16 * planes;
+                let place = Placement { dram_in: Some(units(4 * n * pixels)), ..Default::default() };
+                let (p, cmds) = linear_commands(spec, pixels, place, 0, true).unwrap();
+                assert!(p.double_buffered);
+                assert_eq!(cmds.len(), decode_cmds.len(), "{k}x{n}, {planes} planes");
+                for (cmd, dec) in cmds.iter().take(p.tiles()).zip(&decode_cmds) {
+                    for off in [0, 85] {
+                        assert_eq!(cmd.get(133 + off), dec.get(133 + off));
+                        assert_eq!(cmd.get(120 + off) & 0x00ff_ff00, dec.get(120 + off) & 0x00ff_ff00);
+                    }
+                }
+                for bits in [4, 6, 8] {
+                    let mut cmds = cmds.clone();
+                    let widths = Widths { default: Some(Width::Bits(bits)), ..Default::default() };
+                    let (weight, report) = pack_with_prefetch(&mut cmds, &weight, &widths, true, true).unwrap();
+                    assert!(report.compacted);
+                    let regions = Regions { weight: weight.len() as u64, input: 0, output: ((4 * n + k) * pixels) as u64 };
+                    assert_eq!(check(&cmds, &regions), Vec::<String>::new(), "{k}x{n}, {planes} planes, W{bits}");
+                    check_live_banks(&cmds, bits);
+                    for cmd in cmds.iter().take(p.tiles()) {
+                        for w in [125, 210] {
+                            assert_eq!(cmd.get(w), (u32::from(bits) << 3) | 0x5);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefill_decode_tiles_keep_weight_parity_across_pixel_chunks() {
+        let spec = LinearSpec { k: 4096, n: 832, flat_input: false };
+        for (pixels, chunks) in [(64, 2), (65, 3)] {
+            let (plan, cmds) = linear_commands(spec, pixels, Placement::default(), 0, true).unwrap();
+            assert_eq!(cmds.len(), plan.tiles() * chunks + 1);
+            check_live_banks(&cmds, 8);
+            for tile in cmds[..cmds.len() - 1].chunks_exact(chunks) {
+                for w in [125, 210] {
+                    assert_eq!(tile[0].get(w), 0x41);
+                    assert!(tile[1..chunks - 1].iter().all(|c| c.get(w) == 1));
+                    assert_eq!(tile[chunks - 1].get(w), 0x5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefill_decode_tiles_refuse_an_undescribed_idle_pe() {
+        // An odd number of 64-output groups leaves PE1 idle in the last tile.
+        for (k, n, pixels, ok) in [(6144, 192, 11, true), (6144, 192, 22, false), (12288, 192, 2, false), (12288, 128, 2, true)] {
+            let spec = LinearSpec { k, n, flat_input: false };
+            assert_eq!(linear_commands(spec, pixels, Placement::default(), 0, true).is_ok(), ok, "{k}x{n}, {pixels} rows");
+        }
+    }
+
+    #[test]
+    fn prefill_decode_tiles_drain_before_reusing_weight_banks() {
+        // 8 weight banks per set and at least 6 for double-buffered I/O would need 22 banks.
+        let spec = LinearSpec { k: 7680, n: 256, flat_input: false };
+        let (plan, cmds) = linear_commands(spec, 64, Placement::default(), 0, true).unwrap();
+        assert!(plan.double_buffered);
+        assert_eq!(cmds.len(), plan.tiles() * 3);
+        check_live_banks(&cmds, 8);
+        for tile in cmds.as_chunks::<3>().0 {
+            assert_eq!([tile[0].get(0), tile[1].get(0), tile[2].get(0)], [CLS_LINEAR, CLS_LINEAR, CLS_STORE]);
+            for w in [133, 218] {
+                assert_eq!(tile[0].get(w), cmds[0].get(w));
+            }
+        }
     }
 
     #[test]

@@ -207,6 +207,7 @@ pub struct GraphBuilder {
     // Sorted live allocations. Gaps coalesce implicitly, including the unused tail.
     live: Vec<Tensor>,
     prefill: bool,
+    decode_tiles: bool,
     fast_rsqrt: bool,
     fuse_add_rms: bool,
     input: Option<(usize, usize)>,
@@ -260,6 +261,7 @@ impl GraphBuilder {
             top: output.units(),
             live: Vec::new(),
             prefill: false,
+            decode_tiles: false,
             fast_rsqrt: false,
             fuse_add_rms: false,
             input: None,
@@ -517,8 +519,8 @@ impl GraphBuilder {
             dram_out: Some(out.at),
             weights: Some((base, base + (nq / 16) as u32, base + units(8 * nq))),
         };
-        let (p, cmds) = if self.prefill || pixels > 2 {
-            m1a::batch::linear_commands(spec, pixels, place, self.cmds.len())?
+        let (p, cmds) = if self.decode_tiles || self.prefill || pixels > 2 {
+            m1a::batch::linear_commands(spec, pixels, place, self.cmds.len(), self.decode_tiles)?
         } else {
             let p = m1a::plan_placed(spec, pixels, place)?;
             let cmds = m1a::tile_commands(&p, self.cmds.len());
@@ -1779,6 +1781,63 @@ fn combine(g: &mut GraphBuilder, pair: Tensor, k: f32, dst: Tensor) -> Result<()
     g.binary_scaled(Binary::Add, pair.row(0, 2), 1.0, pair.row(1, 2), 1.0 / k, dst)
 }
 
+fn split_input_rows(g: &mut GraphBuilder, width: usize, rows: usize, inv: f32, k: f32) -> Result<Tensor, TargetError> {
+    g.set_total_input(rows * width)?;
+    let planes = g.alloc_i8(2 * rows * width)?;
+    let xs = g.alloc_f32(width)?;
+    for r in 0..rows {
+        g.input_copy_slice(units(4 * r * width), width, inv, xs)?;
+        split_planes_into(g, xs, k, planes, 2 * r, 2 * rows)?;
+    }
+    g.free(xs)?;
+    Ok(planes)
+}
+
+fn finish_prefill(g: GraphBuilder, rows: usize, k: usize, n: usize) -> Result<NpuGraph, TargetError> {
+    let mut graph = g.finish()?;
+    graph.input.shape_encoded = vec![1, 1, rows, k];
+    graph.input.transpose = Some("CHANNEL_FIRST_TO_LAST");
+    graph.output.shape_encoded = vec![1, 1, rows, n];
+    graph.output.transpose = Some("CHANNEL_LAST_TO_FIRST");
+    graph.output.name_encoded = "%9";
+    if n == LANES {
+        graph.output.align_unit = 16;
+    }
+    Ok(graph)
+}
+
+/// A quantized linear layer over several rows, with the weight tiles of its decode graph.
+pub fn prefill_projection(
+    input: usize,
+    output: usize,
+    rows: usize,
+    projection: Projection<'_>,
+    plane_k: Option<f32>,
+) -> Result<NpuGraph, TargetError> {
+    projection.check(input, output, plane_k.is_none())?;
+    let pixels = if plane_k.is_some() { 2 } else { 1 };
+    if !(2..=128 / pixels).contains(&rows) || input > 12288 || plane_k.is_some_and(|k| !k.is_finite() || k <= 0.0) {
+        return unsupported(format!("prefill projection K={input}, N={output}, S={rows}, planes={pixels}"));
+    }
+    let mut g = GraphBuilder::new(rows * output);
+    g.decode_tiles = true;
+    let out = g.output();
+    let proj = projection;
+    if let Some(k) = plane_k {
+        let x = split_input_rows(&mut g, input, rows, proj.inv, k)?;
+        let pair = g.alloc_f32(2 * rows * output)?;
+        g.linear(x, 2 * rows, proj.q, proj.s, &plane_bias(proj.b, output, 2, k), pair)?;
+        for r in 0..rows {
+            combine(&mut g, pair.slice(2 * r * output, 2 * output), k, out.row(r, rows))?;
+        }
+    } else {
+        let x = g.alloc_i8(rows * input)?;
+        g.input_pixels(input, rows, proj.inv, proj.off, x)?;
+        g.linear(x, rows, proj.q, proj.s, &plane_bias(proj.b, output, 1, 1.0), out)?;
+    }
+    finish_prefill(g, rows, input, output)
+}
+
 fn check_ffn(m: &TwoPlaneFfn) -> Result<(), TargetError> {
     let (d, f) = (m.d, m.f);
     if m.device_split && m.one_plane_in {
@@ -2166,16 +2225,45 @@ pub fn prefill_ffn(m: &TwoPlaneFfn, seq: usize, two_plane_down: bool) -> Result<
         g.linear_ksplit(p_i8, seq, m.q2, m.s2, &b2, g.output(), m.down_k_split)?;
         g.free(p_i8)?;
     }
-    let mut graph = g.finish()?;
-    graph.input.shape_encoded = vec![1, 1, seq, d];
-    graph.input.transpose = Some("CHANNEL_FIRST_TO_LAST");
-    graph.output.shape_encoded = vec![1, 1, seq, d];
-    graph.output.transpose = Some("CHANNEL_LAST_TO_FIRST");
-    graph.output.name_encoded = "%9";
-    if d == LANES {
-        graph.output.align_unit = 16;
+    finish_prefill(g, seq, d, d)
+}
+
+/// The compact device-split decode FFN over several rows. Both weight matrices keep their decode
+/// layout, and each row runs the decode graph's elementwise commands.
+pub fn prefill_ffn_device_split(m: &TwoPlaneFfn, rows: usize) -> Result<NpuGraph, TargetError> {
+    check_ffn(m)?;
+    let (d, f) = (m.d, m.f);
+    if !(2..=64).contains(&rows) || d > 12288 || f > 12288 || m.off_x != 0.0 || m.one_plane_down {
+        return unsupported(format!("device-split prefill FFN d={d}, f={f}, S={rows} with symmetric two-plane I/O"));
     }
-    Ok(graph)
+    let mut g = GraphBuilder::new(rows * d);
+    g.decode_tiles = true;
+    let pixels = 2 * rows;
+    let x = split_input_rows(&mut g, d, rows, m.inv_x, m.k)?;
+    let raw = g.alloc_f32(pixels * 2 * f)?;
+    let b13 = plane_bias(m.b13, 2 * f, 2, m.k);
+    g.weight_bits(m.wbits[0])?;
+    g.linear(x, pixels, m.q13, m.s13, &b13, raw)?;
+    g.free(x)?;
+    let product = g.alloc_i8(pixels * f)?;
+    for r in 0..rows {
+        let pair = raw.slice(r * 4 * f, 4 * f);
+        let gu = pair.row(0, 2);
+        combine(&mut g, pair, m.k, gu)?;
+        let (gate, up) = (gu.slice(0, f), gu.slice(f, f));
+        m.silu.emit_mul(&mut g, gate, up, gate)?;
+        split_planes_into(&mut g, gate, m.k, product, 2 * r, pixels)?;
+    }
+    g.free(raw)?;
+    let y = g.alloc_f32(pixels * d)?;
+    let b2 = plane_bias(m.b2, d, 2, m.k);
+    g.weight_bits(m.wbits[1])?;
+    g.linear_ksplit(product, pixels, m.q2, m.s2, &b2, y, m.down_k_split)?;
+    let out = g.output();
+    for r in 0..rows {
+        combine(&mut g, y.slice(2 * r * d, 2 * d), m.k, out.row(r, rows))?;
+    }
+    finish_prefill(g, rows, d, d)
 }
 
 /// Consume the quantized input and emit into an existing graph. The
