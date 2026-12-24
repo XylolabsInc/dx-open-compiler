@@ -510,7 +510,8 @@ fn early_load(cmds: &[Command], i: usize, load: &Area) -> Option<&'static str> {
     if !load.valid() {
         return Some("and is invalid");
     }
-    let here = brings(c, &[85]);
+    // PE0 can read from the same address through an offset
+    let here = brings(c, &[85]) && brings(c, &[0, 85]);
     // without a kernel, a PE that names banks can read more than images() counts
     let sized = |off: usize| has_kernel(c, off);
     if !sized(0) && !sized(85) || [0, 85].into_iter().any(|off| c.get(120 + off) != NONE4 && !sized(off)) {
@@ -1516,6 +1517,11 @@ mod tests {
         assert_eq!(run(&[&load(6), &next(0x3F04_0106)]), None);
         let pe1 = [(182, 192 << 16 | 9), (183, 0x20_0080), (184, 192 << 16 | 0x18C0), (205, 0x3F07_3F06)];
         assert_eq!(run(&[&[&load(6)[..], &pe1].concat()]), None);
+        // PE0's input starts there too, at an offset from bank 5, and is as large or larger
+        let both =
+            |rows: u32| [&load(6)[..], &pe1, &[(97, 192 << 16 | rows), (103, 0x800), (120, 0x3F03_0105), (205, 0x3F08_3F06)]].concat();
+        assert_eq!(run(&[&both(9)]), None);
+        refused(&[&both(0x12)], none);
         // nobody reads it: no user, a result there, weights there
         refused(&[&load(6), &[]], none);
         refused(&[&load(6), &next(0x3F06_0100)], none);
