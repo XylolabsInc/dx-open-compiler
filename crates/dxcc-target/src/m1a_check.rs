@@ -708,9 +708,9 @@ fn images(c: &Command) -> Vec<Area> {
     all
 }
 
-/// Scale and bias loads that, read literally, end outside their memory. DX-COM 2.5.1 wrote them in the
-/// compiles that our offsets were fitted to, and no card run has shown what they do: a reason to warn, not
-/// to call the file faulty.
+/// Scale and bias loads that don't start at the beginning of their memory. Read literally, most of them
+/// also end outside it. DX-COM 2.5.1 wrote them in the compiles that our offsets were fitted to, and no
+/// card run has shown what they do: a reason to warn, not to call the file faulty.
 pub fn unverified(cmds: &[Command]) -> Vec<String> {
     let mut found = Vec::new();
     for (i, c) in cmds.iter().enumerate() {
@@ -724,10 +724,10 @@ pub fn unverified(cmds: &[Command]) -> Vec<String> {
             let loads = [("scale", at + 3, 0, true), ("bias", at + 5, BIAS_OFFSET, c.low(at) & 0x3FFF != 0)];
             for (what, word, offset, used) in loads {
                 let addr = c.get(word);
-                let fits = |base: u32| addr.checked_sub(base + offset).is_some_and(|first| u64::from(first) + units <= SCALE_UNITS);
-                if used && units > 0 && !SCALE_BASES.into_iter().any(fits) {
+                let known = |base: u32| addr == base + offset && units <= SCALE_UNITS;
+                if used && units > 0 && !SCALE_BASES.into_iter().any(known) {
                     let load = format!("{}{what} load {addr:#x}+{units:#x}", if pe == 0 { "" } else { "PE1 " });
-                    found.push(format!("command {i}: {load} ends outside the {SCALE_UNITS} units of its memory; not verified on a card"));
+                    found.push(format!("command {i}: {load} doesn't start at the beginning of its memory, a form not verified on a card"));
                 }
             }
         }
@@ -1627,20 +1627,20 @@ mod tests {
     }
 
     #[test]
-    fn a_scale_load_that_ends_outside_its_memory_is_a_warning() {
+    fn a_scale_load_into_the_middle_of_its_memory_is_a_warning() {
         let stream = |k: usize, n: usize| {
             let p = crate::m1a::plan(crate::LinearSpec { k, n, flat_input: false }).unwrap();
             let r = Regions { weight: p.weight_bytes() as u64, input: p.input_bytes() as u64, output: p.output_arena_bytes() as u64 };
             (crate::m1a::commands(&p, 1.0, 0.0), r)
         };
-        // 1,024 outputs are 64 units; the scales and the biases each have two memories of 256
+        // the scales and the biases each have two memories
         let (mut cmds, r) = stream(2048, 1024);
         let i = cmds.iter().position(|c| c.get(144) != 0).unwrap();
         for (word, base) in
             [(147, SCALE_BASES[0]), (147, SCALE_BASES[1]), (149, SCALE_BASES[0] + BIAS_OFFSET), (149, SCALE_BASES[1] + BIAS_OFFSET)]
         {
             let own = cmds[i].get(word);
-            for (at, warned) in [(base, 0), (base + 192, 0), (base + 193, 1), (base + 256, 1), (base - 1, 1)] {
+            for (at, warned) in [(base, 0), (base + 1, 1), (base + 192, 1), (base + 256, 1), (base - 1, 1)] {
                 cmds[i].set(word, at);
                 cmds[i].seal();
                 assert_eq!((unverified(&cmds).len(), check(&cmds, &r).len()), (warned, 0), "word {word} = {at:#x}");
@@ -1648,7 +1648,7 @@ mod tests {
             cmds[i].set(word, own);
         }
         // the form that `Plan::check_supported` refuses: a last tile, and every tile
-        for (k, n) in [(1024, 10000), (64, 8192)] {
+        for (k, n) in [(1024, 10000), (1088, 4624), (64, 8192)] {
             let (cmds, r) = stream(k, n);
             assert!(unverified(&cmds).len() >= 2 && check(&cmds, &r).is_empty(), "{k}x{n}");
         }

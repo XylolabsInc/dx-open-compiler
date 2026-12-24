@@ -155,7 +155,7 @@ impl Plan {
             return unsupported(format!("K={k}, N={n}: the last tile has no outputs for PE1, where a partial group belongs"));
         }
         if let Some(t) = (0..=last).find(|&t| split_load(self, t)) {
-            // The offsets of PE1's load follow DX-COM's compiles. Read literally, the load ends outside scale
+            // The offsets of PE1's load follow DX-COM's compiles. Read literally, most loads end outside scale
             // memory, and no card run or dxcc-sim run has confirmed them.
             return unsupported(format!(
                 "K={k}, N={n}: tile {t} needs scale loads of its own, a form not verified on a card; split the outputs into layers of at most 4096"
