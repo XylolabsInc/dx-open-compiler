@@ -413,13 +413,34 @@ impl Area {
     }
 }
 
+/// The banks that a PE names: input, weights, result and second operand. An active PE1 without an input
+/// or weights of its own uses those of PE0.
+fn banks(c: &Command, off: usize) -> [u8; 4] {
+    let (mut own, first) = (bank_bytes(c.get(120 + off)), bank_bytes(c.get(120)));
+    if c.get(120 + off) != NONE4 {
+        for i in [0, 1] {
+            own[i] = if own[i] == 0x3F { first[i] } else { own[i] };
+        }
+    }
+    own
+}
+
+/// Whether the commands of a class can have a kernel (word 99), whose words give the sizes of all operands.
+fn kernel_class(cls: u32) -> bool {
+    matches!(cls, CLS_LINEAR | CLS_LINEAR_INT8 | CLS_FIRST_CONV)
+}
+
+fn has_kernel(c: &Command, off: usize) -> bool {
+    kernel_class(c.get(0)) && c.high(99 + off) != 0
+}
+
 /// The operands that a PE reads: the blocks of each one for a command with a kernel (word 99), or only
 /// its bank without one.
 fn operands(c: &Command, off: usize) -> Vec<(u64, Option<Area>)> {
     if c.get(120 + off) == NONE4 {
         return Vec::new();
     }
-    let kernel = c.high(99 + off) != 0;
+    let kernel = has_kernel(c, off);
     let place = |bank: u8| SRAM_BASE + u64::from(bank) * u64::from(BANK_UNITS);
     // blocks of 64 channels, `gap` units apart
     let image = |bank: u8, word: usize, channels: u32, px: u64, gap: u32| {
@@ -427,8 +448,7 @@ fn operands(c: &Command, off: usize) -> Vec<(u64, Option<Area>)> {
         let area = Area { at, blocks: channels.div_ceil(64).into(), stride: px.saturating_add(gap.into()), units: px };
         (bank != 0x3F).then_some((at, kernel.then_some(area)))
     };
-    let [own, matrix, _, other] = bank_bytes(c.get(120 + off));
-    let input = if own == 0x3F { bank_bytes(c.get(120))[0] } else { own };
+    let [input, matrix, _, other] = banks(c, off);
     let px = u64::from(c.low(97 + off)) * u64::from(c.high(98 + off));
     let mut all = Vec::new();
     all.extend(image(input, 103, c.high(97 + off), px, c.high(101 + off)));
@@ -475,24 +495,31 @@ fn h_copy(source: u32, blocks: u32) -> u32 {
 /// for an operand of the other PE and for one of the next command that computes [R].
 fn early_load(cmds: &[Command], i: usize, load: &Area) -> Option<&'static str> {
     let c = &cmds[i];
-    let brings = |(at, area): &(u64, Option<Area>)| {
+    // one of the operands that start there has the size of the load, and none is larger
+    let brings = |c: &Command, off: &[usize]| {
         let packed = |a: &Area| a.blocks == 1 || a.stride == a.units;
-        let same = |a: &Area| a == load || packed(a) && packed(load) && a.blocks * a.units == load.blocks * load.units;
-        *at == load.at && area.as_ref().is_none_or(same)
+        let total = |a: &Area| a.blocks * a.units;
+        let same = |a: &Area| a == load || packed(a) && packed(load) && total(a) == total(load);
+        let within = |a: &Area| {
+            packed(a) && packed(load) && total(a) <= total(load)
+                || (a.blocks == 1 || a.stride == load.stride) && a.blocks <= load.blocks && a.units <= load.units
+        };
+        let there: Vec<_> = off.iter().flat_map(|&off| operands(c, off)).filter(|(at, _)| *at == load.at).map(|(_, area)| area).collect();
+        there.iter().any(|a| a.as_ref().is_none_or(same)) && there.iter().flatten().all(within)
     };
     if !load.valid() {
         return Some("and is invalid");
     }
-    let here = operands(c, 85).iter().any(brings);
+    let here = brings(c, &[85]);
     // without a kernel, a PE that names banks can read more than images() counts
-    let unsized_pe = |off: usize| c.high(99 + off) == 0;
-    if unsized_pe(0) && unsized_pe(85) || [0, 85].into_iter().any(|off| c.get(120 + off) != NONE4 && unsized_pe(off)) {
+    let sized = |off: usize| has_kernel(c, off);
+    if !sized(0) && !sized(85) || [0, 85].into_iter().any(|off| c.get(120 + off) != NONE4 && !sized(off)) {
         return Some("and doesn't show how much SRAM it uses itself");
     }
     if !here {
         // the commands up to the one that uses the load leave it alone
         let next = cmds[i + 1..].iter().position(|c| c.get(120) != NONE4 || c.get(205) != NONE4).map(|n| i + 1 + n);
-        let Some(next) = next.filter(|&n| [0, 85].into_iter().any(|off| operands(&cmds[n], off).iter().any(brings))) else {
+        let Some(next) = next.filter(|&n| brings(&cmds[n], &[0, 85])) else {
             return Some("and is no operand of the other PE or the next command");
         };
         let touched = cmds[i + 1..=next].iter().any(|c| {
@@ -509,7 +536,7 @@ fn early_load(cmds: &[Command], i: usize, load: &Area) -> Option<&'static str> {
         own.retain(|a| a.at != load.at);
     }
     for off in [0, 85] {
-        let bank = u64::from(bank_bytes(c.get(120 + off))[1]);
+        let bank = u64::from(banks(c, off)[1]);
         let kernel = |shift: u32| u64::from(c.get(99 + off) >> shift & 31).max(1);
         let units = u64::from(c.high(99 + off)) * kernel(6) * kernel(11) * u64::from(c.low(94 + off)).div_ceil(64);
         if bank != 0x3F && units != 0 && !tensor_product(c) {
@@ -598,10 +625,11 @@ impl PartialGroups {
             }
         }
         for pe in [0, 1] {
-            // weights that this command uses again; a product of two tensors has none
+            // weights that this command uses again, or PE1 those of PE0; a product of two tensors has none
             let off = 85 * pe;
-            let bank = u64::from(bank_bytes(c.get(120 + off))[1]);
-            if bank == 0x3F || c.get(130 + off) != 0 || tensor_product(c) {
+            let bank = u64::from(banks(c, off)[1]);
+            let fetched = c.get(130 + off) != 0 && bank_bytes(c.get(120 + off))[1] != 0x3F;
+            if bank == 0x3F || fetched || tensor_product(c) {
                 continue;
             }
             let start = bank * u64::from(BANK_UNITS);
@@ -653,7 +681,7 @@ fn images(c: &Command) -> Vec<Area> {
         if c.get(120 + off) == NONE4 {
             continue;
         }
-        let kernel = c.high(99 + off) != 0;
+        let kernel = has_kernel(c, off);
         // blocks of 64 channels, `gap` units apart; an image without a size still takes its place
         let image = |bank: u8, offset: usize, channels: u32, px: u64, gap: u32| {
             let bank_units = u64::from(BANK_UNITS);
@@ -666,9 +694,8 @@ fn images(c: &Command) -> Vec<Area> {
             };
             (bank != 0x3F).then_some(area)
         };
-        let [own, _, _, other] = bank_bytes(c.get(120 + off));
         // PE1 can read PE0's image from an offset of its own
-        let input = if own == 0x3F { bank_bytes(c.get(120))[0] } else { own };
+        let [input, _, _, other] = banks(c, off);
         let px = u64::from(c.low(97 + off)) * u64::from(c.high(98 + off));
         all.extend(image(input, 103, c.high(97 + off), px, c.high(101 + off)));
         all.extend(image(other, 106, c.low(94 + off), c.get(96 + off).into(), c.low(102 + off)));
@@ -696,6 +723,11 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
         if !compute && !matches!(cls, CLS_STORE | CLS_STORE_INPUT | CLS_PREFETCH) {
             k.fail(format!("unknown command class {cls:#x}"));
             continue;
+        }
+        for (pe, off) in [(0, 0), (1, 85)] {
+            if !kernel_class(cls) && c.high(99 + off) != 0 {
+                k.fail(format!("word {}: PE{pe} has a kernel, which class {cls:#x} doesn't use", 99 + off));
+            }
         }
         if let Some(reason) = unsupported_row_linear(c) {
             k.fail(format!("word 1: {reason}"));
@@ -1440,6 +1472,13 @@ mod tests {
         assert_eq!(reach(&[&[], &affine(0x1088, 0x2000_0800)]), bank_2);
         assert_eq!(reach(&[&[], &affine(0x188, 0x2000_0800)]), bank_2);
         assert_eq!(reach(&[&[], &affine(0x188, 0x2000_0200)]), None);
+        // PE1 with the weights of PE0 and as many or more outputs
+        let k = [(97, 0x600 << 16 | 1), (99, 0x600 << 16 | 0x840)];
+        let second = [&k[..], &[(131, 0x300_0300), (133, 0x400_0E00)]].concat();
+        let pe1 = [(182, 0x600 << 16 | 1), (183, 0x1_0040), (184, 0x600 << 16 | 0x840), (120, 0x3F02_0100), (205, 0x3F05_3F00)];
+        let shared = |outputs: u32| [&k[..], &again, &pe1, &[(179, 0x40_0000 | outputs)]].concat();
+        assert_eq!(reach(&[&second, &shared(0x40)]), None);
+        assert_eq!(reach(&[&second, &shared(0x80)]), bank_2.clone().map(|s| s.replace("PE0", "PE1")));
         // other weights replaced them before
         let full = [(125, 0x41), (131, 0x400_0400), (133, 0x400_0800)];
         assert_eq!(reach(&[&[], &full, &[&again[..], &[(120, 0x3F02_0100)]].concat()]), None);
@@ -1484,6 +1523,25 @@ mod tests {
         // another start or another size
         refused(&[&[&load(6)[..], &[(138, at(6) + 0x40)]].concat(), &next(0x3F04_0106)], none);
         refused(&[&[&load(6)[..], &[(134, 0xC004_0120)]].concat(), &next(0x3F04_0106)], none);
+        // both PEs read one matrix, PE1 less of it than PE0: the load brings what PE0 needs
+        let product = [
+            (13, 0x80),
+            (94, 0x80_0080),
+            (97, 0x40_0001),
+            (98, 0x1_0080),
+            (99, 0x40_0840),
+            (120, 0x3F04_0601),
+            (168, 1),
+            (179, 0x80_0040),
+            (182, 0x40_0001),
+            (183, 0x1_0040),
+            (184, 0x40_0840),
+            (205, 0x3F08_3F07),
+            (210, 1),
+        ];
+        let part = |units: u32| [&load(6)[..], &[(134, 0xC001_0000 | units), (135, units), (137, units)]].concat();
+        assert_eq!(run(&[&part(0x80), &product]), None);
+        refused(&[&part(0x40), &product], none);
         // over this command's weights, fetched here or before, its input, its result, or what it stores
         refused(&[&load(2), &next(0x3F04_0102)], over);
         let fetch = [(125, 0x41), (130, 0x4001), (131, 0xD80_0D80), (133, at(1))];
@@ -1514,6 +1572,14 @@ mod tests {
         refused(&[&[&load(1)[..], &quantizer].concat(), &next(0x3F04_0801)], unknown);
         let half = [(168, 1), (205, 0x3F08_3F05), (210, 1)];
         refused(&[&[&load(6)[..], &half].concat(), &next(0x3F04_0106)], unknown);
+        // the kernel word of a quantizer says nothing
+        let stray = [&quantizer[..], &[(85, 0x1000_0004), (97, 0x80_0200), (98, 0x1_0000), (99, 0x1_0840)]].concat();
+        refused(&[&[&load(1)[..], &stray, &[(113, 0x2000_0000), (116, 0x400)]].concat(), &next(0x3F04_0801)], unknown);
+        // PE1 uses more of PE0's weights than PE0 does
+        let few = [(94, 0x80_0040), (168, 1), (182, 192 << 16 | 9), (183, 0x20_0080), (184, 192 << 16 | 0x18C0), (210, 1)];
+        let shared = |outputs: u32| [&load(2)[..], &few, &[(179, 0x80_0000 | outputs), (205, 0x3F08_3F07)]].concat();
+        refused(&[&shared(0x80), &next(0x3F04_0802)], over);
+        assert_eq!(run(&[&shared(0x40), &next(0x3F04_0802)]), None);
         let bare = [(99, 0), (120, NONE4)];
         refused(&[&[&load(6)[..], &bare].concat(), &next(0x3F04_0106)], unknown);
         // a prefetch or the next command itself loads there again
@@ -1522,6 +1588,17 @@ mod tests {
         let elsewhere = [&[(0, CLS_PREFETCH)][..], &load(8)].concat();
         assert_eq!(run(&[&load(6), &elsewhere, &next(0x3F04_0106)]), None);
         refused(&[&load(6), &[&load(6)[..], &next(0x3F04_0106)].concat()], "and another transfer takes its place");
+    }
+
+    #[test]
+    fn only_some_classes_have_a_kernel() {
+        let r = Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+        let kernel = |words: &[(usize, u32)]| check(&[command(words)], &r).iter().any(|i| i.contains("has a kernel"));
+        for (cls, refused) in [(CLS_LINEAR, false), (CLS_LINEAR_INT8, false), (CLS_INPUT_CONVERT, true), (CLS_ELEMENTWISE, true)] {
+            assert!(!kernel(&[(0, cls)]));
+            assert_eq!(kernel(&[(0, cls), (99, 0x40_0840)]), refused);
+            assert_eq!(kernel(&[(0, cls), (184, 0x40_0840)]), refused);
+        }
     }
 
     #[test]
