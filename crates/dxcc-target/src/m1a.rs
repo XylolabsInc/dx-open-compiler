@@ -69,21 +69,31 @@ pub fn split_even(total: usize, parts: usize) -> Vec<usize> {
     (0..parts).map(|i| base + usize::from(i < extra)).collect()
 }
 
-/// An odd number of 64-channel output groups gives PE0 one extra group in the middle of a run.
-/// When two-segment scale loads are used, shift PE1's stride to match and back up the final
-/// segment so it never reads past the end of the scale/bias prefix into the INT8 weights.
-pub(crate) fn fix_odd_scale_loads(n: usize, pe0: &[usize], pe1: &[usize], loads: &mut [ScaleLoad], scale_pos: &mut [(usize, usize)]) {
-    if n.is_multiple_of(LANES) && (n / LANES) % 2 == 1 {
-        let p0: usize = pe0.iter().sum();
-        for load in loads.iter_mut().filter(|l| l.count == 2) {
-            let first = p0 + pe1[..load.tile].iter().sum::<usize>();
-            let src = first.min(n - load.len);
-            load.stride = src - load.src;
-            if src < first {
-                for (_, pos) in &mut scale_pos[load.tile..] {
-                    *pos += first - src;
-                }
-            }
+/// Give the PE1 segment of every two-segment scale load the channels of its own tiles. They don't lie
+/// where PE0's do if PE0 has one 64-channel group more, and the last segment can be longer than what is
+/// left of `n` channels: it then starts earlier, so that it never reads past the scales or biases. A
+/// layer on PE0 alone loads one segment.
+pub(crate) fn fix_scale_loads(n: usize, pe0: &[usize], pe1: &[usize], loads: &mut [ScaleLoad], scale_pos: &mut [(usize, usize)]) {
+    let p0: usize = pe0.iter().sum();
+    let one_pe = pe1.iter().all(|&b| b == 0);
+    for i in 0..loads.len() {
+        // the tiles that read this load
+        let end = loads.get(i + 1).map_or(pe0.len(), |next| next.tile);
+        let load = &mut loads[i];
+        if load.count != 2 {
+            continue;
+        }
+        if one_pe {
+            (load.count, load.stride) = (1, load.len);
+            continue;
+        }
+        let first = p0 + pe1[..load.tile].iter().sum::<usize>();
+        let src = first.min(n - load.len);
+        // positions count in steps of 32 channels; m1a_check refuses a load that stays too long
+        let src = if (first - src).is_multiple_of(32) { src } else { first };
+        load.stride = src - load.src;
+        for (_, pos) in &mut scale_pos[load.tile..end] {
+            *pos += first - src;
         }
     }
 }
@@ -132,8 +142,8 @@ pub struct Placement {
 }
 
 impl Plan {
-    fn fix_odd_scale_loads(&mut self) {
-        fix_odd_scale_loads(self.n, &self.pe0, &self.pe1, &mut self.loads, &mut self.scale_pos);
+    fn fix_scale_loads(&mut self) {
+        fix_scale_loads(self.nq(), &self.pe0, &self.pe1, &mut self.loads, &mut self.scale_pos);
     }
 
     fn place(&mut self, pixels: usize, place: Placement) {
@@ -358,6 +368,10 @@ fn plan_inner(spec: LinearSpec, schedule: Schedule) -> Result<Plan, TargetError>
     }
     let pe0: Vec<usize> = split_even(u0, t).into_iter().map(|u| u * LANES).collect();
     let pe1: Vec<usize> = if u1 > 0 { split_even(u1, t).into_iter().map(|u| u * LANES).collect() } else { vec![0; t] };
+    if n > LANES && !nq.is_multiple_of(LANES) && pe1.last() == Some(&0) {
+        // the partial group is fetched on PE1 in the last tile
+        return unsupported(format!("K={k}, N={n}: the last tile has no outputs for PE1, where a partial group belongs"));
+    }
     let wide = pe0.iter().any(|&a| a > SCALE_CHANNELS_PER_PE);
     // The reference compiler lays rank-2 inputs out differently once a layer needs several tiles;
     // we keep the NCHW command form there (the input bytes are the same for a 1 x 1 image).
@@ -425,7 +439,7 @@ fn plan_inner(spec: LinearSpec, schedule: Schedule) -> Result<Plan, TargetError>
         pixels: 1,
         place: Placement::default(),
     };
-    plan.fix_odd_scale_loads();
+    plan.fix_scale_loads();
     Ok(plan)
 }
 
@@ -788,7 +802,7 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
         c.set(210, ctrl1);
     } else {
         c.set(177, 0x8001_0000); // OPAQUE idle-PE marker
-        c.set_halves(179, if p.double_buffered { p.np() as u32 } else { LANES as u32 }, 0);
+        c.set_halves(179, LANES as u32, 0);
         c.set(187, 0x41_0000);
         c.set(205, NONE4);
     }
@@ -799,6 +813,10 @@ fn store_results(c: &mut Command, p: &Plan, tile: Tile) {
     store_tile(c, p, tile, 0);
     if p.pe1[tile.t] > 0 {
         store_tile(c, p, tile, 1);
+        if c.get(205) == NONE4 {
+            // an idle PE1 names the layer's outputs only where it stores [R]
+            c.set_halves(179, p.np() as u32, 0);
+        }
     }
 }
 
@@ -1007,6 +1025,14 @@ impl Target for M1a {
             MemRegion { name: "OUTPUT", size: p.output_arena_bytes() },
             MemRegion { name: "TEMP", size: 0 },
         ];
+        let regions = crate::m1a_check::Regions {
+            weight: weight.len() as u64,
+            input: p.input_bytes() as u64,
+            output: p.output_arena_bytes() as u64,
+        };
+        if let Some(issue) = crate::m1a_check::check(&cmds, &regions).first() {
+            return unsupported(format!("K={}, N={}: {issue}", spec.k, spec.n));
+        }
         let (k, n) = (spec.k, spec.n);
         let (in_shape, out_shape, tin, tout, out_name) = if spec.flat_input {
             (vec![1, k], vec![1, n], None, None, "%9")
@@ -1086,6 +1112,49 @@ impl Target for M1a {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every tile finds the scales of its own channels: an odd number of groups with a partial one, a
+    /// layer on PE0 alone, and a last load that starts earlier.
+    #[test]
+    fn scale_loads_match_their_tiles() {
+        use crate::m1a_check::{Regions, check};
+        let shapes = [(192, 20000), (14400, 4224), (1024, 8256), (1024, 8192), (4096, 4256)];
+        // two loads in a row start earlier
+        let twice = (2112..=3072).step_by(64).flat_map(|k| (2..=5).map(move |j| (k, 4096 * j + 32)));
+        for (k, n) in shapes.into_iter().chain(twice) {
+            let p = plan(LinearSpec { k, n, flat_input: false }).unwrap();
+            assert!(p.loads.len() > 1 && p.loads[0].count == if p.pe1_active() { 2 } else { 1 }, "{k}x{n}");
+            let mut memory = Vec::new();
+            let (mut channel0, mut channel1) = (0, p.p0());
+            for t in 0..p.tiles() {
+                if let Some(l) = p.loads.iter().find(|l| l.tile == t) {
+                    memory = (0..l.count).flat_map(|i| (0..l.len).map(move |c| l.src + i * l.stride + c)).collect();
+                }
+                let (a, b) = p.scale_pos[t];
+                for (at, channel, count) in [(a, channel0, p.pe0[t]), (b, channel1, p.pe1[t])] {
+                    let own = |i: usize| channel + i >= p.nq() || memory.get(at + i) == Some(&(channel + i));
+                    assert!(split_load(&p, t) || (0..count).all(own), "{k}x{n} tile {t}");
+                }
+                channel0 += p.pe0[t];
+                channel1 += p.pe1[t];
+            }
+            let r = Regions { weight: p.weight_bytes() as u64, input: p.input_bytes() as u64, output: p.output_arena_bytes() as u64 };
+            assert_eq!(check(&commands(&p, 1.0, 0.0), &r), Vec::<String>::new(), "{k}x{n}");
+        }
+    }
+
+    #[test]
+    fn compile_refuses_partial_groups_that_it_cannot_load() {
+        let refused = |k: usize, n: usize| {
+            let data = LinearData { q: &vec![1; k * n], scale: &vec![1.0; n], bias: &vec![0.0; n], inv: 1.0, off: 0.0 };
+            M1a.compile_linear(LinearSpec { k, n, flat_input: false }, &data).unwrap_err().to_string()
+        };
+        // the last tile has nothing for PE1, or PE1 has nothing at all
+        assert!(refused(6144, 144).contains("no outputs for PE1"));
+        assert!(refused(14400, 80).contains("no outputs for PE1"));
+        // the last scale load would have to start 48 channels earlier, but positions count in 32
+        assert!(refused(3072, 4176).contains("units past the layer's"));
+    }
 
     fn tiles(k: usize, n: usize) -> Vec<(usize, usize)> {
         let p = plan(LinearSpec { k, n, flat_input: false }).unwrap();

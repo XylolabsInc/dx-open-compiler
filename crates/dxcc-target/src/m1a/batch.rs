@@ -170,11 +170,6 @@ pub(crate) fn linear_commands(
             }
         }
     }
-    // No reference shows how an idle PE1 is described in a command that stores nothing for it.
-    let undescribed = |c: &Command| c.get(0) == CLS_LINEAR && c.get(177) == 0x8001_0000 && c.high(179) != LANES as u32 && c.get(224) == 0;
-    if decode_tiles && cmds.iter().any(undescribed) {
-        return unsupported(format!("prefill K={k}, N={n}: the last tile leaves one processing element idle"));
-    }
     Ok((p, cmds))
 }
 
@@ -204,6 +199,26 @@ mod tests {
         let r = Regions { weight: (n * (k + 8)) as u64, input: (4 * k * seq) as u64, output: ((4 * n + k) * seq) as u64 };
         assert_eq!(check(&cmds, &r), Vec::<String>::new(), "{k}x{n} S={seq}");
         (plan, cmds)
+    }
+
+    #[test]
+    fn an_idle_pe1_names_the_outputs_only_where_it_stores() {
+        // three groups: the last tile has one, on PE0, and its first chunk can store the tile before it
+        for (k, pixels, decode_tiles) in [(12288, 11, false), (12288, 2, true), (6144, 11, true), (6144, 22, true)] {
+            let spec = LinearSpec { k, n: 192, flat_input: false };
+            let (_, mut cmds) = linear_commands(spec, pixels, Placement::default(), 0, decode_tiles).unwrap();
+            let mut idle = 0;
+            for c in &mut cmds {
+                c.seal();
+                if c.get(0) == CLS_LINEAR && c.get(205) == NONE4 {
+                    assert_eq!(c.high(179), if c.get(224) == 0 { 64 } else { 192 }, "K={k}, {pixels} rows");
+                    idle += 1;
+                }
+            }
+            assert!(idle > 0);
+            let r = Regions { weight: (192 * (k + 8)) as u64, input: 1 << 40, output: 1 << 40 };
+            assert_eq!(check(&cmds, &r), Vec::<String>::new(), "K={k}, {pixels} rows");
+        }
     }
 
     #[test]
@@ -481,15 +496,6 @@ mod tests {
                     assert_eq!(tile[chunks - 1].get(w), 0x5);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn prefill_decode_tiles_refuse_an_undescribed_idle_pe() {
-        // An odd number of 64-output groups leaves PE1 idle in the last tile.
-        for (k, n, pixels, ok) in [(6144, 192, 11, true), (6144, 192, 22, false), (12288, 192, 2, false), (12288, 128, 2, true)] {
-            let spec = LinearSpec { k, n, flat_input: false };
-            assert_eq!(linear_commands(spec, pixels, Placement::default(), 0, true).is_ok(), ok, "{k}x{n}, {pixels} rows");
         }
     }
 

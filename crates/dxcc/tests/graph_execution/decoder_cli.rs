@@ -169,8 +169,8 @@ fn linear_refuses_shapes_it_cannot_encode() {
     let t = Files::new("linear-shape");
     t.matrix("", 65536, 64, |_, _| {});
     t.cli(&["linear", ".", "--inv", "1", "-o", "wide.dxnn"], false);
-    // Its scale loads would run past the scales.
-    t.matrix("", 4224, 14400, |_, _| {});
+    // Its partial group of 16 outputs isn't in the last tile, which leaves PE1 idle.
+    t.matrix("", 144, 6144, |_, _| {});
     t.cli(&["linear", ".", "--inv", "1", "-o", "deep.dxnn"], false);
     t.matrix("", 100, 192, |i, row| row[i] = 1);
     t.cli(&["linear", ".", "--inv", "0", "-o", "bad.dxnn"], false);

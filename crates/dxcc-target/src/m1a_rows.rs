@@ -132,7 +132,7 @@ pub fn plan_rows(k: usize, n: usize, pixels: usize) -> Result<RowPlan, TargetErr
     let pe1: Vec<usize> = split_even(u1, t).into_iter().map(|u| u * LANES).collect();
     let groups = split_even(pixels, g);
     let (mut loads, mut scale_pos) = m1a::schedule_scales(n, &pe0, &pe1, &vec![false; t]);
-    m1a::fix_odd_scale_loads(n, &pe0, &pe1, &mut loads, &mut scale_pos);
+    m1a::fix_scale_loads(n, &pe0, &pe1, &mut loads, &mut scale_pos);
     let w0 = wbanks(pe0[0] / LANES) as u32;
     let w1 = wbanks(pe1[0] / LANES) as u32;
     let gs = groups[0];
