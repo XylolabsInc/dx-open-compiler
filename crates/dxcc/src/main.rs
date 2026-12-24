@@ -527,7 +527,8 @@ enum Cmd {
         report: Option<PathBuf>,
     },
     /// Check command streams before they run on a device: checksums, SRAM bank words, processing
-    /// element blocks and DMA ranges against the memory regions (exit status 1 on any problem)
+    /// element blocks and DMA ranges against the memory regions (exit status 1 on any problem). Forms not
+    /// verified on a card get a warning
     Validate { files: Vec<PathBuf> },
     /// Compare against a directory of reference compiles (see tools/oracle)
     Refcheck {
@@ -604,7 +605,12 @@ enum Cmd {
 
 /// Problems `dxcc_target::m1a_check` finds in every NPU graph of a file.
 fn validate(d: &Dxnn) -> Result<Vec<String>> {
-    let mut out = Vec::new();
+    Ok(validate_with_warnings(d)?.0)
+}
+
+/// The problems of a file and what is unusual in it without being known to be wrong.
+fn validate_with_warnings(d: &Dxnn) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut out, mut warnings) = (Vec::new(), Vec::new());
     let graphs: Vec<Vec<String>> = d.paths().filter(|p| p.last().map(String::as_str) == Some("rmap")).cloned().collect();
     if graphs.is_empty() {
         bail!("no command stream");
@@ -620,8 +626,9 @@ fn validate(d: &Dxnn) -> Result<Vec<String>> {
         let r = dxcc_target::m1a_check::Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
         let cmds = decode(&rmap)?;
         out.extend(dxcc_target::m1a_check::check(&cmds, &r).into_iter().map(|e| format!("{}: {e}", p.join("/"))));
+        warnings.extend(dxcc_target::m1a_check::unverified(&cmds).into_iter().map(|e| format!("{}: {e}", p.join("/"))));
     }
-    Ok(out)
+    Ok((out, warnings))
 }
 
 /// Wraps a graph built by the graph builder (rank-2 input and output) in a DXNN file, validates
@@ -1681,10 +1688,13 @@ fn main() -> Result<()> {
         Cmd::Validate { files } => {
             let mut bad = 0;
             for f in &files {
-                let issues = match Dxnn::read(f) {
-                    Ok(d) => validate(&d).unwrap_or_else(|e| vec![e.to_string()]),
-                    Err(e) => vec![e.to_string()],
+                let (issues, warnings) = match Dxnn::read(f) {
+                    Ok(d) => validate_with_warnings(&d).unwrap_or_else(|e| (vec![e.to_string()], Vec::new())),
+                    Err(e) => (vec![e.to_string()], Vec::new()),
                 };
+                for w in warnings {
+                    println!("{}: warning: {w}", f.display());
+                }
                 if issues.is_empty() {
                     println!("{}: ok", f.display());
                 } else {

@@ -146,6 +146,24 @@ impl Plan {
         fix_scale_loads(self.nq(), &self.pe0, &self.pe1, &mut self.loads, &mut self.scale_pos);
     }
 
+    /// Refuse a layer whose commands would be wrong or have no evidence. Reading a file needs only the
+    /// layout, so `plan` itself accepts it.
+    fn check_supported(&self) -> Result<(), TargetError> {
+        let (k, n, last) = (self.k, self.n, self.tiles() - 1);
+        if n > LANES && self.partial() > 0 && self.pe1[last] == 0 {
+            // the partial group is fetched on PE1 in the last tile
+            return unsupported(format!("K={k}, N={n}: the last tile has no outputs for PE1, where a partial group belongs"));
+        }
+        if let Some(t) = (0..=last).find(|&t| split_load(self, t)) {
+            // The offsets of PE1's load follow DX-COM's compiles. Read literally, the load ends outside scale
+            // memory, and no card run or dxcc-sim run has confirmed them.
+            return unsupported(format!(
+                "K={k}, N={n}: tile {t} needs scale loads of its own, a form not verified on a card; split the outputs into layers of at most 4096"
+            ));
+        }
+        Ok(())
+    }
+
     fn place(&mut self, pixels: usize, place: Placement) {
         self.pixels = pixels;
         self.place = place;
@@ -368,10 +386,6 @@ fn plan_inner(spec: LinearSpec, schedule: Schedule) -> Result<Plan, TargetError>
     }
     let pe0: Vec<usize> = split_even(u0, t).into_iter().map(|u| u * LANES).collect();
     let pe1: Vec<usize> = if u1 > 0 { split_even(u1, t).into_iter().map(|u| u * LANES).collect() } else { vec![0; t] };
-    if n > LANES && !nq.is_multiple_of(LANES) && pe1.last() == Some(&0) {
-        // the partial group is fetched on PE1 in the last tile
-        return unsupported(format!("K={k}, N={n}: the last tile has no outputs for PE1, where a partial group belongs"));
-    }
     let wide = pe0.iter().any(|&a| a > SCALE_CHANNELS_PER_PE);
     // The reference compiler lays rank-2 inputs out differently once a layer needs several tiles;
     // we keep the NCHW command form there (the input bytes are the same for a 1 x 1 image).
@@ -449,6 +463,7 @@ pub fn plan_placed(spec: LinearSpec, pixels: usize, place: Placement) -> Result<
         return unsupported(format!("{pixels} pixels per linear layer"));
     }
     let mut p = plan_inner(spec, Schedule::Placed)?;
+    p.check_supported()?;
     if pixels > 1 && (p.compact() || p.flat_input || p.k < LANES) {
         return unsupported("two-pixel linear layers need K and N of at least 64 and an NCHW input");
     }
@@ -1014,6 +1029,7 @@ impl Target for M1a {
 
     fn compile_linear(&self, spec: LinearSpec, d: &LinearData) -> Result<NpuGraph, TargetError> {
         let p = plan(spec)?;
+        p.check_supported()?;
         let own_lowering = (spec.flat_input && !p.flat_input).then_some("rank-2 input over several tiles uses the NCHW command form");
         let mut cmds = commands(&p, d.inv, d.off);
         let rmap = encode(&mut cmds, false);
@@ -1025,12 +1041,10 @@ impl Target for M1a {
             MemRegion { name: "OUTPUT", size: p.output_arena_bytes() },
             MemRegion { name: "TEMP", size: 0 },
         ];
-        let regions = crate::m1a_check::Regions {
-            weight: weight.len() as u64,
-            input: p.input_bytes() as u64,
-            output: p.output_arena_bytes() as u64,
-        };
-        if let Some(issue) = crate::m1a_check::check(&cmds, &regions).first() {
+        let regions =
+            crate::m1a_check::Regions { weight: weight.len() as u64, input: p.input_bytes() as u64, output: p.output_arena_bytes() as u64 };
+        let found = [crate::m1a_check::check(&cmds, &regions), crate::m1a_check::unverified(&cmds)].concat();
+        if let Some(issue) = found.first() {
             return unsupported(format!("K={}, N={}: {issue}", spec.k, spec.n));
         }
         let (k, n) = (spec.k, spec.n);
@@ -1117,7 +1131,7 @@ mod tests {
     /// layer on PE0 alone, and a last load that starts earlier.
     #[test]
     fn scale_loads_match_their_tiles() {
-        use crate::m1a_check::{Regions, check};
+        use crate::m1a_check::{Regions, check, unverified};
         let shapes = [(192, 20000), (14400, 4224), (1024, 8256), (1024, 8192), (4096, 4256)];
         // two loads in a row start earlier
         let twice = (2112..=3072).step_by(64).flat_map(|k| (2..=5).map(move |j| (k, 4096 * j + 32)));
@@ -1139,12 +1153,39 @@ mod tests {
                 channel1 += p.pe1[t];
             }
             let r = Regions { weight: p.weight_bytes() as u64, input: p.input_bytes() as u64, output: p.output_arena_bytes() as u64 };
-            assert_eq!(check(&commands(&p, 1.0, 0.0), &r), Vec::<String>::new(), "{k}x{n}");
+            let cmds = commands(&p, 1.0, 0.0);
+            let issues = [check(&cmds, &r), unverified(&cmds)].concat();
+            assert_eq!(issues.is_empty(), p.check_supported().is_ok(), "{k}x{n}: {issues:?}");
+        }
+    }
+
+    /// The offsets that DX-COM's compiles showed, for a last tile and for a wide one. No layer is compiled
+    /// with them until a card run confirms them.
+    #[test]
+    fn a_tile_with_scale_loads_of_its_own_keeps_the_offsets_of_dx_com() {
+        for (k, n, tile, load) in [(1024, 10000, 13, [863, 275, 1488]), (64, 4160, 0, [2052, 2052, 2312])] {
+            let p = plan(LinearSpec { k, n, flat_input: false }).unwrap();
+            let cmds = commands(&p, 1.0, 0.0);
+            let c = cmds.iter().filter(|c| c.get(0) == CLS_LINEAR).nth(tile).unwrap();
+            assert_eq!([c.get(146), c.get(147) - SCALE_BASES[0], c.get(148)], load, "{k}x{n}");
+            assert_eq!(c.get(149), c.get(147) + BIAS_OFFSET);
+            assert!(p.check_supported().is_err());
         }
     }
 
     #[test]
-    fn compile_refuses_partial_groups_that_it_cannot_load() {
+    fn weights_of_a_refused_layer_can_still_be_read() {
+        let (k, n) = (6144, 144);
+        let spec = LinearSpec { k, n, flat_input: false };
+        let q: Vec<i8> = (0..k * n).map(|i| (i % 251) as i8).collect();
+        let (s, b): (Vec<f32>, Vec<f32>) = (0..n).map(|i| (i as f32, -(i as f32))).unzip();
+        let p = plan(spec).unwrap();
+        assert!(p.check_supported().is_err());
+        assert!(M1a.unpack_linear(spec, &pack_weights(&p, &q, &s, &b).unwrap()).unwrap() == (q, s, b));
+    }
+
+    #[test]
+    fn compile_refuses_layers_without_a_known_form() {
         let refused = |k: usize, n: usize| {
             let data = LinearData { q: &vec![1; k * n], scale: &vec![1.0; n], bias: &vec![0.0; n], inv: 1.0, off: 0.0 };
             M1a.compile_linear(LinearSpec { k, n, flat_input: false }, &data).unwrap_err().to_string()
@@ -1152,6 +1193,16 @@ mod tests {
         // the last tile has nothing for PE1, or PE1 has nothing at all
         assert!(refused(6144, 144).contains("no outputs for PE1"));
         assert!(refused(14400, 80).contains("no outputs for PE1"));
+        // a last tile, or every tile, with scale loads of its own
+        assert!(refused(1024, 10000).contains("tile 13 needs scale loads of its own"));
+        assert!(refused(64, 4160).contains("tile 0 needs scale loads of its own"));
+        // the way out that the message names, for every K that can run into this
+        for k in [8, 16, 32, 48].into_iter().chain((64..=7168).step_by(64)) {
+            for n in (16..=2 * SCALE_CHANNELS_PER_PE).step_by(16) {
+                let p = plan(LinearSpec { k, n, flat_input: false }).unwrap();
+                assert!((0..p.tiles()).all(|t| !split_load(&p, t)), "{k}x{n}");
+            }
+        }
         // the last scale load would have to start 48 channels earlier, but positions count in 32
         assert!(refused(3072, 4176).contains("units past the layer's"));
     }

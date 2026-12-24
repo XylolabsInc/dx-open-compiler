@@ -678,7 +678,8 @@ impl Words<'_> {
         self.ensure(word, units > 0 && count * units * 16 <= PREFIX_CHANNELS, "scale/bias load exceeds scale memory")?;
         let mem = usize::from(word == 150);
         let base = SCALE_BASES[mem] as usize;
-        self.expect(word + 3, base)?;
+        let limit = "dxcc-sim only runs scale loads to the start of a scale memory (a limit of the simulator)";
+        self.ensure(word + 3, self.u(word + 3) == base, limit)?;
         self.expect(word + 5, if biased { base + BIAS_OFFSET as usize } else { 0 })?;
         self.ensure(word + 4, biased || self.raw(word + 4) == 0, "bias address without a bias load")?;
         let (scale, bias) = (self.units(word + 2)?, self.units(word + 4)?);

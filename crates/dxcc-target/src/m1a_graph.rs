@@ -1576,7 +1576,8 @@ impl GraphBuilder {
         let output_bytes = self.top as usize * m1a::UNIT;
         let regions =
             crate::m1a_check::Regions { weight: self.weight.len() as u64, input: input_bytes as u64, output: output_bytes as u64 };
-        let issues = crate::m1a_check::check(&self.cmds, &regions);
+        let mut issues = crate::m1a_check::check(&self.cmds, &regions);
+        issues.extend(crate::m1a_check::unverified(&self.cmds));
         if !issues.is_empty() {
             return Err(TargetError::Invalid(issues.join("\n")));
         }
@@ -3656,7 +3657,7 @@ mod tests {
 
     #[test]
     fn k_split_uses_two_scratch_rows_and_bank_sized_adds() {
-        let (k, n, pixels) = (256, 16448, 2);
+        let (k, n, pixels) = (1024, 16448, 2);
         for chunks in 2..=4 {
             let mut g = GraphBuilder::new(pixels * n);
             let x = g.alloc_i8(pixels * k).unwrap();
