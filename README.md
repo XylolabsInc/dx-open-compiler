@@ -25,11 +25,11 @@ and builds `.dxpack` bundles for [dx-open-runtime](https://github.com/XylolabsIn
 
 ## Quickstart with agents
 
-```sh
-claude "Set up https://github.com/XylolabsInc/dx-open-compiler by following its docs/agent-quickstart.md"
-```
+Give your coding agent this prompt:
 
-Codex and other coding agents take the same text.
+```text
+Set up https://github.com/XylolabsInc/dx-open-compiler by following its docs/agent-quickstart.md
+```
 
 ## Slowstart for humans
 
