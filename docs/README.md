@@ -1,20 +1,24 @@
 <!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# Compiler engineering docs
+# Compiler docs
 
-Start with [Architecture](architecture.md) and read [Validation](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/validation.md) before sending a new graph to DX-M1.
+Read [Validation](validation.md) before you send a new graph to a DX-M1.
 
-| Topic | What it covers |
+| Topic | Content |
 | --- | --- |
-| [DXNN format](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/dxnn-format.md) | File layout, graph metadata, compatibility profiles, bundles |
-| [Simulator](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/simulator.md) | Host command execution, accuracy, approximate latency |
-| [Command stream](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/command-stream.md) | Command fields, tiling, memory, reference diffs |
-| [CNN lowering](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/cnn-lowering.md) | Operator patterns, SRAM scheduling, YOLO11n graph cut |
-| [LLM graphs](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/llm-graphs.md) | Decode, prefill, FFN slices, host contracts |
-| [Quantization and calibration](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/quantization-and-calibration.md) | Activation grids, weight preparation, accuracy limits |
-| [Results](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/results.md) | Sizes, throughput, accuracy, measurement conditions |
-| [Glossary](glossary.md) | Terms in code and measurements |
-| [DX-M1 wiki](https://github.com/XylolabsInc/dx-open-suite/blob/main/docs/wiki/README.md) | The chip: cores, memory, number formats, clocks, performance limits |
+| [Agent quickstart](agent-quickstart.md) | Installation and smoke test |
+| [Architecture](architecture.md) | Commands, crates, how to extend a lowering |
+| [CNN lowering](cnn-lowering.md) | Supported operators, RGB input, YOLO11n |
+| [LLM graphs](llm-graphs.md) | Decode, prefill and fused graphs |
+| [Quantization and calibration](quantization-and-calibration.md) | Quantizers, weight widths, input ranges |
+| [Validation](validation.md) | Checks on the host, first run on the card |
+| [Simulator](simulator.md) | Run compiled graphs on the host |
+| [FORMAT.md](../FORMAT.md) | File format and command fields |
+| [FORMAT_EXT.md](../FORMAT_EXT.md) | `xylo_ext` and `.dxpack` |
+| [DXNN files from dxcc](dxnn-format.md) | Version strings, header size |
+| [Command streams](command-stream.md) | Read and compare them |
+| [Benchmarks](../BENCHMARKS.md), [vision results](results.md) | Speed and accuracy |
+| [Glossary](glossary.md) | Terms |
 
-Word-level format and command-stream specification: [FORMAT.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md) and [FORMAT_EXT.md](../FORMAT_EXT.md). Benchmarks: [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md). Sibling repos: [dx-open-suite](https://github.com/XylolabsInc/dx-open-suite), [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime), [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver).
+Related: [dx-open-suite](https://github.com/XylolabsInc/dx-open-suite) with the [DX-M1 wiki](https://github.com/XylolabsInc/dx-open-suite/blob/main/docs/wiki/README.md), [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime), [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver).

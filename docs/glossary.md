@@ -5,21 +5,17 @@
 
 | Term | Meaning |
 | --- | --- |
-| Activation grid | Mapping from real values to integer codes via step and zero point |
-| DX-COM | DEEPX model compiler ([DEEPX DX-AllSuite](https://github.com/DEEPX-AI/dx-all-suite)) |
-| DX-RT | DEEPX runtime ([DEEPX DX-RT](https://github.com/DEEPX-AI/dx_rt)) |
-| DXNN | Container for graph metadata, commands, and weights |
-| `rmap` / `rmap_info` | NPU command stream and region/tensor metadata |
-| PE | Processing element (2 PE slots per NPU core) |
-| FP24 | Measured rounding rule with 15 stored mantissa bits |
-| Pass / tile | Row/pixel or channel split fitting SRAM |
-| Prefix | Weight-section block of per-output-channel scale and bias |
-| W7, W6, W5, W4, W2 | Signed packed weights (7, 6, 5, 4, 2 bits); activations stay INT8 |
-| Two-plane input | Quantized activation + scaled quantization residual sharing weights |
-| FFN / LM head | Per-layer feed-forward block and final vocabulary projection |
-| Prefill / decode | Batched prompt pass vs single-token autoregressive decode |
-| ShortConv | LFM3 causal depthwise conv mixer (host retains recent gated input rows) |
-| Twin | Command matching reference form under [twin_check mask](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/command-stream.md) |
-| Hold | Exclusive device reservation for a run |
-
-See [architecture.md](architecture.md), [FORMAT.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md), and [llm-graphs.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/llm-graphs.md).
+| DX-COM | DEEPX's model compiler ([DX-AllSuite](https://github.com/DEEPX-AI/dx-all-suite)) |
+| DX-RT | DEEPX's runtime ([dx_rt](https://github.com/DEEPX-AI/dx_rt)) |
+| DXNN | File with graph metadata, commands and weights |
+| `rmap`, `rmap_info` | Commands of a graph; its memory regions and tensors |
+| PE | Processing element; a command has a block for each of two |
+| FP24 | Floating-point format with 15 mantissa bits |
+| Tile, pass | Part of the output channels, part of the rows |
+| Group | 64 output channels, the unit of the weight layout |
+| Prefix | Scales and biases at the start of the weight section |
+| W7, W6, W5, W4, W2 | Signed weights of that many bits, with INT8 activations |
+| Two-plane input | An INT8 input plus its scaled quantization error, both multiplied with the same weights |
+| Down projection | Second linear layer of a feed-forward block |
+| ShortConv | LFM3's causal depthwise convolution block |
+| Twin | Command with the same form in a reference file ([twin_check](command-stream.md#compare-with-dx-com-output)) |

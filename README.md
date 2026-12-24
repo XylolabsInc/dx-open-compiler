@@ -53,7 +53,7 @@ sample 3: cos(sim, fp32) 0.999982 rel_rms 6.655e-3
 
 The cosine (`cos(sim, fp32)`) is 1 when the compiled model gives the same output as the float one, and `rel_rms` is the relative error. `linear.dxnn` is ready for the card; [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) runs it there.
 
-On macOS, or to build it yourself, install Rust 1.98 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/README.md](docs/README.md) explains the pipeline.
+On macOS, or to build it yourself, install Rust 1.98 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/architecture.md](docs/architecture.md) explains the pipeline.
 
 ## Compile and check a model
 
@@ -96,14 +96,14 @@ main ones:
 
 LLM packs come from the scripts in `tools/llm/`: `qwen3_plus.py build
 --bits-map` sets per-group weight widths and `bits_search.py` picks them for a
-size budget ([quantization guide](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/quantization-and-calibration.md)).
+size budget ([quantization guide](docs/quantization-and-calibration.md#mixed-widths-and-importance-matrices)).
 Multi-input CNNs take extra calibration arrays through repeated
-`--calib-extra` ([CNN lowering](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/cnn-lowering.md)).
+`--calib-extra` ([CNN lowering](docs/cnn-lowering.md)).
 
 Qwen3-0.6B compiled with `dxcc` decoded
 [46.43 tokens per second](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#open-compiler-dxcc-int8-llm-and-vlm-scoreboard-17-models-dxm1-open-322)
 on a DX-M1 with INT8 weights, a 128-token prompt and 128 greedy tokens.
-[BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) has the other models.
+[BENCHMARKS.md](BENCHMARKS.md) has the other models.
 
 ## Compared with DX-COM
 
@@ -122,14 +122,13 @@ DX-COM is DEEPX's own compiler. The LLM rows use graphs from DX-COM 2.5.1; the v
 | LFM3-1.7B whole pack, WikiText-2 KL to FP32 (lower is better) | 0.0480 | **0.0268** |
 | LFM3-1.7B whole pack, chat KL to FP32 (lower is better) | **0.0236** | 0.0655 |
 
-The frame rates compare whole stacks: DEEPX's files on its DX-RT runtime against `dxcc` files on dx-open-runtime. ImageNet top-1 is over 5,000 images. The decode row uses dx-open-runtime for both. Its `dxcc` build fuses the feed-forward and ShortConv blocks and keeps DX-COM's attention and LM head graphs. Whole packs compiled with `dxcc` decode at the same speed as DX-COM's. In the prefill row, `dxcc` runs the block as one graph with two input planes, which doubles the multiplies but moves 1.5 MB per call instead of 13.25 MB. DX-COM's time is for two separate graphs and leaves out the transfers and the host work between them. The whole `dxcc` packs were calibrated on WikiText, and DX-COM's LFM3 pack on chat text. [BENCHMARKS.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md) has the conditions, the fused builds' KL and the [layer coverage](https://github.com/XylolabsInc/dx-open-compiler/blob/main/BENCHMARKS.md); [docs/results.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/results.md) has the vision runs.
+The frame rates compare DEEPX's files on its DX-RT runtime with `dxcc` files on dx-open-runtime. Top-1 is over 5,000 ImageNet images. The decode row uses dx-open-runtime for both; its `dxcc` build fuses the feed-forward and ShortConv blocks and keeps DX-COM's attention and LM head graphs. Unfused packs decode at the same speed as DX-COM's. The prefill row compares one `dxcc` graph that moves 1.5 MB per call with two DX-COM graphs that move 13.25 MB; the times leave out these transfers and the host work between the two graphs. The `dxcc` packs are calibrated on WikiText and DX-COM's LFM3 pack on chat text. [BENCHMARKS.md](BENCHMARKS.md) has the conditions, the fused builds' KL and the [layer coverage](BENCHMARKS.md#coverage-vs-dx-com-251), and [docs/results.md](docs/results.md) the vision runs.
 
 ## Documentation
 
-[docs/README.md](docs/README.md) covers the compiler pipeline, the DXNN format,
-the simulator, CNN and LLM lowering, quantization and validation.
-[FORMAT.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md) and [FORMAT_EXT.md](FORMAT_EXT.md) specify the file
-format and command stream word by word.
+[docs/README.md](docs/README.md) lists all pages. [FORMAT.md](FORMAT.md) and
+[FORMAT_EXT.md](FORMAT_EXT.md) describe the files and commands that `dxcc`
+writes.
 
 ## License
 

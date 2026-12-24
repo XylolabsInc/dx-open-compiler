@@ -1,38 +1,33 @@
 <!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# DXNN v9 `xylo_ext` and `.dxpack` (`DXPK` v1) format extensions
+# `xylo_ext` and `.dxpack` (`DXPK` v1)
 
-Backward-compatible extensions emitted by `dxcc-pack` / `dxcc` and consumed by `dx-pack` / `dx_open_pack` (base DXNN v9 layout in [FORMAT.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md)):
-
-1. `xylo_ext`: optional JSON section inside standard `.dxnn` v9 files.
-2. `.dxpack` (`DXPK` v1): 4 KiB-aligned, zero-copy `mmap`-ready multi-graph bundle with shared weight deduplication, aligned host tensors, and declarative `ArchSpec`.
+`dxcc` and `dxcc-pack` write two additions to the [DXNN v9 layout](FORMAT.md), and `dx-pack` in dx-open-runtime reads them: `xylo_ext`, an optional JSON section in a `.dxnn` file, and `.dxpack` (`DXPK` v1), a bundle of several graphs with shared weights and host tensors.
 
 ## 1. `.dxnn` v9 `xylo_ext` optional section
 
 ### 1.1 Container placement and backward compatibility
 
-Stored as a standard DXNN v9 `"str"` section under `header.data.xylo_ext`:
+A DXNN v9 `"str"` section with UTF-8 JSON:
 
 ```json
 "xylo_ext": {"type": "str", "offset": 123456, "size": 512}
 ```
 
-Payload holds UTF-8 JSON alongside `graph_info`, `compile_config`, `rmap`, `weight`, and `rmap_info`. Attaching updates `payload_offset`, `payload_size`, 32-byte prelude header length, and IEEE CRC-32:
-
-- `dxnn::parse` ignores unknown keys under `header.data` (`header.data.xylo_ext` uses plain ASCII keys `type`, `offset`, `size`); stock DX-RT compatibility on files containing `xylo_ext` is untested.
-- `strip_xylo_ext` restores the original `.dxnn` byte for byte.
-- Readers also accept an inline JSON object at `header.data.xylo_ext` when not a 3-key descriptor.
+- `dxnn::parse` in dx-open-runtime ignores unknown keys under `header.data`. Whether DEEPX's DX-RT loads such files is untested.
+- `strip_xylo_ext` restores the original file byte for byte.
+- Readers also accept the JSON object itself at `header.data.xylo_ext`.
 
 ### 1.2 Top-level `XyloExt` JSON schema
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `version` | `u32` | Schema version (`1`) |
-| `quant` | `QuantExt` (optional) | Mixed-bitwidth, two-plane residual, outlier channel, and group quant metadata |
-| `io_hints` | `IoHints` (optional) | Declarative RGB norm/letterbox, YOLO decode/NMS, Softmax/TopK, audio Mel/STFT hints |
-| `hybrid_dag` | `HybridDag` (optional) | Multi-cut CPU/NPU DAG joining NPU subgraphs (`npu_0..k`) with host ops |
-| `exec_chain` | `ExecChainSpec` (optional) | Declarative LPDDR5 inter-graph alias and schedule metadata targeting `dxm1-open 3.2.2` ABI 4 (planners emit plans only; see section 1.6 for driver and runtime execution limits) |
+| `quant` | `QuantExt` (optional) | Weight widths, two-plane inputs, outlier channels, groups |
+| `io_hints` | `IoHints` (optional) | RGB normalization and letterbox, YOLO decoding, softmax and top-k, mel spectrogram |
+| `hybrid_dag` | `HybridDag` (optional) | NPU graphs (`npu_0..k`) joined with host operations |
+| `exec_chain` | `ExecChainSpec` (optional) | Order of the graphs and buffers they share ([1.6](#16-exec_chain-execchainspec)) |
 
 ### 1.3 `quant` (`QuantExt`)
 
@@ -47,7 +42,7 @@ Payload holds UTF-8 JSON alongside `graph_info`, `compile_config`, `rmap`, `weig
 | `imatrix` | `ImatrixRef` (optional) | Importance matrix the quantizer used: `sha256` (64 lowercase hex digits of the file), `format` (`gguf` or `dat`), `datasets`, `chunk_count`, `chunk_size`, `entries` (llama.cpp tensor names read for this graph) |
 | `calibration` | `string` (optional) | Calibration data behind the activation ranges and Hessians |
 
-All three are omitted when absent, so a section written before they existed reads and writes back byte for byte; the schema version stays `1`. `dxcc compile --plus` writes a quant section when given `--bits`, `--importance` or `--quant-meta`: `default_bits` and one block named after the graph file carry the width, `method` the `--plus` quantizer, and `imatrix` and `calibration` come from the `--quant-meta` JSON. Without those options the compiler writes no `xylo_ext`.
+`method`, `imatrix` and `calibration` are left out when absent. `dxcc compile --plus` writes a quant section when given `--bits`, `--importance` or `--quant-meta`: `default_bits` and one block named after the graph file carry the width, `method` the quantizer, and `imatrix` and `calibration` come from the `--quant-meta` JSON. Without those options there is no `xylo_ext`.
 
 A pack built by `tools/llm/qwen3_plus.py build --bits-map` or `--imatrix` also holds `pack/quant.json`:
 
@@ -57,9 +52,9 @@ A pack built by `tools/llm/qwen3_plus.py build --bits-map` or `--imatrix` also h
  "imatrix": {"sha256": "...", "format": "gguf", "datasets": ["calibration.txt"], "chunk_count": 256, "chunk_size": 512}}
 ```
 
-`bits` names every projection group; a group maps to `<name>.dxnn` or to its shards `<name>00.dxnn`, `<name>01.dxnn`, ... (the LM head is `head00.dxnn` onwards). dx-open-runtime compares each named graph's weight fetches (width field, FORMAT.md section 3a) with this table and with the graph's own quant section before it loads the pack.
+`bits` names every projection group; a group maps to `<name>.dxnn` or to its shards `<name>00.dxnn`, `<name>01.dxnn`, ... (the LM head is `head00.dxnn` onwards). Before it loads the pack, dx-open-runtime compares this table with the [widths in the commands](FORMAT.md#3a-packed-weights) and with each graph's quant section.
 
-A pack built with `--rotate-down search` carries `version` 3. Its `bits` table also lists the W2 rotation graphs, and a `down_rotation` record gives their widths, the input conversion, and the block size and graphs of each layer. Only a runtime with the down rotation loads it; see [quantization and calibration](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/quantization-and-calibration.md).
+A pack built with `--rotate-down search` carries `version` 3. Its `bits` table also lists the W2 rotation graphs, and a `down_rotation` record gives their widths, the input conversion, and the block size and graphs of each layer. Only a runtime with the [down rotation](docs/quantization-and-calibration.md#rotations) loads it.
 
 ### 1.4 `io_hints` (`IoHints`)
 
@@ -70,7 +65,7 @@ A pack built with `--rotate-down search` carries `version` 3. Its `bits` table a
 
 ### 1.5 `hybrid_dag` (`HybridDag`)
 
-Topological DAG (`inputs: DagTensorSpec[]`, `outputs: DagTensorSpec[]`, `nodes: DagNode[]` with `id`, `op`, `inputs`, `outputs`):
+`inputs: DagTensorSpec[]`, `outputs: DagTensorSpec[]` and `nodes: DagNode[]` in topological order, each with `id`, `op`, `inputs`, `outputs`:
 
 | Op | Parameters |
 | --- | --- |
@@ -91,14 +86,14 @@ Topological DAG (`inputs: DagTensorSpec[]`, `outputs: DagTensorSpec[]`, `nodes: 
 
 ### 1.6 `exec_chain` (`ExecChainSpec`)
 
-Declarative schedule schema targeting `dxm1-open 3.2.2` ABI 4 (`FAST_CAPS_V2`, `EXEC_CHAIN`, `EXEC_SUBMIT`, `EXEC_WAIT`). Current `dx-pack` planners only compute plans from this metadata and do not drive multi-core async pipelines on hardware. In `dxm1-open 3.2.2`, `EXEC_CHAIN` runs 2 to 8 single-graph plans synchronously and requires matching LPDDR5 offset, byte count, and tensor layout between producer and consumer rather than arbitrary buffer aliases (`dx-open-driver` `driver/README.md`, `dx-open-runtime` `docs/architecture.md`):
+A schedule for the calls of `dxm1-open 3.2.2` (ABI 4). `dx-pack` only plans with it and runs nothing from it yet. In that driver `EXEC_CHAIN` runs 2 to 8 single-graph plans one after another, and an output and the input it feeds need the same offset, size and layout.
 
 - `abi_version` (default `4`), `max_chain` (default `8`).
 - `steps`: ordered `ChainStep[]` (`step_id`, `graph_name`, `schedule`: `SingleCore` | `ThreeCoreBatch { batch_group }` | `AsyncOverlap { pipeline_stage }`, `skip_in`, `skip_out`, optional `spin_us`).
-- `aliases`: declarative `BufferAlias[]` describing `(src_step, src_output_offset)` to `(dst_step, dst_input_offset)` for `byte_len` LPDDR5 bytes (`zero_copy: true`).
-- `async_pipeline`: optional declarative `{ stages, num_cores, use_exec_submit, use_exec_chain }`.
+- `aliases`: `BufferAlias[]` from `(src_step, src_output_offset)` to `(dst_step, dst_input_offset)` for `byte_len` bytes (`zero_copy: true`).
+- `async_pipeline`: optional `{ stages, num_cores, use_exec_submit, use_exec_chain }`.
 
-## 2. Unified `.dxpack` (`DXPK` v1) container format
+## 2. `.dxpack` (`DXPK` v1) container format
 
 ### 2.1 File layout
 
@@ -110,8 +105,6 @@ Declarative schedule schema targeting `dxm1-open 3.2.2` ABI 4 (`FAST_CAPS_V2`, `
 [zero pad to 4096 boundary]
 [payload_offset .. total_size) Payload sections (each starts on a 4096-byte boundary)
 ```
-
-Every payload section begins on a 4096-byte boundary (`file_offset % 4096 == 0`) for zero-copy `mmap` reads of weight pools, `rmap` streams, and FP16/BF16 host tensors.
 
 ### 2.2 Fixed 64-byte header
 
@@ -146,27 +139,24 @@ Every payload section begins on a 4096-byte boundary (`file_offset % 4096 == 0`)
 | `40` | `32` | `[u8; 32]` | `sha256` | SHA-256 digest of logical bytes |
 | `72` | `24` | `[u8; 24]` | `reserved` | Zero bytes |
 
-### 2.4 Zero-duplication shared weight pool
+### 2.4 Shared weight pool
 
-Graphs sharing packed weights (`prefill_128`, `prefill_32`, `prefill_8`, `decode_1`, `lm_head`) reference `(pool_id, pool_offset, graph_weight_offset, byte_len)` slices in one `WeightPool`:
+Graphs that use the same packed weights (`prefill_128`, `decode_1`, `lm_head`) refer to slices `(pool_id, pool_offset, graph_weight_offset, byte_len)` of one `WeightPool`. Identical weight sections are stored once (`direct_alias = true`), and sections that overlap in part share 4 KiB chunks. This saves disk space only: `dx_open_pack` still uploads the weights of each graph separately.
 
-1. Whole-blob deduplication: identical SHA-256 blobs share one contiguous slice (`direct_alias = true`) on disk and in `dx-pack`'s weight-pool planner, designed so a shared-pool loader can avoid duplicate LPDDR5 copies and bank swaps on 3.92 GiB DX-M1 modules. Current `dx_open_pack` hardware execution (`DxRtBackend` in `dx-open-runtime` `hybrid.rs`) materializes standalone `.dxnn` files and uploads each graph's weights separately.
-2. Tile/chunk deduplication: partially overlapping graphs share 4 KiB-aligned pool chunks with byte-exact reconstruction.
+### 2.5 Host tensors and `ArchSpec`
 
-### 2.5 Aligned host tensor store and declarative `ArchSpec`
-
-Host tensors (embeddings, norms, RoPE tables, outlier weights, LM-head shards, ShortConv weights, per-group scales), `tokenizer.json`, and `chat_template.jinja` sit in 4 KiB-aligned manifest sections.
+Host tensors (embeddings, norms, RoPE tables, outlier weights, LM-head shards, ShortConv weights, group scales), `tokenizer.json` and `chat_template.jinja` are sections of their own.
 
 `ArchSpec` families: `Llama`, `Qwen2`, `Qwen3`, `Qwen3_5`, `Qwen4`, `Lfm2_5`, `Lfm3`, `Gemma4`, `MiniCpm5`, `Mistral`, `Whisper`, `SenseVoice`, `Vlm`, `OpenPilot`, `Vision`. Fields: `num_layers`, `hidden_size`, `intermediate_size`, `num_attention_heads`, `num_kv_heads`, `head_dim`, `rope_theta`, `rope_scaling`, `norm_eps`, `norm_type`, `activation`, `vocab_size`, `max_position_embeddings`, `tie_embeddings`, `bos_token_id`, `eos_token_ids`, `layer_kinds`, `short_conv_kernel`, `qk_norm`, `sliding_window`, `vision_encoder`, `audio_encoder`.
 
-### 2.6 CLI usage
+### 2.6 Commands
 
 ```sh
 # Attach and inspect xylo_ext inside a standard .dxnn v9 file
 dxcc ext-attach model.dxnn --ext xylo_ext.json -o model_ext.dxnn
 dxcc ext-inspect model_ext.dxnn
 
-# Build a unified .dxpack bundle with shared weight deduplication
+# Build a .dxpack bundle
 dxcc bundle --out model.dxpack --arch arch.json \
   --graph prefill_128=p00_ffn.dxnn --graph decode_1=l00_ffn.dxnn \
   --host-tensor embed=pack/embed.bf16 --tokenizer pack/tokenizer.json --compress lz4
