@@ -484,7 +484,9 @@ fn early_load(cmds: &[Command], i: usize, load: &Area) -> Option<&'static str> {
         return Some("and is invalid");
     }
     let here = operands(c, 85).iter().any(brings);
-    if c.high(99) == 0 && c.high(184) == 0 {
+    // without a kernel, a PE that names banks can read more than images() counts
+    let unsized_pe = |off: usize| c.high(99 + off) == 0;
+    if unsized_pe(0) && unsized_pe(85) || [0, 85].into_iter().any(|off| c.get(120 + off) != NONE4 && unsized_pe(off)) {
         return Some("and doesn't show how much SRAM it uses itself");
     }
     if !here {
@@ -1510,6 +1512,10 @@ mod tests {
         let quantizer = [(0, CLS_INPUT_CONVERT), (1, 0x4040_2000), (13, 0x60_0088), (99, 0), (120, 0x3F04_3F00)];
         let unknown = "and doesn't show how much SRAM it uses itself";
         refused(&[&[&load(1)[..], &quantizer].concat(), &next(0x3F04_0801)], unknown);
+        let half = [(168, 1), (205, 0x3F08_3F05), (210, 1)];
+        refused(&[&[&load(6)[..], &half].concat(), &next(0x3F04_0106)], unknown);
+        let bare = [(99, 0), (120, NONE4)];
+        refused(&[&[&load(6)[..], &bare].concat(), &next(0x3F04_0106)], unknown);
         // a prefetch or the next command itself loads there again
         let again = [&[(0, CLS_PREFETCH)][..], &load(6)].concat();
         refused(&[&load(6), &again, &next(0x3F04_0106)], "and another transfer takes its place");
