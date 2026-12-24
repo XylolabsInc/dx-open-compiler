@@ -708,12 +708,37 @@ fn images(c: &Command) -> Vec<Area> {
     all
 }
 
-/// Scale and bias loads that don't start at the beginning of their memory. Read literally, most of them
-/// also end outside it. DX-COM 2.5.1 wrote them in the compiles that our offsets were fitted to, and no
-/// card run has shown what they do: a reason to warn, not to call the file faulty.
+/// The values of scale memory that the scale load (word 144) of command `i` fills, if it doesn't start at
+/// the beginning and no tile of the layer from there on reads any of them. The DX-M1 takes a tile's
+/// scales from the position in words 107 and 192, wherever a load went: two layers with PE1's scales
+/// loaded elsewhere gave PE1's outputs the scales of PE0 [R].
+fn unread_scales(cmds: &[Command], i: usize) -> Option<std::ops::Range<u64>> {
+    let (c, unit) = (&cmds[i], 16);
+    let seg = u64::from(c.low(144) & 0x3FFF);
+    let first = u64::from(c.get(147).checked_sub(SCALE_BASES[0])?) * unit;
+    let filled = first..first + u64::from(c.get(145) >> 24) / 0x11 * seg * unit;
+    if first == 0 || filled.is_empty() || c.get(147) >= SCALE_BASES[0] + BIAS_OFFSET {
+        return None;
+    }
+    let reads = |t: &Command| {
+        let hit = |off: usize| {
+            let at = u64::from(t.get(107 + off)) * 32;
+            t.get(120 + off) != NONE4 && at < filled.end && filled.start < at + u64::from(t.low(94 + off))
+        };
+        matches!(t.get(0), CLS_LINEAR | CLS_LINEAR_INT8) && (hit(0) || hit(85))
+    };
+    let layer = |t: &&Command| t.high(2) == c.high(2);
+    (!cmds[i..].iter().take_while(layer).any(reads)).then_some(filled)
+}
+
+/// Other scale and bias loads that don't start at the beginning of their memory. We haven't run one on a
+/// card: a reason to warn, not to call the file faulty.
 pub fn unverified(cmds: &[Command]) -> Vec<String> {
     let mut found = Vec::new();
     for (i, c) in cmds.iter().enumerate() {
+        if unread_scales(cmds, i).is_some() {
+            continue; // refused by `check`
+        }
         for (pe, at) in [(0, 144), (1, 150)] {
             // scales and biases (low half), or scales alone
             let (count, seg) = match c.low(at) & 0x3FFF {
@@ -727,7 +752,9 @@ pub fn unverified(cmds: &[Command]) -> Vec<String> {
                 let known = |base: u32| addr == base + offset && units <= SCALE_UNITS;
                 if used && units > 0 && !SCALE_BASES.into_iter().any(known) {
                     let load = format!("{}{what} load {addr:#x}+{units:#x}", if pe == 0 { "" } else { "PE1 " });
-                    found.push(format!("command {i}: {load} doesn't start at the beginning of its memory, a form not verified on a card"));
+                    found.push(format!(
+                        "command {i}: {load} doesn't start at the beginning of its memory, a form that we haven't run on a card"
+                    ));
                 }
             }
         }
@@ -919,6 +946,12 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                     k.fail(format!("PE{pe} {bits}-bit weight fetch of {len:#x} units does not match its {n} x {rows} tile"));
                 }
             }
+        }
+        if let Some(filled) = unread_scales(cmds, i) {
+            let (a, b) = (filled.start, filled.end - 1);
+            k.fail(format!(
+                "scale load fills values {a} to {b} of scale memory, but no tile reads them: some outputs get the scales of others"
+            ));
         }
         // scale and bias loads (PE0 at 144..150, PE1 at 150..156): segments of `seg` 64-byte units, `stride` apart
         for (pe, base) in [144usize, 150].into_iter().enumerate() {
@@ -1627,7 +1660,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scale_load_into_the_middle_of_its_memory_is_a_warning() {
+    fn a_scale_load_that_no_tile_reads_is_refused_and_another_unusual_one_a_warning() {
         let stream = |k: usize, n: usize| {
             let p = crate::m1a::plan(crate::LinearSpec { k, n, flat_input: false }).unwrap();
             let r = Regions { weight: p.weight_bytes() as u64, input: p.input_bytes() as u64, output: p.output_arena_bytes() as u64 };
@@ -1643,14 +1676,27 @@ mod tests {
             for (at, warned) in [(base, 0), (base + 1, 1), (base + 192, 1), (base + 256, 1), (base - 1, 1)] {
                 cmds[i].set(word, at);
                 cmds[i].seal();
-                assert_eq!((unverified(&cmds).len(), check(&cmds, &r).len()), (warned, 0), "word {word} = {at:#x}");
+                // the outputs read values 0 to 1,023, so scales behind them serve nobody
+                let unread = word == 147 && base == SCALE_BASES[0] && at >= base + 64;
+                let found = (unverified(&cmds).len(), check(&cmds, &r).len());
+                assert_eq!(found, if unread { (0, 1) } else { (warned, 0) }, "word {word} = {at:#x}");
             }
             cmds[i].set(word, own);
         }
-        // the form that `Plan::check_supported` refuses: a last tile, and every tile
-        for (k, n) in [(1024, 10000), (1088, 4624), (64, 8192)] {
-            let (cmds, r) = stream(k, n);
-            assert!(unverified(&cmds).len() >= 2 && check(&cmds, &r).is_empty(), "{k}x{n}");
+        // the form that `Plan::check_supported` refuses: a last tile, and every tile. The first two ran on a card
+        for (k, n, values) in
+            [(2048, 4240, "1328 to 1407"), (1088, 4528, "3856 to 4095"), (1024, 10000, "4400 to 4671"), (64, 8192, "65536 to 69631")]
+        {
+            let (mut cmds, r) = stream(k, n);
+            let issues = check(&cmds, &r);
+            assert!(issues.len() == 1 && issues[0].contains(values), "{k}x{n}: {issues:?}");
+            assert!(unverified(&cmds).is_empty());
+            // a tile that reads from the place of the load is only unusual
+            let i = cmds.iter().position(|c| c.get(0) == CLS_LINEAR && c.get(147) > SCALE_BASES[0]).unwrap();
+            let at = (cmds[i].get(147) - SCALE_BASES[0]) / 2;
+            cmds[i].set(192, at);
+            cmds[i].seal();
+            assert_eq!((check(&cmds, &r).len(), unverified(&cmds).len()), (0, 2), "{k}x{n}");
         }
     }
 

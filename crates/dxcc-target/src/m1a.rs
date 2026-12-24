@@ -155,10 +155,10 @@ impl Plan {
             return unsupported(format!("K={k}, N={n}: the last tile has no outputs for PE1, where a partial group belongs"));
         }
         if let Some(t) = (0..=last).find(|&t| split_load(self, t)) {
-            // The offsets of PE1's load follow DX-COM's compiles. Read literally, most loads end outside scale
-            // memory, and no card run or dxcc-sim run has confirmed them.
+            // The offsets of PE1's load were fitted to compiles of DX-COM 2.5.1, and PE1 reads from position 0.
+            // On a DX-M1 two such layers gave PE1's outputs the scales of PE0 [R].
             return unsupported(format!(
-                "K={k}, N={n}: tile {t} needs scale loads of its own, a form not verified on a card; split the outputs into layers of at most 4096"
+                "K={k}, N={n}: tile {t} needs scale loads of its own, and the DX-M1 then gives some outputs the scales of others; split the outputs into layers of at most 4096"
             ));
         }
         Ok(())
@@ -1159,8 +1159,8 @@ mod tests {
         }
     }
 
-    /// The offsets that DX-COM's compiles showed, for a last tile and for a wide one. No layer is compiled
-    /// with them until a card run confirms them.
+    /// The offsets that compiles of DX-COM 2.5.1 showed, for a last tile and for a wide one. No layer is
+    /// compiled with them: the card gives wrong outputs.
     #[test]
     fn a_tile_with_scale_loads_of_its_own_keeps_the_offsets_of_dx_com() {
         for (k, n, tile, load) in [(1024, 10000, 13, [863, 275, 1488]), (64, 4160, 0, [2052, 2052, 2312])] {

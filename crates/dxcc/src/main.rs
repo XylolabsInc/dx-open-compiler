@@ -527,8 +527,8 @@ enum Cmd {
         report: Option<PathBuf>,
     },
     /// Check command streams before they run on a device: checksums, SRAM bank words, processing
-    /// element blocks and DMA ranges against the memory regions (exit status 1 on any problem). Forms not
-    /// verified on a card get a warning
+    /// element blocks and DMA ranges against the memory regions (exit status 1 on any problem). Loads
+    /// that we haven't run on a card get a warning
     Validate { files: Vec<PathBuf> },
     /// Compare against a directory of reference compiles (see tools/oracle)
     Refcheck {
