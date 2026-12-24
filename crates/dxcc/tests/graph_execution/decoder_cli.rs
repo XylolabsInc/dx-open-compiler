@@ -135,9 +135,6 @@ fn prefill_rows(t: &Files, file: &str, x: &[f32], k: usize) -> Vec<f32> {
 
 #[test]
 fn prefill_linear_matches_the_decode_graph_per_row() {
-    use dxcc_emit::{LinearLayer, Profile, emit_linear};
-    use dxcc_target::m1a::M1a;
-    use dxcc_target::{LinearData, LinearSpec};
     let t = Files::new("prefill-linear");
     let (k, n, rows) = (2560, 2048, 16);
     // Small codes, so that the same matrix also fits 4 bits.
@@ -146,23 +143,7 @@ fn prefill_linear_matches_the_decode_graph_per_row() {
     let (s, b): (Vec<f32>, Vec<f32>) = (0..n).map(|i| (1. / (64 + i % 7) as f32, i as f32 / 512. - 2.)).unzip();
     t.vector("s", &s);
     t.vector("b", &b);
-    let (inv, off) = (100., -3.);
-    let layer = LinearLayer {
-        spec: LinearSpec { k, n, flat_input: true },
-        input_name: "x".into(),
-        output_name: "y".into(),
-        input_shape: vec![1, k],
-        output_shape: vec![1, n],
-        op_type: "Gemm".into(),
-        node_name: "linear".into(),
-        node_inputs: vec!["x".into()],
-        attrs: Default::default(),
-        calib_num: 0,
-        calib_method: "minmax".into(),
-    };
-    let q: Vec<i8> = (0..n).flat_map(|i| (0..k).map(move |j| weight(i, j))).collect();
-    let data = LinearData { q: &q, scale: &s, bias: &b, inv, off };
-    emit_linear(&M1a, &layer, &data, &Profile::own()).unwrap().write(t.0.join("decode.raw.dxnn")).unwrap();
+    t.cli(&["linear", ".", "--inv", "100", "--off", "-3", "-o", "decode.raw.dxnn"], true);
     t.cli(&["prefill-linear", ".", "--rows", "16", "--inv", "100", "--off", "-3", "-o", "prompt.raw.dxnn"], true);
     let x = signal(k * rows);
     for bits in ["8", "6", "4"] {
@@ -181,6 +162,20 @@ fn prefill_linear_matches_the_decode_graph_per_row() {
             assert!(want.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits()), "W{bits}, row {r}");
         }
     }
+}
+
+#[test]
+fn linear_refuses_shapes_it_cannot_encode() {
+    let t = Files::new("linear-shape");
+    t.matrix("", 65536, 64, |_, _| {});
+    t.cli(&["linear", ".", "--inv", "1", "-o", "wide.dxnn"], false);
+    // Its scale loads would run past the scales.
+    t.matrix("", 4224, 14400, |_, _| {});
+    t.cli(&["linear", ".", "--inv", "1", "-o", "deep.dxnn"], false);
+    t.matrix("", 100, 192, |i, row| row[i] = 1);
+    t.cli(&["linear", ".", "--inv", "0", "-o", "bad.dxnn"], false);
+    t.cli(&["linear", ".", "--inv", "16", "-o", "ok.dxnn"], true);
+    t.cli(&["validate", "ok.dxnn"], true);
 }
 
 #[test]

@@ -199,6 +199,23 @@ enum Cmd {
         #[arg(long)]
         two_plane: bool,
     },
+    /// Build the decode graph of one quantized linear layer from its tensors
+    Linear {
+        /// Directory with q.npy (INT8 [N, K]), s.npy and optional b.npy (FP32 [N])
+        dir: PathBuf,
+        /// The device stores the input as x * inv + off, computed in FP24, rounded (ties to even) and clamped to INT8
+        #[arg(long, allow_hyphen_values = true)]
+        inv: f32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        off: f32,
+        /// Node name in the file's metadata
+        #[arg(long, default_value = "linear")]
+        name: String,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
     /// Build a prefill graph of one quantized linear layer, with the weight tiles of the layer's placed decode graph
     PrefillLinear {
         /// Directory with q.npy (INT8 [N, K]), s.npy and optional b.npy (FP32 [N])
@@ -1105,6 +1122,12 @@ fn main() -> Result<()> {
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
+        Cmd::Linear { dir, inv, off, name, output, profile } => {
+            let mut d = graphs::linear(&dir, name, inv, off, &profile)?;
+            let issues = validate(&d)?;
+            anyhow::ensure!(issues.is_empty(), "this layer shape is not supported: {}", issues.join("; "));
+            d.write(&output)?;
+        }
         Cmd::PrefillLinear { dir, rows, inv, off, two_plane, output, profile } => {
             let g = graphs::prefill_linear(&dir, rows, inv, off, two_plane)?;
             graphs::write_decoder("prefill_linear", g, &output, &profile)?;

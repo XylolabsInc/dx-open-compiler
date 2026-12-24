@@ -5,12 +5,14 @@
 use super::LayerArgs;
 use anyhow::{Context, Result, bail, ensure};
 use dxcc::npy;
-use dxcc_emit::{KSplit, LayerMeta, Profile};
-use dxcc_target::NpuGraph;
+use dxcc_container::Dxnn;
+use dxcc_emit::{KSplit, LayerMeta, LinearLayer, Profile, emit_linear};
+use dxcc_target::m1a::M1a;
 use dxcc_target::m1a_graph::{
     self, Activation, ChainAttnPost, ChainConvBlock, ChainNextProj, ConvMegaLayer, FfnStage, Gemma4MegaLayer, LfmChain, MegaLayer,
     MegaStage, Projection, Pwl, Pwl32, ShortConv2, ShortConvStage, TwoPlaneFfn,
 };
+use dxcc_target::{LinearData, LinearSpec, NpuGraph};
 use serde_json::Value;
 use std::path::Path;
 
@@ -158,6 +160,29 @@ impl Matrix {
     fn projection(&self, inv: f32, off: f32) -> Projection<'_> {
         Projection { q: &self.q, s: &self.s, b: self.b.as_deref(), inv, off }
     }
+}
+
+/// The decode graph of one quantized linear layer, `[1, K]` to `[1, N]`.
+pub fn linear(dir: &Path, name: String, inv: f32, off: f32, profile: &str) -> Result<Dxnn> {
+    let m = Matrix::read(dir, "")?;
+    ensure!(m.rows <= 65472 && m.cols <= 32768, "N={} (at most 65472) or K={} (at most 32768) is too large", m.rows, m.cols);
+    ensure!(inv.is_finite() && inv > 0.0 && off.is_finite(), "invalid --inv {inv} or --off {off}");
+    let profile = Profile::by_name(profile).with_context(|| format!("unknown profile {profile}"))?;
+    let bias = m.b.unwrap_or_else(|| vec![0.0; m.rows]);
+    let layer = LinearLayer {
+        spec: LinearSpec { k: m.cols, n: m.rows, flat_input: true },
+        input_name: "x".into(),
+        output_name: "y".into(),
+        input_shape: vec![1, m.cols],
+        output_shape: vec![1, m.rows],
+        op_type: "Gemm".into(),
+        node_name: name,
+        node_inputs: vec!["x".into()],
+        attrs: Default::default(),
+        calib_num: 0,
+        calib_method: "minmax".into(),
+    };
+    Ok(emit_linear(&M1a, &layer, &LinearData { q: &m.q, scale: &m.s, bias: &bias, inv, off }, &profile)?)
 }
 
 pub fn prefill_linear(dir: &Path, rows: usize, inv: f32, off: f32, plane_k: Option<f32>) -> Result<NpuGraph> {
