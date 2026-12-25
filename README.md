@@ -58,25 +58,17 @@ On macOS, or to build it yourself, install Rust 1.98 or newer and a C compiler, 
 ## Compile and check a model
 
 `dxcc testgen` writes a random linear layer, a calibration set and four input
-frames, so you can try every step without your own model:
+frames. `compile` takes calibration inputs as float32 `.npy` with samples on
+the first axis; `--weights` picks `minmax` (default), `mse`, `gptq` or
+`gptq-mse`. `validate` exits 1 on any bad checksum, SRAM word or DMA range:
 
 ```sh
-dxcc testgen --k 64 --n 64 -o probe
-cd probe
-dxcc compile model.onnx --calib calib.npy --weights gptq -o linear.dxnn
 dxcc validate linear.dxnn
-dxcc check model.onnx linear.dxnn --input inputs.npy
 ```
 
-`compile` takes calibration inputs as float32 `.npy` with samples on the first
-axis; `--weights` picks `minmax` (default), `mse`, `gptq` or `gptq-mse`.
-`validate` exits 1 on any bad checksum, SRAM word or DMA range. `check` runs
-the file through the host simulator and prints, per sample, cosine similarity
-and relative RMS error against the float model. It sets no pass threshold.
-
-```text
-sample 0: cos(sim, fp32) 0.999978 rel_rms 7.282e-3
-```
+`check` runs the file through the host simulator and prints, per sample, cosine
+similarity and relative RMS error against the float model. It sets no pass
+threshold.
 
 ## Commands
 
