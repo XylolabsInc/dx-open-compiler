@@ -93,8 +93,8 @@ Multi-input CNNs take extra calibration arrays through repeated
 `--calib-extra` ([CNN lowering](docs/cnn-lowering.md)).
 
 Qwen3-0.6B compiled with `dxcc` decoded
-[46.43 tokens per second](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#open-compiler-dxcc-int8-llm-and-vlm-scoreboard-17-models-dxm1-open-322)
-on a DX-M1 with INT8 weights, a 128-token prompt and 128 greedy tokens.
+[46.43 tokens per second](https://github.com/XylolabsInc/npu-benchmarks/blob/main/data/deepx-dx-m1-open-runtime.csv)
+on a DX-M1 with INT8 weights, a 128-token prompt and 128 greedy tokens (2026-12-16, driver 3.2.2).
 [BENCHMARKS.md](BENCHMARKS.md) has the other models.
 
 ## Compared with DX-COM
