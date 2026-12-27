@@ -92,9 +92,7 @@ size budget ([quantization guide](docs/quantization-and-calibration.md#mixed-wid
 Multi-input CNNs take extra calibration arrays through repeated
 `--calib-extra` ([CNN lowering](docs/cnn-lowering.md)).
 
-Qwen3-0.6B compiled with `dxcc` decoded
-[46.43 tokens per second](https://github.com/XylolabsInc/npu-benchmarks/blob/main/data/deepx-dx-m1-open-runtime.csv)
-on a DX-M1 with INT8 weights, a 128-token prompt and 128 greedy tokens (2026-12-16, driver 3.2.2).
+The published Qwen3-0.6B pack decodes at 42.28 tokens per second on the DX-M1 with 128 prompt tokens and 128 greedy output tokens. [Pack benchmark](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX/blob/82890f4ef5c947148af191199a3eae00b3a6a0ba/BENCHMARKS.md#L19)
 [BENCHMARKS.md](BENCHMARKS.md) has the other models.
 
 ## Compared with DX-COM

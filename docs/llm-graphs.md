@@ -80,7 +80,7 @@ dxcc ffn2 DIR --device-split --compact-ops --prefill-seq 16 --two-plane-down -o 
 | `dxcc prefill-linear` | one linear layer over 2 to 128 rows |
 | `dxcc ffn2 --prefill-seq S` | fused feed-forward block over up to 128 rows, or 64 with `--two-plane-down` |
 
-`mega`, `conv-mega`, `lfm-chain` and `shortconv2` ran on the card as part of a complete LFM3-1.7B pack (WikiText-2 KL 0.0315, 22.27 tokens per second). `prefill-linear` is in the published [Llama-3.2-1B](https://huggingface.co/Xylolabs/Llama-3.2-1B-Instruct-DEEPX) and [Llama-3.2-3B](https://huggingface.co/Xylolabs/Llama-3.2-3B-Instruct-DEEPX) packs (`prefill_s16/`). `gemma4-mega` and `ffn2 --prefill-seq` have only run on the host, so compare their first outputs from the card with the simulator.
+The published LFM3-1.7B pack decodes at 24.92 tokens per second on the DX-M1. [Pack benchmark](https://huggingface.co/Xylolabs/LFM3-1.7B-DEEPX/blob/2ccf9fd57de82bd1b1a42d38efbaab23dd2c95d5/BENCHMARKS.md#L34) `prefill-linear` is in the published [Llama-3.2-1B](https://huggingface.co/Xylolabs/Llama-3.2-1B-Instruct-DEEPX) and [Llama-3.2-3B](https://huggingface.co/Xylolabs/Llama-3.2-3B-Instruct-DEEPX) packs (`prefill_s16/`). `gemma4-mega` and `ffn2 --prefill-seq` have only run on the host, so compare their first outputs from the card with the simulator.
 
 `dxcc compile` has `--k-split` (adds groups of `K` inside the graph) and `--prefill-seq S`.
 
