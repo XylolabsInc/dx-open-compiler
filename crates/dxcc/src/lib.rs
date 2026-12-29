@@ -71,24 +71,106 @@ fn published_row_schedule(commands: &[dxcc_command::Command], weight_len: usize,
         return false;
     }
     let layer = linear[0].high(2);
-    if !linear.iter().all(|c| {
+    let whole_rows = linear.iter().all(|c| {
         c.get(0) == CLS_LINEAR
             && c.high(2) == layer
             && c.get(13) == 0x10280
             && [0, 85]
                 .into_iter()
                 .all(|pe| c.get(96 + pe) as usize == rows && c.high(97 + pe) as usize == k && c.high(99 + pe) as usize == k)
-    }) {
-        return false;
-    }
+    });
     // The two PEs may fetch interleaved output tiles. Require the fetches to
     // partition the standard matrix payload after the scale and bias vectors.
     let mut tiles = m1a_pack::tiles(commands);
-    if tiles.len() != 2 * linear.len() || tiles.iter().any(|t| !t.ok || t.bits != Some(8)) {
+    if tiles.iter().any(|t| !t.ok || t.bits != Some(8))
+        || if whole_rows {
+            tiles.len() != 2 * linear.len()
+        } else {
+            !matches!(tiles.as_slice(), [pe0, pe1]
+                if pe0.cmd == 2 && pe1.cmd == 2
+                    && pe0.n == n / 2 && pe1.n == n / 2
+                    && pe0.k == k && pe1.k == k
+                    && pe0.src == 8 * n && pe1.src == 8 * n + pe0.len)
+                || !published_chunked_rows(spill, &commands[2..], spec, rows)
+        }
+    {
         return false;
     }
     tiles.sort_unstable_by_key(|t| t.src);
     tiles.iter().try_fold(8 * n, |end, t| (t.src == end).then(|| end + t.len)) == Some(weight_len)
+}
+
+fn published_chunked_rows(spill: &dxcc_command::Command, commands: &[dxcc_command::Command], spec: LinearSpec, rows: usize) -> bool {
+    use dxcc_target::m1a::{CLS_LINEAR, CLS_STORE};
+    let (k, n) = (spec.k, spec.n);
+    let input_groups = k / 64;
+    let input_base = rows * (n / 16);
+    let input_size = rows * input_groups;
+    if [spill.get(139) as usize, spill.get(140) as usize, spill.get(141) as usize, spill.get(142) as usize]
+        != [0x4001_0000 | input_size, input_size, input_base, input_size]
+    {
+        return false;
+    }
+
+    let layer = commands[0].high(2);
+    let output_pitch = n / 16;
+    let pe_output = output_pitch / 2;
+    let mut covered = 0;
+    let mut stream = commands.iter().peekable();
+    let mut stores_previous = false;
+    while let Some(compute) = stream.next() {
+        let chunk = compute.get(96) as usize;
+        if chunk == 0 || chunk >= rows || chunk > rows - covered {
+            return false;
+        }
+        let last = covered + chunk == rows;
+        let first = covered == 0;
+        let control = u32::from(first) * 0x40 | u32::from(last) * 4 | 1;
+        if compute.get(0) != CLS_LINEAR
+            || compute.high(2) != layer
+            || compute.get(1) != 0x2000_0800
+            || compute.get(13) != 0x10280
+            || [compute.get(134) as usize, compute.get(135) as usize, compute.get(136) as usize, compute.get(137) as usize]
+                != [(0xc000 | input_groups) << 16 | chunk, rows, input_base + covered, chunk]
+            || compute.get(219) != 0
+            || (!stores_previous && (compute.get(139) != 0 || compute.get(224) != 0))
+            || ![0, 85].into_iter().all(|pe| {
+                compute.get(94 + pe) as usize == n << 16 | n / 2
+                    && compute.get(96 + pe) as usize == chunk
+                    && compute.get(97 + pe) as usize == k << 16 | 1
+                    && compute.high(99 + pe) as usize == k
+                    && compute.get(125 + pe) == control
+                    && (first || (130 + pe..134 + pe).all(|word| compute.get(word) == 0))
+            })
+            || (!first && (144..156).any(|word| compute.get(word) != 0))
+        {
+            return false;
+        }
+
+        // A separate store follows the compute on single-buffered streams.
+        // The double-buffered form attaches that store to the next compute.
+        let Some(next) = stream.peek() else { return false };
+        let store = if next.get(0) == CLS_STORE {
+            stores_previous = false;
+            stream.next().unwrap()
+        } else if !last && next.get(0) == CLS_LINEAR {
+            stores_previous = true;
+            next
+        } else {
+            return false;
+        };
+        if store.high(2) != layer
+            || (store.get(0) == CLS_STORE && (store.get(125) != u32::from(last) * 2 || store.get(210) != u32::from(last) * 2))
+            || ![0, 85].into_iter().enumerate().all(|(index, pe)| {
+                [store.get(139 + pe) as usize, store.get(140 + pe) as usize, store.get(141 + pe) as usize, store.get(142 + pe) as usize]
+                    == [(0x4000 | chunk) << 16 | pe_output, output_pitch, covered * output_pitch + index * pe_output, pe_output]
+            })
+        {
+            return false;
+        }
+        covered += chunk;
+    }
+    covered == rows
 }
 
 fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool, allow_published_schedule: bool) -> Result<(DecodedLinear, usize)> {
@@ -564,6 +646,87 @@ mod tests {
         let mut bad = commands;
         bad[3].set_halves(99, (k / 2) as u32, 0x840);
         assert!(!published_row_schedule(&bad, weight_len, spec, rows));
+    }
+
+    #[test]
+    fn published_row_chunks_share_weights_and_cover_each_output_row_once() {
+        use dxcc_command::Command;
+        use dxcc_target::m1a::{CLS_INPUT_CONVERT, CLS_STORE, CLS_STORE_INPUT};
+
+        let (k, n, rows) = (768, 2304, 112);
+        let spec = LinearSpec { k, n, flat_input: false };
+        let weight_len = n * (k + 8);
+        let (pitch, groups) = ((n / 16) as u32, (k / 64) as u32);
+        let mut convert = Command::default();
+        convert.set(0, CLS_INPUT_CONVERT);
+        convert.set(13, 0x600088);
+        convert.set(96, rows as u32);
+        convert.set_halves(97, k as u32, rows as u32);
+        let mut spill = Command::default();
+        spill.set(0, CLS_STORE_INPUT);
+        let blocks = rows as u32 * groups;
+        spill.set(139, 0x4001_0000 | blocks);
+        spill.set(140, blocks);
+        spill.set(141, rows as u32 * pitch);
+        spill.set(142, blocks);
+
+        for double_buffered in [false, true] {
+            let mut commands = vec![convert.clone(), spill.clone()];
+            for (i, (row, chunk)) in [(0, 38), (38, 38), (76, 36)].into_iter().enumerate() {
+                let first = i == 0;
+                let last = i == 2;
+                let mut compute = Command::default();
+                compute.set(0, CLS_LINEAR);
+                compute.set(1, 0x2000_0800);
+                compute.set(13, 0x10280);
+                compute.set(134, (0xc000 | groups) << 16 | chunk);
+                compute.set(135, rows as u32);
+                compute.set(136, rows as u32 * pitch + row);
+                compute.set(137, chunk);
+                for (index, pe) in [0, 85].into_iter().enumerate() {
+                    compute.set_halves(94 + pe, n as u32, (n / 2) as u32);
+                    compute.set(96 + pe, chunk);
+                    compute.set_halves(97 + pe, k as u32, 1);
+                    compute.set_halves(99 + pe, k as u32, 0x840);
+                    compute.set(125 + pe, u32::from(first) * 0x40 | u32::from(last) * 4 | 1);
+                    if first {
+                        let tile_units = ((n / 2) * k / 64) as u32;
+                        compute.set(130 + pe, 0x4001);
+                        compute.set_halves(131 + pe, tile_units, tile_units);
+                        compute.set(132 + pe, (8 * n / 64) as u32 + index as u32 * tile_units);
+                    }
+                }
+                if double_buffered && !first {
+                    let previous_store = commands.pop().unwrap();
+                    for pe in [0, 85] {
+                        for word in 139 + pe..144 + pe {
+                            compute.set(word, previous_store.get(word));
+                        }
+                    }
+                }
+                commands.push(compute);
+                let mut store = Command::default();
+                store.set(0, CLS_STORE);
+                for (index, pe) in [0, 85].into_iter().enumerate() {
+                    store.set(125 + pe, u32::from(last) * 2);
+                    store.set(139 + pe, (0x4000 | chunk) << 16 | pitch / 2);
+                    store.set(140 + pe, pitch);
+                    store.set(141 + pe, row * pitch + index as u32 * pitch / 2);
+                    store.set(142 + pe, pitch / 2);
+                }
+                commands.push(store);
+            }
+            assert!(published_row_schedule(&commands, weight_len, spec, rows));
+            let mut wrong_input = commands.clone();
+            let second_compute = if double_buffered { 3 } else { 4 };
+            wrong_input[second_compute].set(136, rows as u32 * pitch);
+            assert!(!published_row_schedule(&wrong_input, weight_len, spec, rows));
+            let mut wrong_output = commands.clone();
+            wrong_output.last_mut().unwrap().set(226, 0);
+            assert!(!published_row_schedule(&wrong_output, weight_len, spec, rows));
+            commands[second_compute].set(130, 0x4001);
+            assert!(!published_row_schedule(&commands, weight_len, spec, rows));
+        }
     }
 
     #[test]
