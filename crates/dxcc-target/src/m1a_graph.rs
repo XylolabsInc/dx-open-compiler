@@ -1800,8 +1800,10 @@ fn split_input_rows(g: &mut GraphBuilder, width: usize, rows: usize, inv: f32, k
 
 fn finish_prefill(g: GraphBuilder, rows: usize, k: usize, n: usize) -> Result<NpuGraph, TargetError> {
     let mut graph = g.finish()?;
-    graph.input.shape_encoded = vec![1, 1, rows, k];
-    graph.input.transpose = Some("CHANNEL_FIRST_TO_LAST");
+    if graph.input.formatted.is_none() {
+        graph.input.shape_encoded = vec![1, 1, rows, k];
+        graph.input.transpose = Some("CHANNEL_FIRST_TO_LAST");
+    }
     graph.output.shape_encoded = vec![1, 1, rows, n];
     graph.output.transpose = Some("CHANNEL_LAST_TO_FIRST");
     graph.output.name_encoded = "%9";
@@ -1812,27 +1814,52 @@ fn finish_prefill(g: GraphBuilder, rows: usize, k: usize, n: usize) -> Result<Np
 }
 
 /// A standalone projection over host-supplied INT8 rows, without an input conversion.
-pub fn formatted_prefill_projection(k: usize, n: usize, rows: usize, projection: Projection<'_>) -> Result<NpuGraph, TargetError> {
+/// With a low-plane scale, apply the affine to both planes before scaling the low output and adding it to the high output.
+pub fn formatted_prefill_projection(
+    k: usize,
+    n: usize,
+    rows: usize,
+    projection: Projection<'_>,
+    low_scale: Option<f32>,
+) -> Result<NpuGraph, TargetError> {
     if !(2..=128).contains(&rows) || !(2 * LANES..=32768).contains(&n) || !(LANES..=12288).contains(&k) {
         return unsupported(format!("formatted prefill projection K={k}, N={n}, S={rows}"));
     }
+    if low_scale.is_some_and(|s| !s.is_finite() || s <= 0.0 || s > 1.0) {
+        return Err(TargetError::Invalid("formatted low-plane scale must be in (0, 1]".into()));
+    }
     projection.check(k, n, false)?;
+    let planes = if low_scale.is_some() { 2 } else { 1 };
+    let pixels = rows * planes;
     let mut g = GraphBuilder::new(rows * n);
     let x = g.input_blocks(
         k,
-        rows,
+        pixels,
         TensorLayout {
-            shape_encoded: vec![1, 1, rows, k],
+            shape_encoded: vec![1, planes, rows, k],
             align_unit: LANES,
             transpose: Some("CHANNEL_FIRST_TO_LAST"),
-            size: rows * k,
+            size: pixels * k,
             name_encoded: "%arg0",
             region: "INPUT",
             formatted: Some(FORMATTED_SCALE_BIAS),
         },
     )?;
     let bias = plane_bias(projection.b, n, 1, 1.0);
-    g.linear_rows(x, (0, rows), (projection.q, projection.s, &bias), g.output())?;
+    let weights = (projection.q, projection.s, &bias[..]);
+    let out = g.output();
+    if let Some(scale) = low_scale {
+        let lo = g.alloc_f32(rows * n)?;
+        g.linear_rows_split(x, (0, pixels), weights, (out, Some((rows, lo))))?;
+        for (offset, channels) in chunks(rows * n) {
+            let low = lo.slice(offset, channels);
+            let high = out.slice(offset, channels);
+            g.scale(low, scale, low)?;
+            g.binary(Binary::Add, high, low, high)?;
+        }
+    } else {
+        g.linear_rows(x, (0, rows), weights, out)?;
+    }
     finish_prefill(g, rows, k, n)
 }
 

@@ -237,6 +237,9 @@ enum Cmd {
         /// Read prequantized INT8 input blocks from the host, with no on-device conversion
         #[arg(long, conflicts_with_all = ["inv", "off", "two_plane"])]
         formatted_int8: bool,
+        /// Combine two host INT8 planes as high + SCALE * low after applying the affine to each plane
+        #[arg(long, requires = "formatted_int8", value_name = "SCALE")]
+        formatted_low_scale: Option<f32>,
         #[arg(short, long)]
         output: PathBuf,
         #[arg(long, default_value = "own")]
@@ -1141,9 +1144,9 @@ fn main() -> Result<()> {
             anyhow::ensure!(issues.is_empty(), "this layer shape is not supported: {}", issues.join("; "));
             d.write(&output)?;
         }
-        Cmd::PrefillLinear { dir, rows, inv, off, two_plane, formatted_int8, output, profile } => {
+        Cmd::PrefillLinear { dir, rows, inv, off, two_plane, formatted_int8, formatted_low_scale, output, profile } => {
             let g = if formatted_int8 {
-                graphs::formatted_prefill_linear(&dir, rows)?
+                graphs::formatted_prefill_linear(&dir, rows, formatted_low_scale)?
             } else {
                 graphs::prefill_linear(&dir, rows, inv.context("--inv is required for FP32 input")?, off, two_plane)?
             };

@@ -278,6 +278,30 @@ fn formatted_prefill_matches_device_quantization_of_exact_codes() {
 }
 
 #[test]
+fn formatted_prefill_combines_the_host_planes_after_projection() {
+    let t = Files::new("formatted-prefill-two-planes");
+    let (k, n, rows) = (128, 192, 128);
+    t.matrix("", n, k, |i, row| row[i % k] = 1);
+    t.vector("b", &vec![0.5; n]);
+    t.cli(&["prefill-linear", ".", "--rows", "128", "--formatted-int8", "--formatted-low-scale", "0.125", "-o", "codes.dxnn"], true);
+    t.cli(&["validate", "codes.dxnn"], true);
+    let high = |c: usize, r: usize| ((31 * c + r) % 256) as u8 as i8;
+    let low = |c: usize, r: usize| ((c + 29 * r) % 256) as u8 as i8;
+    let input: Vec<_> = (0..k)
+        .flat_map(|c| (0..rows).map(move |r| high(c, r) as u8).chain((0..rows).map(move |r| low(c, r) as u8)))
+        .collect();
+    let graph = dxcc_sim::Graph::read(t.0.join("codes.dxnn")).unwrap();
+    let output = graph.run_bytes(&input, 1).unwrap();
+    assert_eq!(output.len(), n * rows * 4);
+    for (i, bytes) in output.chunks_exact(4).enumerate() {
+        let (c, r) = (i / rows % k, i % rows);
+        let affine = |code: i8| f32::from(code) / 16.0 + 0.5;
+        let expected = affine(high(c, r)) + 0.125 * affine(low(c, r));
+        assert_eq!(f32::from_le_bytes(bytes.try_into().unwrap()).to_bits(), expected.to_bits(), "element {i}");
+    }
+}
+
+#[test]
 fn rmsnorm_cli_accepts_optional_gamma_and_rejects_invalid_inputs() {
     let t = Files::new("rms");
     for d in [896, 1024, 1536, 2048, 3072] {
