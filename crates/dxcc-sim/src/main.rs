@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+use dxcc_container::Dxnn;
 use dxcc_sim::{Graph, InputOrder, golden, latency::Calibration};
 
 #[derive(Parser)]
@@ -18,6 +19,9 @@ use dxcc_sim::{Graph, InputOrder, golden, latency::Calibration};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// The NPU graph to use from a file that holds several (see the `graphs` command)
+    #[arg(long, global = true, value_name = "NAME")]
+    npu_graph: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -110,6 +114,8 @@ enum Command {
         #[arg(long, value_enum)]
         input_order: Option<Order>,
     },
+    /// List the NPU graphs of a file in execution order
+    Graphs { graph: PathBuf },
     /// Describe the decoded command forms and weight widths
     Coverage { graph: PathBuf },
     /// Estimate approximate serial latency per submission
@@ -127,9 +133,24 @@ enum Command {
 fn main() -> Result<()> {
     let args = Cli::parse();
     let path = match &args.command {
-        Command::Run { graph, .. } | Command::Check { graph, .. } | Command::Coverage { graph } | Command::Time { graph, .. } => graph,
+        Command::Run { graph, .. }
+        | Command::Check { graph, .. }
+        | Command::Graphs { graph }
+        | Command::Coverage { graph }
+        | Command::Time { graph, .. } => graph,
     };
-    let mut graph = Graph::read(path).with_context(|| format!("decode {}", path.display()))?;
+    if let Command::Graphs { .. } = args.command {
+        let file = Dxnn::read(path).with_context(|| format!("read {}", path.display()))?;
+        for name in dxcc_sim::npu_graphs(&file)? {
+            println!("{name}");
+        }
+        return Ok(());
+    }
+    let mut graph = match &args.npu_graph {
+        Some(name) => Dxnn::read(path).map_err(Into::into).and_then(|file| Graph::from_dxnn_named(&file, name)),
+        None => Graph::read(path),
+    }
+    .with_context(|| format!("decode {}", path.display()))?;
     match &args.command {
         Command::Run { input, output, frames, input_order: order, weights, weights_offset, .. } => {
             if let Some(file) = weights {
@@ -186,6 +207,7 @@ fn main() -> Result<()> {
             println!("  Host/DMA     {:9.2} µs", t.host_dma_us);
             println!("  Serial total {:9.2} µs", t.serial_us());
         }
+        Command::Graphs { .. } => {}
         Command::Coverage { .. } => {
             let coverage = graph.coverage();
             if graph.outputs().len() > 1 {

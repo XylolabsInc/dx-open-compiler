@@ -20,12 +20,7 @@ fn mirror(cmd: &mut Command, banks: u32) {
 }
 
 fn decode_tensor(cmd: &mut Command, next: Option<&Command>) -> Result<Step> {
-    decode(
-        cmd.low(2) as usize,
-        cmd.seal(),
-        next,
-        Limits { input: 512 * UNIT, input_kind: Kind::F32, padded_rgb_width: None, output: 1024 * UNIT, weights: 4096 * UNIT },
-    )
+    decode_alone(cmd.low(2) as usize, cmd.seal(), next, &Limits::of_one(Kind::F32, 512 * UNIT, None, 1024 * UNIT, 4096 * UNIT))
 }
 
 fn pointwise(rows: u32, channels: u32, outputs: u32, banks: u32) -> Command {
@@ -162,7 +157,7 @@ fn convolution_uses_both_kernel_axes_and_physical_tap_spacing() {
         weights[(taps as usize - 1) * UNIT..].fill(1);
         let mut m = machine();
         m.weights = &weights;
-        m.prefix[0].fill(Some((1.0, 0.0, 0)));
+        m.prefix[0].fill(Some(Coefficient::loaded(1.0, 0.0, 0)));
         let input: Vec<u8> = (0..h * w).flat_map(|p| [(p + 1) as u8; UNIT]).collect();
         m.write_sram(0, &input, Kind::I8);
         m.run(&step_decoded).unwrap();
@@ -183,7 +178,7 @@ fn convolution_uses_both_kernel_axes_and_physical_tap_spacing() {
             let mut narrow = vec![0; taps as usize * 32];
             narrow[0] = 2;
             m.weights = &narrow;
-            m.prefix[0][32..].fill(Some((1., 19., 2)));
+            m.prefix[0][32..].fill(Some(Coefficient::loaded(1., 19., 2)));
             let units = taps / 2;
             conv.set(125, 0x1041);
             conv.set(131, units << 16 | units);
@@ -294,12 +289,12 @@ fn host_rgb_row_padding_cannot_be_read_as_an_output() {
     for (pe, row, sram) in [(0, 0, BASE), (85, 1, BASE + 0x1000)] {
         set(&mut convert, &[(134 + pe, 0x4001_0001), (135 + pe, 1), (136 + pe, row), (137 + pe, 1), (138 + pe, sram)]);
     }
-    let limits = Limits { input: 2 * UNIT, input_kind: Kind::U8, padded_rgb_width: Some(4), output: UNIT, weights: 0 };
+    let limits = Limits::of_one(Kind::U8, 2 * UNIT, Some(4), UNIT, 0);
     let convert = convert.seal();
-    let step = decode(0, convert, None, limits).unwrap();
-    let wrong_width = Limits { padded_rgb_width: Some(5), ..limits };
+    let step = decode(0, convert, None, &limits).unwrap();
+    let wrong_width = Limits { padded_rgb_width: Some(5), ..limits.clone() };
     assert!(
-        matches!(decode(0, convert, None, wrong_width), Err(Error::Command { word: 95, reason, .. }) if reason.contains("RGB row pitch disagrees with INPUT"))
+        matches!(decode(0, convert, None, &wrong_width), Err(Error::Command { word: 95, reason, .. }) if reason.contains("RGB row pitch disagrees with INPUT"))
     );
 
     // Read back one converted row as raw words to make any known padding observable.
@@ -316,6 +311,7 @@ fn host_rgb_row_padding_cannot_be_read_as_an_output() {
             offset: 0,
             transposed: false,
             kind: Kind::U8,
+            quantizer: None,
         }],
         outputs: vec![Io {
             name: "row".into(),
@@ -327,9 +323,10 @@ fn host_rgb_row_padding_cannot_be_read_as_an_output() {
             offset: 0,
             transposed: false,
             kind: Kind::F32,
+            quantizer: None,
         }],
         weights: vec![],
-        program: Program { limits, steps: vec![step, decode(1, store.seal(), None, limits).unwrap()] },
+        program: Program { limits: limits.clone(), steps: vec![step, decode(1, store.seal(), None, &limits).unwrap()] },
     };
     let mut encoded = [128; 2 * UNIT];
     encoded[12..UNIT].fill(0);
@@ -427,7 +424,7 @@ fn dma_supplies_the_other_active_pe_or_the_next_tile() {
     weight[0] = 1;
     weight[64 * UNIT] = 2;
     m.weights = &weight;
-    m.prefix[0].fill(Some((1., 0., 0)));
+    m.prefix[0].fill(Some(Coefficient::loaded(1., 0., 0)));
     m.write_sram(0, &[1; 4 * UNIT], Kind::I8);
     m.run(&ready).unwrap();
     m.run(&consumer).unwrap();
@@ -673,7 +670,7 @@ fn blocked_int8_transpose_stores_complete_adjacent_tiles() {
         assert!(matches!(check_transpose_stores(&tiles, &commands), Err(Error::Command { word: at, .. }) if at == word), "{edits:?}");
     }
     for (edits, word, reason) in [
-        (&[(114, 64), (116, 0x40_0040)][..], 114, "invalid blocked transpose dimensions"),
+        (&[(114, 64), (116, 0x40_0040)][..], 5, "a sorted transpose has whole blocks"),
         (&[(94, 0x41_0000)], 94, "unsupported transpose store height"),
         (&[(6, 0x8001_0000)], 114, "invalid blocked transpose dimensions"),
         (&[(115, 128)], 115, "expected"),
@@ -746,12 +743,11 @@ fn wide_constant_add_checks_bank_extents_and_uses_both_operands() {
             (138, BASE),
         ],
     );
-    let limits =
-        Limits { input: 2 * BANK_BYTES, input_kind: Kind::F32, padded_rgb_width: None, output: 2 * BANK_BYTES, weights: 2 * BANK_BYTES };
+    let limits = Limits::of_one(Kind::F32, 2 * BANK_BYTES, None, 2 * BANK_BYTES, 2 * BANK_BYTES);
     let check = |edits: &[(usize, u32)]| {
         let mut test = cmd.clone();
         set(&mut test, edits);
-        decode(0, test.seal(), None, limits)
+        decode_alone(0, test.seal(), None, &limits)
     };
     let step = check(&[]).unwrap();
     for (edits, word) in [

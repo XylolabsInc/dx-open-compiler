@@ -25,7 +25,7 @@ use dxcc_command::COMMAND_BYTES;
 use dxcc_container::Dxnn;
 use dxcc_target::m1a::LANES;
 
-use decode::{Kind, Limits, Step};
+use decode::{InputRange, Kind, Limits, Step};
 use metadata::{Io, Metadata};
 
 #[derive(Debug, thiserror::Error)]
@@ -77,7 +77,8 @@ pub struct ProgramOutput {
     pub unknown: Vec<u64>,
 }
 
-/// Byte order of an INT8 input frame. It has no effect on FP32 inputs and UINT8 images.
+/// Byte order of an INT8 input frame. It has no effect on FP32 inputs and UINT8 images, nor on an input
+/// with its own scale and bias: that one takes FP32 values in shape order, which the host quantizes.
 ///
 /// When the channel count is a multiple of 64, as `dx_open_rt` requires, both orders have the same
 /// size and a file does not show which one it uses.
@@ -99,6 +100,11 @@ pub struct Coverage {
     pub fields: BTreeMap<&'static str, BTreeSet<usize>>,
 }
 
+/// Names of the NPU graphs in a DXNN file, in execution order.
+pub fn npu_graphs(file: &Dxnn) -> Result<Vec<String>> {
+    metadata::npu_graphs(file)
+}
+
 impl Program {
     /// Decode command records from device memory. Sizes and input kind describe the encoded regions.
     pub fn decode(commands: &[u8], input: InputKind, input_bytes: usize, output_bytes: usize, weight_bytes: usize) -> Result<Self> {
@@ -115,7 +121,13 @@ impl Program {
         }
         Self::decode_stream(
             commands,
-            Limits { input: input_bytes, input_kind, padded_rgb_width, output: output_bytes, weights: weight_bytes },
+            Limits {
+                input: input_bytes,
+                inputs: vec![InputRange { at: 0, len: input_bytes, kind: input_kind }],
+                padded_rgb_width,
+                output: output_bytes,
+                weights: weight_bytes,
+            },
             None,
         )
     }
@@ -139,10 +151,11 @@ impl Program {
             }
         }
         let mut steps =
-            commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, commands.get(i + 1), limits)).collect::<Result<Vec<_>>>()?;
+            commands.iter().enumerate().map(|(i, cmd)| decode::decode(i, cmd, commands.get(i + 1), &limits)).collect::<Result<Vec<_>>>()?;
         decode::check_softmax(&steps, &commands)?;
         decode::check_transpose_stores(&steps, &commands)?;
         decode::check_shifted_mac_tiles(&steps, &commands)?;
+        decode::check_loose_tiles(&steps)?;
         for i in 1..steps.len() {
             let (previous, next) = steps.split_at_mut(i);
             if commands[i - 1].high(2) == commands[i].high(2) {
@@ -166,16 +179,16 @@ impl Graph {
 
     /// Decode the executable command stream of a DXNN v9 container.
     pub fn from_dxnn(file: &Dxnn) -> Result<Self> {
-        let m = Metadata::read(file)?;
-        let input = &m.inputs[0];
-        let limits = Limits {
-            input: m.input_bytes,
-            input_kind: input.kind,
-            padded_rgb_width: (input.kind == Kind::U8 && input.size != input.elements()).then(|| input.shape[2]),
-            output: m.output_bytes,
-            weights: m.weight.len(),
-        };
-        let program = Program::decode_stream(m.rmap, limits, Some(m.commands))?;
+        Self::decode(Metadata::read(file, None)?)
+    }
+
+    /// Decode one NPU graph of a file that can hold several of them, with parts for the CPU between them.
+    pub fn from_dxnn_named(file: &Dxnn, name: &str) -> Result<Self> {
+        Self::decode(Metadata::read(file, Some(name))?)
+    }
+
+    fn decode(m: Metadata) -> Result<Self> {
+        let program = Program::decode_stream(m.rmap, m.limits(), Some(m.commands))?;
         Ok(Self { name: m.graph, inputs: m.inputs, outputs: m.outputs, weights: m.weight.to_vec(), program })
     }
 
@@ -270,18 +283,19 @@ impl Graph {
     pub fn run(&self, input: &[f32]) -> Result<Vec<f32>> {
         let io = self.single_input()?;
         self.require_single_output()?;
-        if io.kind == Kind::I8 {
+        if io.takes_codes() {
             return Err(Error::Input("FORMATTED INT8 input takes INT8 codes (Graph::run_bytes)".into()));
         }
         if io.kind == Kind::U8 {
             return Err(Error::Input("a UINT8 image input takes bytes (Graph::run_bytes)".into()));
         }
-        Ok(self.execute([io.encode_f32(input)?])?.remove(0))
+        let encoded = if io.quantizer.is_some() { io.quantize(input)? } else { io.encode_f32(input)? };
+        Ok(self.execute([encoded])?.remove(0))
     }
 
     /// True if the graph takes INT8 codes, whose byte order [`InputOrder`] describes.
     pub fn takes_int8(&self) -> bool {
-        self.inputs.iter().any(|input| input.kind == Kind::I8)
+        self.inputs.iter().any(Io::takes_codes)
     }
 
     /// Run concatenated frames in logical shape order, unpadded little-endian FP32, INT8 codes or
@@ -338,13 +352,14 @@ impl Graph {
             .iter()
             .zip(inputs)
             .map(|(io, bytes)| {
-                let int8 = io.kind == Kind::I8;
+                let int8 = io.takes_codes();
                 let size = match order {
                     InputOrder::Blocked if int8 => io.size,
-                    _ => io.elements() * if io.kind == Kind::F32 { 4 } else { 1 },
+                    _ => io.elements() * if io.kind == Kind::F32 || io.quantizer.is_some() { 4 } else { 1 },
                 };
                 if frames == 0 || size.checked_mul(frames) != Some(bytes.len()) {
                     let layout = match (io.kind, order) {
+                        _ if !int8 => "",
                         (Kind::I8, InputOrder::Logical) => " in logical INT8 byte order [1, K, planes, rows]",
                         (Kind::I8, InputOrder::Blocked) => " in blocked INT8 byte order [ceil(K/64)][planes][rows][64]",
                         _ => "",
@@ -372,7 +387,9 @@ impl Graph {
                 .zip(inputs.iter().zip(&sizes))
                 .map(|(io, (bytes, &size))| {
                     let frame = &bytes[index * size..(index + 1) * size];
+                    let values = || frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect::<Vec<_>>();
                     match (io.kind, order) {
+                        _ if io.quantizer.is_some() => Ok(Cow::Owned(io.quantize(&values())?)),
                         (Kind::I8, InputOrder::Logical) => Ok(Cow::Owned(io.block(frame))),
                         (Kind::U8, _) if io.size != size => {
                             let mut image = vec![0; io.size];
@@ -382,10 +399,7 @@ impl Graph {
                             Ok(Cow::Owned(image))
                         }
                         (Kind::I8 | Kind::U8, _) => Ok(Cow::Borrowed(frame)),
-                        _ => {
-                            let values: Vec<_> = frame.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
-                            Ok(Cow::Owned(io.encode_f32(&values)?))
-                        }
+                        _ => Ok(Cow::Owned(io.encode_f32(&values())?)),
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -415,6 +429,7 @@ mod tests {
             offset,
             transposed: false,
             kind: Kind::F32,
+            quantizer: None,
         };
         let transfer = |word, region, dram, sram, bytes| Transfer {
             word,
@@ -444,7 +459,13 @@ mod tests {
             outputs: vec![io("last", 2, 64, 128), io("first", 3, 64, 0)],
             weights: vec![],
             program: Program {
-                limits: Limits { input: 128, input_kind: Kind::F32, padded_rgb_width: None, output: 192, weights: 0 },
+                limits: Limits {
+                    input: 128,
+                    inputs: vec![InputRange { at: 0, len: 128, kind: Kind::F32 }],
+                    padded_rgb_width: None,
+                    output: 192,
+                    weights: 0,
+                },
                 steps: vec![
                     step(0, vec![transfer(134, Region::Input, 0, 0, 128)], vec![]),
                     step(1, vec![], vec![transfer(139, Region::Output, 128, 64, 64), transfer(224, Region::Output, 0, 0, 64)]),
@@ -474,6 +495,7 @@ mod tests {
             offset: 0,
             transposed: true,
             kind,
+            quantizer: None,
         };
         let graph = Graph {
             name: "int8".into(),
@@ -481,7 +503,13 @@ mod tests {
             outputs: vec![tensor("y", Kind::F32, 256)],
             weights: Vec::new(),
             program: Program {
-                limits: Limits { input: 64, input_kind: Kind::I8, padded_rgb_width: None, output: 256, weights: 0 },
+                limits: Limits {
+                    input: 64,
+                    inputs: vec![InputRange { at: 0, len: 64, kind: Kind::I8 }],
+                    padded_rgb_width: None,
+                    output: 256,
+                    weights: 0,
+                },
                 steps: Vec::new(),
             },
         };
