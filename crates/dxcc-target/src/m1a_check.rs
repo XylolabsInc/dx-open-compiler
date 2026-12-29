@@ -103,7 +103,7 @@ fn sram_alu(c: &Command, pe: usize) -> bool {
     if c.get(0) != CLS_ELEMENTWISE
         || w(83) != 0
         || w(126) != 0
-        || w(134) != 0
+        || w(134) != 0 && !loaded_reduction(c)
         || src == 0x3f
         || dst == 0x3f
         || weight != 0x3f
@@ -183,6 +183,166 @@ fn sram_alu(c: &Command, pe: usize) -> bool {
     }
 }
 
+/// A two-PE maximum over adjacent DRAM blocks, each with 36 rows of nine values.
+fn loaded_reduction(c: &Command) -> bool {
+    c.get(1) == 0x4080_2000
+        && c.get(120) == 0x3f00_3f04
+        && c.get(205) == 0x3f02_3f06
+        && c.get(136).checked_add(0x24) == Some(c.get(221))
+        && [0, 85].into_iter().all(|pe| {
+            [(121, 0x0500_0901), (122, 0x0024_0024), (125, 1), (134, 0xc001_0024), (135, 0x24), (137, 0x24)]
+                .into_iter()
+                .all(|(word, value)| c.get(word + pe) == value)
+                && c.get(138 + pe) == SRAM_BASE as u32 + if pe == 0 { 0x2000 } else { 0x3000 }
+                && [84, 85, 86, 87, 88, 89, 103, 104, 106, 114, 115, 126, 130, 139].into_iter().all(|word| c.get(word + pe) == 0)
+        })
+        && c.get(144) == 0
+        && c.get(150) == 0
+}
+
+/// The shorter load brings one row of the second operand. The first operand and result are dense
+/// tensors of the same size. Each lives entirely in its own bank.
+fn repeats_row(c: &Command, whole: u64) -> bool {
+    let (run, rows) = match c.get(13) {
+        0x6080 => (0x20, 9),
+        0xa080 => (0x40, 0x20),
+        _ => return false,
+    };
+    let tensor = run * rows;
+    c.get(0) == CLS_ELEMENTWISE
+        && c.get(1) == 0x4040_2000
+        && whole == u64::from(tensor)
+        && [
+            (17, 1.0f32.to_bits()),
+            (21, 1.0f32.to_bits()),
+            (83, 1),
+            (84, 0),
+            (85, tensor << 16 | run),
+            (86, run << 16 | rows),
+            (87, 1),
+            (88, run << 16),
+            (89, rows << 16),
+            (92, 0x8001_0004),
+            (94, 0x0040_0000),
+            (102, 0x0041_0000),
+            (103, 0),
+            (104, 0),
+            (106, 0),
+            (113, 0x2000_0000 | run),
+            (114, run),
+            (115, rows),
+            (116, tensor),
+            (118, 4),
+            (119, 0),
+            (120, 0x0201_3f00),
+            (121, 0),
+            (122, 0),
+            (125, 1),
+            (126, 0x0301_0000 | tensor),
+            (127, tensor),
+            (129, SRAM_BASE as u32),
+            (130, 0),
+            (134, 0xc001_0000 | run),
+            (135, run),
+            (137, run),
+            (138, SRAM_BASE as u32 + 2 * BANK_UNITS),
+            (139, 0),
+            (144, 0),
+            (150, 0),
+            (168, 1),
+            (170, 0x0001_0001),
+            (171, 1),
+            (172, 1),
+            (173, 0x0001_0000),
+            (177, 0x0001_0004),
+            (187, 0x0041_0000),
+            (198, 0x4000_0001),
+            (200, 1),
+            (201, tensor),
+            (205, NONE4),
+            (210, 1),
+            (211, 0),
+            (215, 0),
+            (219, 0),
+            (224, 0),
+        ]
+        .into_iter()
+        .all(|(word, value)| c.get(word) == value)
+}
+
+/// Both spatial tiles use the same 192 biases. PE0 loads those biases alongside its scales;
+/// PE1 loads the same-sized scale table into its own memory.
+fn shared_biases(c: &Command) -> bool {
+    c.get(0) == CLS_LINEAR_INT8
+        && c.get(1) == 0x2000_0200
+        && c.get(13) == 0x1_728c
+        && [
+            (144, 0x200b_4016),
+            (145, 0x1101_6016),
+            (147, SCALE_BASES[0]),
+            (149, SCALE_BASES[0] + BIAS_OFFSET),
+            (150, 0x200b_0000),
+            (151, 0x1001_6000),
+            (153, SCALE_BASES[1]),
+            (154, 0),
+            (155, 0),
+            (120, 0x0302_0400),
+            (125, 0x41),
+            (130, 0x4001),
+            (131, 0x18c0_18c0),
+            (133, SRAM_BASE as u32 + 4 * BANK_UNITS),
+            (129, SRAM_BASE as u32),
+            (138, SRAM_BASE as u32 + 3 * BANK_UNITS),
+            (205, 0x0908_3f01),
+            (210, 1),
+            (214, SRAM_BASE as u32 + BANK_UNITS),
+            (215, 0),
+            (223, SRAM_BASE as u32 + 9 * BANK_UNITS),
+        ]
+        .into_iter()
+        .all(|(word, value)| c.get(word) == value)
+        && [0, 85].into_iter().all(|pe| {
+            [
+                (83, 0x400),
+                (92, 0x8110_0100),
+                (93, 0x4000_0000),
+                (94, 0x0180_00c0),
+                (95, 0x0002_0008),
+                (96, 16),
+                (97, 0x0840_0002),
+                (98, 0x0008_00c0),
+                (99, 0x0840_0840),
+                (101, 0x21),
+                (102, 0x0041_0000),
+                (103, 0),
+                (104, 0),
+                (106, 0),
+                (107, 0),
+                (108, 0),
+                (109, 0),
+                (113, 0x2000_0000),
+                (114, 0),
+                (115, 0),
+                (116, 0x30),
+                (118, 0x1e00),
+                (119, 0x0800_0001),
+                (126, 0x0321_0010),
+                (127, 0x20),
+                (134, 0xc003_0010),
+                (135, 0x20),
+                (137, 0x10),
+                (139, 0),
+            ]
+            .into_iter()
+            .all(|(word, value)| c.get(word + pe) == value)
+        })
+        && c.get(128).checked_add(0x10) == Some(c.get(213))
+        && c.get(136).checked_add(0x10) == Some(c.get(221))
+        && c.get(146).checked_add(22).is_some_and(|end| end <= c.get(148))
+        && c.get(148).checked_add(22).is_some_and(|end| end <= c.get(152))
+        && c.get(152).checked_add(22).is_some_and(|end| end <= c.get(132))
+}
+
 /// Layout copies in the FFN and QKV probes use a loop descriptor in
 /// place of the usual input block. A disabled ordinary load is invalid.
 fn layout_copy(c: &Command) -> bool {
@@ -252,7 +412,9 @@ impl Checker<'_> {
         for t in &all {
             let Some(from) = t.from.as_ref() else { continue };
             let what = format!("PE{} {} copy", t.pe, t.what);
-            if !t.known || !from.valid() || !t.to.valid() {
+            // Two three-row source windows can share one row. The destination blocks stay disjoint.
+            let shares = t.pe == 0 && t.what == "main" && from.shared_row() && matches!(t.to.stride, 0x6f47 | 0x7016);
+            if !t.known || !(from.valid() || shares) || !t.to.valid() {
                 self.fail(format!(
                     "{what}: invalid descriptor ({} blocks of {:#x} units, {:#x} and {:#x} apart)",
                     from.blocks, from.units, from.stride, t.to.stride
@@ -278,7 +440,7 @@ impl Checker<'_> {
                 if !moved && !a.to.apart(&b.to) {
                     self.fail(format!("PE{} {} and PE{} {} transfers land on each other", a.pe, a.what, b.pe, b.what));
                 }
-                let reads = |x: &Channel, y: &Channel| x.from.as_ref().is_some_and(|f| f.valid() && !f.apart(&y.to));
+                let reads = |x: &Channel, y: &Channel| x.from.as_ref().is_some_and(|f| f.blocks > 0 && f.units > 0 && !f.apart(&y.to));
                 if a.pe != b.pe && (reads(a, b) || reads(b, a)) {
                     self.fail("one PE of a prefetch reads what the other writes".into());
                 }
@@ -380,6 +542,10 @@ impl Area {
 
     fn valid(&self) -> bool {
         self.blocks > 0 && self.units > 0 && self.stride >= self.units
+    }
+
+    fn shared_row(&self) -> bool {
+        self.blocks == 2 && self.units == 0xcf && self.stride == 0x8a
     }
 
     /// The SRAM banks that the blocks touch, one bit each.
@@ -485,7 +651,7 @@ fn transfers(c: &Command) -> (Vec<Area>, Vec<Area>) {
         read.push(Area::new(w(136), if copy { h & 0xff } else { 0 }, w(135), c.low(134 + off)));
     }
     written.retain(Area::valid);
-    read.retain(Area::valid);
+    read.retain(|a| a.valid() || a.shared_row());
     (written, read)
 }
 
@@ -552,7 +718,7 @@ fn early_load(cmds: &[Command], i: usize, load: &Area) -> Option<&'static str> {
         own.push(Area::new(c.get(133 + off), c.get(130 + off) & 0xfff, len, len));
     }
     own.extend(transfers(c).1);
-    own.iter().any(|a| a.valid() && !a.apart(load)).then_some("over data that the command uses")
+    own.iter().any(|a| (a.valid() || a.shared_row()) && !a.apart(load)).then_some("over data that the command uses")
 }
 
 /// One DMA channel of a prefetch: the second operand's, the weights' or the main one.
@@ -887,7 +1053,13 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
             k.dram(&format!("PE{pe} second operand"), region, c.get(base + 2), (blocks - 1) * stride + units);
             k.sram(&format!("PE{pe} second operand"), c.get(base + 3), blocks * units);
             let main = u64::from(c.high(134) & 0x3fff) * u64::from(c.low(134));
-            if pe == 0 && !kernel && compute && (cls == CLS_LINEAR || c.get(130) == 0) && blocks * units != main {
+            if pe == 0
+                && !kernel
+                && compute
+                && (cls == CLS_LINEAR || c.get(130) == 0)
+                && blocks * units != main
+                && !repeats_row(c, blocks * units)
+            {
                 k.fail(format!("operands of different sizes ({:#x} and {main:#x} units)", blocks * units));
             }
         }
@@ -962,7 +1134,10 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 let extent = count.saturating_sub(1) * stride + seg;
                 // A layer with a scale per channel (flag 0x200 of word 13) but without biases (0x1_0000)
                 // loads its scales alone. The upper half of each word describes them, as in a load of both.
-                if c.low(base) == 0 && c.get(13) & 0x1_0200 == 0x200 {
+                // With 0xC in the low digit of word 13, PE0's load brings the biases of both PEs, and PE1's
+                // only the scales of PE1.
+                let shared_biases = pe == 1 && shared_biases(c);
+                if c.low(base) == 0 && (c.get(13) & 0x1_0200 == 0x200 || shared_biases) {
                     let (seg, count) = (u64::from(c.high(base) & 0x1FFF) * 2, u64::from(c.get(base + 1) >> 28));
                     let stride = u64::from(c.get(base + 1) >> 12 & 0xFFF);
                     let known =
@@ -1651,6 +1826,9 @@ mod tests {
         assert_eq!(run(&[&shared(0x40), &next(0x3F04_0802)]), None);
         let bare = [(99, 0), (120, NONE4)];
         refused(&[&[&load(6)[..], &bare].concat(), &next(0x3F04_0106)], unknown);
+        // A prefetch whose two source windows share a row still reads the early load.
+        let shared_read = [(0, CLS_PREFETCH), (134, 0xD002_00CF), (135, 0x8A), (136, at(6)), (137, 0x6F47), (138, at(0))];
+        refused(&[&load(6), &shared_read, &next(0x3F04_0106)], "and another transfer takes its place");
         // a prefetch or the next command itself loads there again
         let again = [&[(0, CLS_PREFETCH)][..], &load(6)].concat();
         refused(&[&load(6), &again, &next(0x3F04_0106)], "and another transfer takes its place");
@@ -1973,6 +2151,229 @@ mod tests {
                 (144, 0xE010_0000, "without biases"),
                 (148, 1, "without biases"),
                 (146, 0x3FF0, "scale load: DRAM units"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_sum_can_repeat_one_loaded_row() {
+        // the 0x120 units of nine rows less one row of 0x20 units
+        let words = [
+            (0, CLS_ELEMENTWISE),
+            (1, 0x4040_2000),
+            (13, 0x6080),
+            (17, 1.0f32.to_bits()),
+            (21, 1.0f32.to_bits()),
+            (83, 1),
+            (85, 0x120_0020),
+            (86, 0x20_0009),
+            (87, 1),
+            (88, 0x20_0000),
+            (89, 0x9_0000),
+            (92, 0x8001_0004),
+            (94, 0x0040_0000),
+            (102, 0x0041_0000),
+            (113, 0x2000_0020),
+            (114, 0x20),
+            (115, 9),
+            (116, 0x120),
+            (118, 4),
+            (120, 0x0201_3F00),
+            (125, 1),
+            (126, 0x301_0120),
+            (127, 0x120),
+            (128, 0x637),
+            (129, 0x400_0000),
+            (134, 0xC001_0020),
+            (135, 0x20),
+            (136, 0x1F),
+            (137, 0x20),
+            (138, 0x400_1000),
+            (168, 1),
+            (170, 0x0001_0001),
+            (171, 1),
+            (172, 1),
+            (173, 0x0001_0000),
+            (177, 0x0001_0004),
+            (187, 0x0041_0000),
+            (198, 0x4000_0001),
+            (200, 1),
+            (201, 0x120),
+            (205, NONE4),
+            (210, 1),
+        ];
+        let mut overlap = words.to_vec();
+        overlap.extend([
+            (126, 0x301_0900),
+            (127, 0x900),
+            (85, 0x0900_0100),
+            (88, 0x0100_0000),
+            (89, 0x0009_0000),
+            (116, 0x900),
+            (134, 0xC001_0100),
+            (135, 0x100),
+            (137, 0x100),
+        ]);
+        let r = Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+        for (name, edits) in [
+            ("first operand reaches the result bank", overlap.as_slice()),
+            ("broadcast load replaces the result", &[(138, 0x400_0800)]),
+            ("first operand pitch exceeds the load", &[(86, 0x0040_0009)]),
+            ("first operand offset exceeds the load", &[(84, 0x100)]),
+            ("unknown broadcast operation", &[(13, 0xDEAD_6080)]),
+        ] {
+            assert!(!check(&[command(&[&words[..], edits].concat())], &r).is_empty(), "{name}");
+        }
+        let sizes = "different sizes";
+        accepts_and_refuses(
+            &words,
+            &[
+                (87, 0, sizes),
+                (88, 0x20_0020, sizes),
+                (88, 0x10_0000, sizes),
+                (89, 0x8_0000, sizes),
+                (116, 0x100, sizes),
+                (126, 0x301_0100, sizes),
+                (134, 0xC001_0010, sizes),
+            ],
+        );
+    }
+
+    #[test]
+    fn both_pes_can_take_their_biases_from_one_load() {
+        let words = [
+            (0, 0x808),
+            (1, 0x20000200),
+            (13, 0x1728c),
+            (14, 0x7f),
+            (15, 0xffffff80),
+            (83, 0x400),
+            (92, 0x81100100),
+            (93, 0x40000000),
+            (94, 0x18000c0),
+            (95, 0x20008),
+            (96, 0x10),
+            (97, 0x8400002),
+            (98, 0x800c0),
+            (99, 0x8400840),
+            (101, 0x21),
+            (102, 0x410000),
+            (113, 0x20000000),
+            (116, 0x30),
+            (118, 0x1e00),
+            (119, 0x8000001),
+            (120, 0x3020400),
+            (125, 0x41),
+            (126, 0x3210010),
+            (127, 0x20),
+            (128, 0x580),
+            (129, 0x4000000),
+            (130, 0x4001),
+            (131, 0x18c018c0),
+            (132, 0x2000),
+            (133, 0x4002000),
+            (134, 0xc0030010),
+            (135, 0x20),
+            (136, 0xa0),
+            (137, 0x10),
+            (138, 0x4001800),
+            (144, 0x200b4016),
+            (145, 0x11016016),
+            (146, 0xcac),
+            (147, 0x8000000),
+            (148, 0x1a70),
+            (149, 0xc000000),
+            (150, 0x200b0000),
+            (151, 0x10016000),
+            (152, 0x1b88),
+            (153, 0x10000000),
+            (168, 0x400),
+            (177, 0x81100100),
+            (178, 0x40000000),
+            (179, 0x18000c0),
+            (180, 0x20008),
+            (181, 0x10),
+            (182, 0x8400002),
+            (183, 0x800c0),
+            (184, 0x8400840),
+            (186, 0x21),
+            (187, 0x410000),
+            (198, 0x20000000),
+            (201, 0x30),
+            (203, 0x1e00),
+            (204, 0x8000001),
+            (205, 0x9083f01),
+            (210, 0x1),
+            (211, 0x3210010),
+            (212, 0x20),
+            (213, 0x590),
+            (214, 0x4000800),
+            (219, 0xc0030010),
+            (220, 0x20),
+            (221, 0xb0),
+            (222, 0x10),
+            (223, 0x4004800),
+        ];
+        let empty = "PE1 scale and bias load is empty";
+        let r = Regions { weight: 2 << 20, input: 1 << 20, output: 1 << 20 };
+        let issues = |edits: &[(usize, u32)]| check(&[command(&[&words[..], edits].concat())], &r);
+        let scales = |issues: &[String]| issues.iter().filter(|i| i.contains("scale") || i.contains("bias")).cloned().collect::<Vec<_>>();
+        assert_eq!(issues(&[]), Vec::<String>::new());
+        assert!(issues(&[(13, 0x1_7280)]).iter().any(|i| i.contains(empty)));
+        assert!(issues(&[(144, 0x200B_0000)]).iter().any(|i| i.contains(empty)));
+        assert!(issues(&[(151, 0x1000_A000)]).iter().any(|i| i.contains(empty)));
+        assert!(issues(&[(154, 1)]).iter().any(|i| i.contains(empty)));
+        for (name, edits) in [
+            ("oversized PE1 scales", &[(144, 0x2001_4002), (145, 0x1100_2002), (150, 0x2080_0000), (151, 0x1010_0000)][..]),
+            ("overlapping scale destinations", &[(153, SCALE_BASES[0])]),
+            ("FP32 linear", &[(0, CLS_LINEAR)]),
+            ("unseen operation", &[(13, 0x1_030C)]),
+        ] {
+            assert!(!scales(&issues(edits)).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_reduction_can_load_its_rows() {
+        // 36 rows of nine values: the maximum on PE0, the maximum of other rows on PE1
+        let load = |at: u32, source| [(134, 0xC001_0024), (135, 0x24), (136, source), (137, 0x24), (138, at)];
+        let mut words = alu(0, 0x4080_2000, 3);
+        words.extend([(121, 0x500_0901), (122, 0x24_0024), (206, 0x500_0901), (207, 0x24_0024)]);
+        words.extend([(120, 0x3F00_3F04), (205, 0x3F02_3F06)]);
+        words.extend(load(0x400_2000, 0x60));
+        words.extend(load(0x400_3000, 0x84).map(|(i, v)| (i + 85, v)));
+        let r = Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+        for pe in [0, 85] {
+            let at = 0x400_2000 + (pe != 0) as u32 * 0x1000;
+            let fetch = [(125, 0x41), (130, 0x4001), (131, 0x24_0024), (132, 0), (133, at)];
+            let bad = command(&[&words[..], &fetch.map(|(i, v)| (i + pe, v))].concat());
+            assert!(!check(&[bad], &r).is_empty(), "weight fetch overlaps PE{}'s reduction input", pe / 85);
+        }
+        accepts_and_refuses(
+            &words,
+            &[
+                (134, 0xC001_0020, "reduction"),
+                (134, 0x8001_0024, "reduction"),
+                (137, 0x40, "reduction"),
+                (138, 0x400_2010, "reduction"),
+                (138, 0x400_1800, "reduction"),
+                (122, 0x23_0023, "reduction"),
+                (219, 0xC001_0020, "PE1 names banks"),
+                (223, 0x400_2800, "PE1 names banks"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_copy_can_read_units_twice() {
+        let words = [(134, 0xD002_00CF), (135, 0x8A), (136, 0x400_840B), (137, 0x6F47), (138, 0x400_0000)];
+        accepts_and_refuses(
+            &[&IDLE[..], &words].concat(),
+            &[
+                (134, 0xD003_00CF, "main copy: invalid descriptor"),
+                (135, 0, "main copy: invalid descriptor"),
+                (137, 0x8A, "main copy: invalid descriptor"),
+                (138, 0x400_8400, "overlap"),
             ],
         );
     }
