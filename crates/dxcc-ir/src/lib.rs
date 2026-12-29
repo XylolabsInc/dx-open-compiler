@@ -10,6 +10,7 @@
 //! A lowered node keeps its source op type, inputs and attributes for the output file's metadata.
 
 pub mod lower;
+pub mod qdq;
 pub mod rewrite;
 pub mod shape;
 
@@ -27,9 +28,13 @@ pub struct Value {
 /// Tensor element types, numbered as in ONNX.
 pub mod elem {
     pub const FLOAT: i32 = 1;
+    pub const UINT8: i32 = 2;
+    pub const INT8: i32 = 3;
     pub const INT32: i32 = 6;
     pub const INT64: i32 = 7;
     pub const DOUBLE: i32 = 11;
+    pub const UINT4: i32 = 21;
+    pub const INT4: i32 = 22;
 }
 
 #[derive(Clone, Debug, PartialEq)]

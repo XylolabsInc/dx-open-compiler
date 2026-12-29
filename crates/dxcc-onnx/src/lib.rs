@@ -6,7 +6,7 @@
 
 pub mod proto;
 
-use dxcc_ir::{Attr, Data, Graph, Node, Op, Tensor, Value};
+use dxcc_ir::{Attr, Data, Graph, Node, Op, Tensor, Value, elem};
 use prost::Message;
 use proto::*;
 use std::collections::BTreeMap;
@@ -47,6 +47,18 @@ pub fn tensor_from_proto(t: &TensorProto) -> Result<Tensor, OnnxError> {
         (data_type::INT64, None) => Data::I64(t.int64_data.clone()),
         (data_type::INT32, Some(raw)) => Data::I64(le::<4>(raw).map(|b| i32::from_le_bytes(b) as i64).collect()),
         (data_type::INT32, None) => Data::I64(t.int32_data.iter().map(|&v| v as i64).collect()),
+        (elem::INT4 | elem::UINT4 | elem::INT8 | elem::UINT8, None) => {
+            let (len, signed) = match dt {
+                elem::INT4 | elem::UINT4 => (count.div_ceil(2), false),
+                elem::INT8 => (count, true),
+                _ => (count, false),
+            };
+            let range = if signed { -128..=127 } else { 0..=255 };
+            if t.int32_data.len() != len || t.int32_data.iter().any(|v| !range.contains(v)) {
+                return unsupported(format!("tensor {name}: invalid int32_data for type {dt} and shape {shape:?}"));
+            }
+            Data::Raw { elem_type: dt, bytes: t.int32_data.iter().map(|&v| v as u8).collect() }
+        }
         (_, Some(raw)) => Data::Raw { elem_type: dt, bytes: raw.clone() },
         _ => return unsupported(format!("tensor {name}: data type {dt} without raw data is not supported")),
     };

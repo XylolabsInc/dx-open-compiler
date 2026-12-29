@@ -92,3 +92,51 @@ fn compile_modes_preserve_weights_shapes_and_host_scales() {
     assert!(!dir.join("bad.dxnn").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn compile_folds_constant_int4_qdq_for_prefill() {
+    use dxcc_ir::{Attr, Data, Node, Tensor, elem};
+    use dxcc_onnx::{decode_model, from_model, linear_model, to_bytes};
+
+    let dir = std::env::temp_dir().join(format!("dxcc-weight-qdq-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (k, n, rows) = (64, 64, 16);
+    let scales: Vec<_> = (0..n).map(|i| if i % 2 == 0 { 0.25 } else { 0.5 }).collect();
+    let values = [-10.0, -1.5, -0.5, 0.5, 1.5, 2.5, 7.5, 10.0];
+    let codes = [-8.0, -2.0, 0.0, 0.0, 2.0, 2.0, 7.0, 7.0];
+    let weights = |base: &[f32]| -> Vec<f32> { (0..n * k).map(|i| base[(i / k + i % k) % base.len()] * scales[i / k]).collect() };
+    let model = linear_model(k, n, &weights(&values), None, false, 21);
+    let mut graph = from_model(&decode_model(&model).unwrap()).unwrap();
+    graph.inputs[0].shape[3] = rows;
+    graph.outputs[0].shape[3] = rows;
+    let weight = graph.nodes[0].inputs[1].clone();
+    let plain = Tensor::f32(vec![n, k, 1, 1], weights(&codes));
+    let mut reference = graph.clone();
+    reference.consts.insert(weight.clone(), plain);
+
+    graph.consts.insert("scale".into(), Tensor::f32(vec![n], scales));
+    graph.consts.insert("zero".into(), Tensor { shape: vec![n], data: Data::Raw { elem_type: elem::INT4, bytes: vec![0; n / 2] } });
+    graph.nodes[0].inputs[1] = "dequantized".into();
+    graph.nodes.splice(
+        0..0,
+        [
+            Node::new("q", "QuantizeLinear", &[&weight, "scale", "zero"], &["quantized"]).with("axis", Attr::Int(-4)),
+            Node::new("dq", "DequantizeLinear", &["quantized", "scale", "zero"], &["dequantized"]).with("axis", Attr::Int(0)),
+        ],
+    );
+
+    npy::write_f32(dir.join("rows.npy"), &[2, k], &[vec![-1.0; k], vec![1.0; k]].concat()).unwrap();
+    for (name, graph) in [("plain", reference), ("qdq", graph)] {
+        std::fs::write(dir.join(format!("{name}.onnx")), to_bytes(&graph, "test")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_dxcc"))
+            .current_dir(&dir)
+            .args(["compile", &format!("{name}.onnx"), "--calib", "rows.npy", "--prefill-seq", "16", "-o", &format!("{name}.dxnn")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let weight = &["compiled_data", "M1A_4K", "npu_0", "weight"];
+    let read = |name| Dxnn::read(dir.join(name)).unwrap();
+    assert_eq!(read("plain.dxnn").section(weight).unwrap(), read("qdq.dxnn").section(weight).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

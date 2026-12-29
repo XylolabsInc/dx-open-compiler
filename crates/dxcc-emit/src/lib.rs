@@ -11,6 +11,7 @@
 pub mod meta;
 
 use dxcc_container::{Dxnn, Kind};
+use dxcc_ir::qdq::FoldConstantQuant;
 use dxcc_ir::{Attr, FoldAddBias, FoldMulScale, Graph, LowerConv, LowerLinear, Op, Pass, run_passes};
 use dxcc_onnx::{VisNode, VisProfile, vis_model};
 use dxcc_quant::numerics::{InputQuant, fold_prefix};
@@ -295,7 +296,7 @@ pub struct Quantized {
 /// Rewrites, lowering to `Linear` and the folds after it.
 pub fn prepare(g: &mut Graph) -> Result<Vec<String>, EmitError> {
     let mut passes: Vec<&dyn Pass> = dxcc_ir::rewrite::all().to_vec();
-    passes.extend([&LowerLinear as &dyn Pass, &LowerConv]);
+    passes.extend([&FoldConstantQuant as &dyn Pass, &LowerLinear, &LowerConv]);
     let mut applied = run_passes(g, &passes)?;
     // the folds feed each other (Linear -> Add -> Mul): repeat them until nothing changes
     loop {
