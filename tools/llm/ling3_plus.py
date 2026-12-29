@@ -737,6 +737,8 @@ def calibration(a, ck):
         return cal, f"{Path(a.cal_ids).name}: {cal.shape[0]} x {cal.shape[1]} tokens"
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(str(ck.path / "tokenizer.json"))
+    if hasattr(tok, "compile"):  # tokenizers 1.0 encodes only after compile()
+        tok = tok.compile()
     if a.wiki_train:
         text, src = Path(a.wiki_train).read_text(), Path(a.wiki_train).name
     else:

@@ -77,7 +77,10 @@ class Ckpt:
     def tokens(self, text):
         from tokenizers import Tokenizer
 
-        return Tokenizer.from_file(str(self.path / "tokenizer.json")).encode(text).ids
+        tok = Tokenizer.from_file(str(self.path / "tokenizer.json"))
+        if hasattr(tok, "compile"):  # tokenizers 1.0 encodes only after compile()
+            tok = tok.compile()
+        return tok.encode(text).ids
 
 
 def rms(x, w, eps):

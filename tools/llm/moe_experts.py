@@ -77,7 +77,10 @@ class Ckpt:
 
     def tokens(self, text):
         from tokenizers import Tokenizer
-        return Tokenizer.from_file(str(self.path / "tokenizer.json")).encode(text).ids
+        tok = Tokenizer.from_file(str(self.path / "tokenizer.json"))
+        if hasattr(tok, "compile"):  # tokenizers 1.0 encodes only after compile()
+            tok = tok.compile()
+        return tok.encode(text).ids
 
     def layer_input(self, layer, text):
         """Embeddings of the text's tokens through the layer's post-attention RMSNorm."""
