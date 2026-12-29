@@ -223,7 +223,7 @@ enum Cmd {
     PrefillLinear {
         /// Directory with q.npy (INT8 [N, K]), s.npy and optional b.npy (FP32 [N])
         dir: PathBuf,
-        /// Tokens per call: 2 to 128, or 2 to 64 with --two-plane
+        /// Tokens per call: 2 to 128, or 1 to 64 with --two-plane
         #[arg(long)]
         rows: usize,
         /// The device stores the input as x * inv + off, computed in FP24, rounded (ties to even) and clamped to INT8

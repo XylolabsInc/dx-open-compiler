@@ -1894,7 +1894,7 @@ pub fn prefill_linear_geometry(spec: LinearSpec, rows: usize, inv: f32, off: f32
     Ok(g.cmds)
 }
 
-/// A quantized linear layer over several rows, with the weight tiles of its decode graph.
+/// A quantized linear projection with the weight tiles of its decode graph.
 pub fn prefill_projection(
     input: usize,
     output: usize,
@@ -1903,7 +1903,10 @@ pub fn prefill_projection(
     plane_k: Option<f32>,
 ) -> Result<NpuGraph, TargetError> {
     let pixels = if plane_k.is_some() { 2 } else { 1 };
-    if !(2..=128 / pixels).contains(&rows) || !(1..=12288).contains(&input) || plane_k.is_some_and(|k| !k.is_finite() || k <= 0.0) {
+    if !(2..=128).contains(&(rows.saturating_mul(pixels)))
+        || !(1..=12288).contains(&input)
+        || plane_k.is_some_and(|k| !k.is_finite() || k <= 0.0)
+    {
         return unsupported(format!("prefill projection K={input}, N={output}, S={rows}, planes={pixels}"));
     }
     let width = input.next_multiple_of(LANES);

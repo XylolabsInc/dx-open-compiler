@@ -210,7 +210,7 @@ fn prefill_linear_rows_do_not_depend_on_their_neighbours() {
     let t = Files::new("prefill-linear-planes");
     let (k, n) = (512, 256);
     t.matrix("", n, k, |i, row| row.iter_mut().enumerate().for_each(|(j, v)| *v = ((i * 7 + j * 5) % 251) as u8));
-    for (rows, planes) in [(16, true), (2, true), (128, false), (2, false)] {
+    for (rows, planes) in [(16, true), (2, true), (1, true), (128, false), (2, false)] {
         let (count, out) = (rows.to_string(), format!("r{rows}{planes}.dxnn"));
         let mut args = vec!["prefill-linear", ".", "--rows", &count, "--inv", "120", "-o", &out];
         if planes {
@@ -227,6 +227,15 @@ fn prefill_linear_rows_do_not_depend_on_their_neighbours() {
             assert!(two.iter().any(|&v| v != 0.));
             assert!(wide.iter().zip(&two).all(|(a, b)| a.to_bits() == b.to_bits()), "{rows} rows, pair {r}");
         }
+    }
+    let x = signal(2 * k);
+    let pair = prefill_rows(&t, "r2true.dxnn", &x, k);
+    let single = dxcc_sim::Graph::read(t.0.join("r1true.dxnn")).unwrap();
+    assert_eq!(single.input_shape(), [1, k, 1, 1]);
+    assert_eq!(single.output_shape(), [1, n, 1, 1]);
+    for (row, expected) in x.chunks_exact(k).zip(pair.chunks_exact(n)) {
+        let actual = single.run(row).unwrap();
+        assert!(actual.iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
     for bad in [
         &["--rows", "1", "--inv", "1"][..],
