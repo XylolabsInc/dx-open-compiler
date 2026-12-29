@@ -229,6 +229,11 @@ pub fn prefill_linear(dir: &Path, rows: usize, inv: f32, off: f32, plane_k: Opti
     Ok(m1a_graph::prefill_projection(matrix.cols, matrix.rows, rows, matrix.projection(inv, off), plane_k)?)
 }
 
+pub fn formatted_prefill_linear(dir: &Path, rows: usize) -> Result<NpuGraph> {
+    let matrix = Matrix::read(dir, "")?;
+    Ok(m1a_graph::formatted_prefill_projection(matrix.cols, matrix.rows, rows, matrix.projection(1.0, 0.0))?)
+}
+
 fn activation(path: &Path) -> Result<Box<dyn Activation>> {
     let t = npy::read(path)?.data;
     match t.len() {

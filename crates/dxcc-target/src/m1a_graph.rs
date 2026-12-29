@@ -1811,6 +1811,31 @@ fn finish_prefill(g: GraphBuilder, rows: usize, k: usize, n: usize) -> Result<Np
     Ok(graph)
 }
 
+/// A standalone projection over host-supplied INT8 rows, without an input conversion.
+pub fn formatted_prefill_projection(k: usize, n: usize, rows: usize, projection: Projection<'_>) -> Result<NpuGraph, TargetError> {
+    if !(2..=128).contains(&rows) || !(2 * LANES..=32768).contains(&n) || !(LANES..=12288).contains(&k) {
+        return unsupported(format!("formatted prefill projection K={k}, N={n}, S={rows}"));
+    }
+    projection.check(k, n, false)?;
+    let mut g = GraphBuilder::new(rows * n);
+    let x = g.input_blocks(
+        k,
+        rows,
+        TensorLayout {
+            shape_encoded: vec![1, 1, rows, k],
+            align_unit: LANES,
+            transpose: Some("CHANNEL_FIRST_TO_LAST"),
+            size: rows * k,
+            name_encoded: "%arg0",
+            region: "INPUT",
+            formatted: Some(FORMATTED_SCALE_BIAS),
+        },
+    )?;
+    let bias = plane_bias(projection.b, n, 1, 1.0);
+    g.linear_rows(x, (0, rows), (projection.q, projection.s, &bias), g.output())?;
+    finish_prefill(g, rows, k, n)
+}
+
 /// Command layouts of a standalone prefill projection, with decode tiles or the reference
 /// prefill tiling. Build the geometry without allocating or inspecting weights.
 pub fn prefill_linear_geometry(spec: LinearSpec, rows: usize, inv: f32, off: f32, decode_tiles: bool) -> Result<Vec<Command>, TargetError> {

@@ -241,6 +241,43 @@ fn prefill_linear_rows_do_not_depend_on_their_neighbours() {
 }
 
 #[test]
+fn formatted_prefill_matches_device_quantization_of_exact_codes() {
+    let t = Files::new("formatted-prefill");
+    let (k, n) = (128, 192);
+    t.matrix("", n, k, |i, row| {
+        for (j, weight) in row.iter_mut().enumerate() {
+            *weight = ((i * 7 + j * 5) % 251) as u8;
+        }
+    });
+    for rows in [16, 128] {
+        let count = rows.to_string();
+        let args = ["prefill-linear", ".", "--rows", &count];
+        t.cli(&[&args[..], &["--formatted-int8", "-o", "codes.dxnn"]].concat(), true);
+        t.cli(&[&args[..], &["--inv", "1", "-o", "fp32.dxnn"]].concat(), true);
+        t.cli(&["validate", "codes.dxnn"], true);
+
+        let file = Dxnn::read(t.0.join("codes.dxnn")).unwrap();
+        let section = |name| file.section(&["compiled_data", "M1A_4K", "npu_0", name]).unwrap();
+        let info: serde_json::Value = serde_json::from_slice(section("rmap_info")).unwrap();
+        let input = &info["inputs"][0];
+        assert_eq!(input["shape"], json!([1, k, 1, rows]));
+        assert_eq!(input["shape_encoded"], json!([1, 1, rows, k]));
+        assert_eq!(input["dtype_encoded"], "INT8");
+        assert_eq!(input["layout"], "FORMATTED");
+        assert_eq!(input["memory"]["size"], rows * k);
+        assert_eq!(u32::from_le_bytes(section("rmap")[..4].try_into().unwrap()), 0x2008);
+
+        let codes: Vec<_> = (0..k * rows).map(|i| ((i * 47) % 256) as u8).collect();
+        let fp32: Vec<_> = codes.iter().flat_map(|&code| f32::from(code as i8).to_le_bytes()).collect();
+        let expected = dxcc_sim::Graph::read(t.0.join("fp32.dxnn")).unwrap().run_bytes(&fp32, 1).unwrap();
+        let actual = dxcc_sim::Graph::from_dxnn(&file).unwrap().run_bytes(&codes, 1).unwrap();
+        assert!(actual == expected, "{rows} rows");
+    }
+    t.cli(&["prefill-linear", ".", "--rows", "16", "-o", "bad.dxnn"], false);
+    t.cli(&["prefill-linear", ".", "--rows", "16", "--formatted-int8", "--inv", "1", "-o", "bad.dxnn"], false);
+}
+
+#[test]
 fn rmsnorm_cli_accepts_optional_gamma_and_rejects_invalid_inputs() {
     let t = Files::new("rms");
     for d in [896, 1024, 1536, 2048, 3072] {

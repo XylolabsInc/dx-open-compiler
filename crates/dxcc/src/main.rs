@@ -227,13 +227,16 @@ enum Cmd {
         #[arg(long)]
         rows: usize,
         /// The device stores the input as x * inv + off, computed in FP24, rounded (ties to even) and clamped to INT8
-        #[arg(long, allow_hyphen_values = true)]
-        inv: f32,
+        #[arg(long, allow_hyphen_values = true, required_unless_present = "formatted_int8")]
+        inv: Option<f32>,
         #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         off: f32,
         /// Split the input into two INT8 planes on the device: high + low / K, with the ratio K >= 1 and no --off
         #[arg(long, value_name = "K")]
         two_plane: Option<f32>,
+        /// Read prequantized INT8 input blocks from the host, with no on-device conversion
+        #[arg(long, conflicts_with_all = ["inv", "off", "two_plane"])]
+        formatted_int8: bool,
         #[arg(short, long)]
         output: PathBuf,
         #[arg(long, default_value = "own")]
@@ -1138,8 +1141,12 @@ fn main() -> Result<()> {
             anyhow::ensure!(issues.is_empty(), "this layer shape is not supported: {}", issues.join("; "));
             d.write(&output)?;
         }
-        Cmd::PrefillLinear { dir, rows, inv, off, two_plane, output, profile } => {
-            let g = graphs::prefill_linear(&dir, rows, inv, off, two_plane)?;
+        Cmd::PrefillLinear { dir, rows, inv, off, two_plane, formatted_int8, output, profile } => {
+            let g = if formatted_int8 {
+                graphs::formatted_prefill_linear(&dir, rows)?
+            } else {
+                graphs::prefill_linear(&dir, rows, inv.context("--inv is required for FP32 input")?, off, two_plane)?
+            };
             graphs::write_decoder("prefill_linear", g, &output, &profile)?;
         }
         Cmd::Rmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
