@@ -96,9 +96,8 @@ pub fn plan_rows(k: usize, n: usize, pixels: usize) -> Result<RowPlan, TargetErr
     }
     let kc = k / LANES;
     let units = n / LANES;
-    let (u0, u1) = (units.div_ceil(2), units / 2);
     let wbanks = |u: usize| banks(u * LANES * k);
-    let fit = |double: bool| -> Option<(usize, usize)> {
+    let fit = |u0: usize, u1: usize, double: bool| -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
         for g in 2..=pixels {
             let gs = pixels.div_ceil(g);
@@ -106,7 +105,7 @@ pub fn plan_rows(k: usize, n: usize, pixels: usize) -> Result<RowPlan, TargetErr
                 continue;
             }
             let inb = banks(kc * gs * UNIT);
-            for t in 1..=u1 {
+            for t in 1..=if u1 == 0 { u0 } else { u1 } {
                 let (a, b) = (u0.div_ceil(t), u1.div_ceil(t));
                 if a * LANES > SCALE_CHANNELS_PER_PE {
                     continue;
@@ -122,11 +121,14 @@ pub fn plan_rows(k: usize, n: usize, pixels: usize) -> Result<RowPlan, TargetErr
         }
         best
     };
-    let (double, (t, g)) = match (fit(true), fit(false)) {
-        (Some(d), Some(s)) if s.0 < d.0 => (false, s),
-        (Some(d), _) => (true, d),
-        (None, Some(s)) => (false, s),
-        (None, None) => return unsupported(format!("K={k}, N={n} over {pixels} pixels: no tiling fits SRAM")),
+    let schedule = |(a, b)| match (fit(a, b, true), fit(a, b, false)) {
+        (Some(d), Some(s)) if s.0 < d.0 => Some((a, b, false, s)),
+        (Some(d), _) => Some((a, b, true, d)),
+        (None, Some(s)) => Some((a, b, false, s)),
+        (None, None) => None,
+    };
+    let Some((u0, u1, double, (t, g))) = schedule((units.div_ceil(2), units / 2)).or_else(|| schedule((units, 0))) else {
+        return unsupported(format!("K={k}, N={n} over {pixels} pixels: no tiling fits SRAM"));
     };
     let pe0: Vec<usize> = split_even(u0, t).into_iter().map(|u| u * LANES).collect();
     let pe1: Vec<usize> = split_even(u1, t).into_iter().map(|u| u * LANES).collect();
@@ -201,6 +203,9 @@ fn store_outputs(c: &mut Command, p: &RowPlan, (t, g, parity): (usize, usize, us
     let before0: usize = p.pe0[..t].iter().sum();
     let before1 = p.p0() + p.pe1[..t].iter().sum::<usize>();
     for (base, ch, before, bank) in [(139, p.pe0[t], before0, o0), (224, p.pe1[t], before1, o1)] {
+        if ch == 0 {
+            continue;
+        }
         let u = (ch / 16) as u32;
         c.set_halves(base, 0x4000 | gs, u);
         c.set(base + 1, row);
@@ -249,12 +254,14 @@ fn linear(p: &RowPlan, t: usize, g: usize, parity: usize) -> Command {
         c.set_halves(131, l0, l0);
         c.set(132, wsrc + (before0 * k / UNIT) as u32);
         c.set(133, sram(0));
-        let before1 = p.p0() + p.pe1[..t].iter().sum::<usize>();
-        let l1 = (b * k / UNIT) as u32;
-        c.set(215, DMA);
-        c.set_halves(216, l1, l1);
-        c.set(217, wsrc + (before1 * k / UNIT) as u32);
-        c.set(218, sram(p.w1_bank));
+        if b != 0 {
+            let before1 = p.p0() + p.pe1[..t].iter().sum::<usize>();
+            let l1 = (b * k / UNIT) as u32;
+            c.set(215, DMA);
+            c.set_halves(216, l1, l1);
+            c.set(217, wsrc + (before1 * k / UNIT) as u32);
+            c.set(218, sram(p.w1_bank));
+        }
         if let Some(l) = p.loads.iter().find(|l| l.tile == t) {
             m1a::scale_load_at(
                 &mut c,
@@ -276,16 +283,23 @@ fn linear(p: &RowPlan, t: usize, g: usize, parity: usize) -> Command {
     c.set(136, at + (first + p.group_start(g)) as u32);
     c.set(137, px);
     c.set(138, sram(inb));
-    c.set(168, 0x40 * px);
-    pe_block(&mut c, 168, p, b, gs);
-    c.set(192, (pos1 / 32) as u32);
-    c.set(193, (pos1 / 32) as u32);
-    c.set(198, 0x4000_0004);
-    c.set(199, (b / 16) as u32);
-    c.set(200, 4 * px);
-    c.set_halves(201, 4, px * (b / 16) as u32);
-    c.set_bytes(205, [NO_EVENT, p.w1_bank as u8, o1 as u8, NO_EVENT]);
-    c.set(210, ctrl);
+    if b == 0 {
+        c.set(177, 0x8001_0000); // OPAQUE idle-PE marker
+        c.set_halves(179, LANES as u32, 0);
+        c.set(187, 0x41_0000);
+        c.set(205, NONE4);
+    } else {
+        c.set(168, 0x40 * px);
+        pe_block(&mut c, 168, p, b, gs);
+        c.set(192, (pos1 / 32) as u32);
+        c.set(193, (pos1 / 32) as u32);
+        c.set(198, 0x4000_0004);
+        c.set(199, (b / 16) as u32);
+        c.set(200, 4 * px);
+        c.set_halves(201, 4, px * (b / 16) as u32);
+        c.set_bytes(205, [NO_EVENT, p.w1_bank as u8, o1 as u8, NO_EVENT]);
+        c.set(210, ctrl);
+    }
     c
 }
 
@@ -298,7 +312,9 @@ fn store_command(p: &RowPlan, tile: (usize, usize, usize), last: bool) -> Comman
     c.set(205, NONE4);
     if last {
         c.set(125, 2); // the layer's last command
-        c.set(210, 2);
+        if p.pe1[tile.0] != 0 {
+            c.set(210, 2);
+        }
     }
     store_outputs(&mut c, p, tile);
     c
@@ -424,6 +440,22 @@ mod tests {
         for &(w, v) in want {
             assert_eq!(c.get(w), v, "word {w}: {:#x} != {v:#x}", c.get(w));
         }
+    }
+
+    #[test]
+    fn wide_odd_channel_tiles_fall_back_to_one_pe() {
+        let mut plan = plan_rows(12288, 960, 64).unwrap();
+        plan.place.input = (0, 64, 0, true);
+        assert_eq!(plan.pe0.iter().sum::<usize>(), 960);
+        assert!(plan.pe1.iter().all(|&channels| channels == 0));
+        let mut commands = commands(&plan, 0);
+        assert!(commands.iter().all(|c| c.get(205) == NONE4 && c.get(210) == 0 && c.get(224) == 0));
+        for command in &mut commands {
+            command.seal();
+        }
+        let regions = crate::m1a_check::Regions { weight: 960 * (8 + 12288), input: 64 * 12288, output: 4 * 64 * 960 };
+        let issues = crate::m1a_check::check(&commands, &regions);
+        assert!(issues.is_empty(), "{issues:?}");
     }
 
     #[test]
