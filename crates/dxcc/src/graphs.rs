@@ -162,20 +162,25 @@ impl Matrix {
     }
 }
 
-/// The decode graph of one quantized linear layer, `[1, K]` to `[1, N]`.
-pub fn linear(dir: &Path, name: String, inv: f32, off: f32, profile: &str) -> Result<Dxnn> {
-    let m = Matrix::read(dir, "")?;
+/// The decode graph of one quantized linear layer with one spatial position.
+pub fn linear(dir: &Path, name: String, inv: f32, off: f32, nchw: bool, profile: &str) -> Result<Dxnn> {
+    let matrix = Matrix::read(dir, "")?;
+    emit_decode_linear(matrix, name, inv, off, nchw, profile)
+}
+
+fn emit_decode_linear(m: Matrix, name: String, inv: f32, off: f32, nchw: bool, profile: &str) -> Result<Dxnn> {
     ensure!(m.rows <= 65472 && m.cols <= 32768, "N={} (at most 65472) or K={} (at most 32768) is too large", m.rows, m.cols);
     ensure!(inv.is_finite() && inv > 0.0 && off.is_finite(), "invalid --inv {inv} or --off {off}");
     let profile = Profile::by_name(profile).with_context(|| format!("unknown profile {profile}"))?;
     let bias = m.b.unwrap_or_else(|| vec![0.0; m.rows]);
+    let shape = |channels| if nchw { vec![1, channels, 1, 1] } else { vec![1, channels] };
     let layer = LinearLayer {
-        spec: LinearSpec { k: m.cols, n: m.rows, flat_input: true },
+        spec: LinearSpec { k: m.cols, n: m.rows, flat_input: !nchw },
         input_name: "x".into(),
         output_name: "y".into(),
-        input_shape: vec![1, m.cols],
-        output_shape: vec![1, m.rows],
-        op_type: "Gemm".into(),
+        input_shape: shape(m.cols),
+        output_shape: shape(m.rows),
+        op_type: if nchw { "Conv" } else { "Gemm" }.into(),
         node_name: name,
         node_inputs: vec!["x".into()],
         attrs: Default::default(),
@@ -183,6 +188,35 @@ pub fn linear(dir: &Path, name: String, inv: f32, off: f32, profile: &str) -> Re
         calib_method: "minmax".into(),
     };
     Ok(emit_linear(&M1a, &layer, &LinearData { q: &m.q, scale: &m.s, bias: &bias, inv, off }, &profile)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dxcc_sim::Graph;
+
+    #[test]
+    fn decode_linear_preserves_nchw_io() {
+        let emit = |nchw| {
+            let matrix = Matrix {
+                rows: 96,
+                cols: 64,
+                q: (0..96 * 64).map(|i| ((i / 3 + i / 64) % 11) as i8 - 5).collect(),
+                s: vec![0.125; 96],
+                b: Some(vec![0.25; 96]),
+            };
+            let file = emit_decode_linear(matrix, "projection".into(), 8., 0., nchw, "own").unwrap();
+            Graph::from_dxnn(&file).unwrap()
+        };
+        let nchw = emit(true);
+        let flat = emit(false);
+        assert_eq!(nchw.input_shape(), [1, 64, 1, 1]);
+        assert_eq!(nchw.output_shape(), [1, 96, 1, 1]);
+        assert_eq!(flat.input_shape(), [1, 64]);
+        assert_eq!(flat.output_shape(), [1, 96]);
+        let x: Vec<f32> = (0..64).map(|i| (i as f32 - 32.) / 8.).collect();
+        assert_eq!(nchw.run(&x).unwrap(), flat.run(&x).unwrap());
+    }
 }
 
 pub fn prefill_linear(dir: &Path, rows: usize, inv: f32, off: f32, plane_k: Option<f32>) -> Result<NpuGraph> {

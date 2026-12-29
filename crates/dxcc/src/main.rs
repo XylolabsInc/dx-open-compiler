@@ -211,6 +211,9 @@ enum Cmd {
         /// Node name in the file's metadata
         #[arg(long, default_value = "linear")]
         name: String,
+        /// Expose NCHW tensors [1, C, 1, 1] for a single spatial position
+        #[arg(long)]
+        nchw: bool,
         #[arg(short, long)]
         output: PathBuf,
         #[arg(long, default_value = "own")]
@@ -1129,8 +1132,8 @@ fn main() -> Result<()> {
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
-        Cmd::Linear { dir, inv, off, name, output, profile } => {
-            let mut d = graphs::linear(&dir, name, inv, off, &profile)?;
+        Cmd::Linear { dir, inv, off, name, nchw, output, profile } => {
+            let mut d = graphs::linear(&dir, name, inv, off, nchw, &profile)?;
             let issues = validate(&d)?;
             anyhow::ensure!(issues.is_empty(), "this layer shape is not supported: {}", issues.join("; "));
             d.write(&output)?;
