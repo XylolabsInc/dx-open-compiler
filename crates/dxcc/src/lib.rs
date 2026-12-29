@@ -71,12 +71,20 @@ fn published_row_schedule(commands: &[dxcc_command::Command], weight_len: usize,
         return false;
     }
     let layer = linear[0].high(2);
-    let whole_rows = linear.iter().all(|c| {
+    // An odd number of 64-channel stripes leaves PE1 idle on the last
+    // compute. It can still store its output from the previous command.
+    let last_compute = &linear[linear.len() - 1];
+    let single_pe_tail = n / 64 + 1 == 2 * linear.len()
+        && last_compute.low(179) == 0
+        && [181, 182, 184, 210, 215, 216, 217, 218].into_iter().all(|word| last_compute.get(word) == 0);
+    let whole_rows = linear.iter().enumerate().all(|(index, c)| {
+        let active_pes = if single_pe_tail && index + 1 == linear.len() { 1 } else { 2 };
         c.get(0) == CLS_LINEAR
             && c.high(2) == layer
             && c.get(13) == 0x10280
             && [0, 85]
                 .into_iter()
+                .take(active_pes)
                 .all(|pe| c.get(96 + pe) as usize == rows && c.high(97 + pe) as usize == k && c.high(99 + pe) as usize == k)
     });
     // The two PEs may fetch interleaved output tiles. Require the fetches to
@@ -84,7 +92,7 @@ fn published_row_schedule(commands: &[dxcc_command::Command], weight_len: usize,
     let mut tiles = m1a_pack::tiles(commands);
     if tiles.iter().any(|t| !t.ok || t.bits != Some(8))
         || if whole_rows {
-            tiles.len() != 2 * linear.len()
+            tiles.len() != 2 * linear.len() - usize::from(single_pe_tail)
         } else {
             !matches!(tiles.as_slice(), [pe0, pe1]
                 if pe0.cmd == 2 && pe1.cmd == 2
@@ -643,9 +651,23 @@ mod tests {
         let mut bad = commands.clone();
         bad[2].set(217, commands[3].get(217));
         assert!(!published_row_schedule(&bad, weight_len, spec, rows));
-        let mut bad = commands;
+        let mut bad = commands.clone();
         bad[3].set_halves(99, (k / 2) as u32, 0x840);
         assert!(!published_row_schedule(&bad, weight_len, spec, rows));
+
+        let spec = LinearSpec { n: 192, ..spec };
+        let weight_len = spec.n * (k + 8);
+        let weight_base = (8 * spec.n / 64) as u32;
+        commands[2].set(132, weight_base);
+        commands[3].set(132, weight_base + tile_units);
+        commands[2].set(217, weight_base + 2 * tile_units);
+        for word in [179, 181, 182, 184, 210, 215, 216, 217, 218] {
+            commands[3].set(word, 0);
+        }
+        commands[3].set(224, 0x4010_0004);
+        assert!(published_row_schedule(&commands, weight_len, spec, rows));
+        commands[3].set(181, rows as u32);
+        assert!(!published_row_schedule(&commands, weight_len, spec, rows));
     }
 
     #[test]
