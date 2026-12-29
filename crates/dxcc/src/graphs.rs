@@ -187,12 +187,6 @@ pub fn linear(dir: &Path, name: String, inv: f32, off: f32, profile: &str) -> Re
 
 pub fn prefill_linear(dir: &Path, rows: usize, inv: f32, off: f32, plane_k: Option<f32>) -> Result<NpuGraph> {
     let matrix = Matrix::read(dir, "")?;
-    ensure!(
-        matrix.rows.is_multiple_of(64) && matrix.cols.is_multiple_of(64),
-        "N={} and K={} must be multiples of 64",
-        matrix.rows,
-        matrix.cols
-    );
     ensure!(inv.is_finite() && inv > 0.0 && off.is_finite(), "invalid --inv {inv} or --off {off}");
     if let Some(ratio) = plane_k {
         ensure!(ratio.is_finite() && ratio >= 1.0, "--two-plane takes the ratio of the two planes, 1 or more, not {ratio}");

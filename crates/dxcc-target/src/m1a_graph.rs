@@ -1850,15 +1850,31 @@ pub fn prefill_projection(
     projection: Projection<'_>,
     plane_k: Option<f32>,
 ) -> Result<NpuGraph, TargetError> {
-    projection.check(input, output, plane_k.is_none())?;
     let pixels = if plane_k.is_some() { 2 } else { 1 };
-    if !(2..=128 / pixels).contains(&rows) || input > 12288 || plane_k.is_some_and(|k| !k.is_finite() || k <= 0.0) {
+    if !(2..=128 / pixels).contains(&rows) || !(1..=12288).contains(&input) || plane_k.is_some_and(|k| !k.is_finite() || k <= 0.0) {
         return unsupported(format!("prefill projection K={input}, N={output}, S={rows}, planes={pixels}"));
     }
+    let width = input.next_multiple_of(LANES);
+    let padded;
+    let proj = if width == input || plane_k.is_some() {
+        projection
+    } else {
+        if !(LANES..=32768).contains(&output) || projection.q.len() != input * output {
+            return Err(TargetError::Invalid(format!("expected projection matrix [{output},{input}]")));
+        }
+        // The runtime aligns each FP32 input row to 64 lanes. Zero weights on the
+        // extra input lanes make their converted codes immaterial, also with an offset.
+        padded = projection
+            .q
+            .chunks_exact(input)
+            .flat_map(|row| row.iter().copied().chain(std::iter::repeat_n(0, width - input)))
+            .collect::<Vec<_>>();
+        Projection { q: &padded, ..projection }
+    };
+    proj.check(if plane_k.is_some() { input } else { width }, output, plane_k.is_none())?;
     let mut g = GraphBuilder::new(rows * output);
     g.decode_tiles = true;
     let out = g.output();
-    let proj = projection;
     if let Some(k) = plane_k {
         let x = split_input_rows(&mut g, input, rows, proj.inv, k)?;
         let pair = g.alloc_f32(2 * rows * output)?;
@@ -1867,8 +1883,8 @@ pub fn prefill_projection(
             combine(&mut g, pair.slice(2 * r * output, 2 * output), k, out.row(r, rows))?;
         }
     } else {
-        let x = g.alloc_i8(rows * input)?;
-        g.input_pixels(input, rows, proj.inv, proj.off, x)?;
+        let x = g.alloc_i8(rows * width)?;
+        g.input_pixels(width, rows, proj.inv, proj.off, x)?;
         g.linear(x, rows, proj.q, proj.s, &plane_bias(proj.b, output, 1, 1.0), out)?;
     }
     finish_prefill(g, rows, input, output)

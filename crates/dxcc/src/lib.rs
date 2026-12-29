@@ -86,11 +86,16 @@ fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool) -> Result
     let rmap = d.section(&["compiled_data", npu, &g, "rmap"]).context("rmap")?;
     let (inv, off) = target.input_constants(spec, rmap)?;
     let weight = d.section(&["compiled_data", npu, &g, "weight"]).context("weight")?;
+    let mut stored_spec = spec;
     let weight = if rows > 1 {
         for (tensor, channels, region, transpose, align) in
             [(inp, k, "INPUT", "CHANNEL_FIRST_TO_LAST", 64), (out, n, "OUTPUT", "CHANNEL_LAST_TO_FIRST", if n == 64 { 16 } else { 64 })]
         {
-            let size = rows.checked_mul(channels).and_then(|n| n.checked_mul(4)).context("tensor size overflow")?;
+            let size = channels
+                .checked_next_multiple_of(align)
+                .and_then(|pitch| pitch.checked_mul(rows))
+                .and_then(|n| n.checked_mul(4))
+                .context("tensor size overflow")?;
             ensure!(
                 tensor["shape_encoded"] == serde_json::json!([1, 1, rows, channels])
                     && tensor["transpose"] == transpose
@@ -108,9 +113,10 @@ fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool) -> Result
         let mut commands = dxcc_command::decode(rmap)?;
         ensure!(commands.iter().all(dxcc_command::Command::checksum_ok), "invalid row-batched command checksum");
         let (weight, _) = m1a_pack::unpack(&mut commands, weight)?;
+        stored_spec.k = k.checked_next_multiple_of(64).context("input alignment overflow")?;
         ensure!(
             [true, false].into_iter().any(|decode_tiles| {
-                dxcc_target::m1a_graph::prefill_linear_geometry(spec, rows, inv, off, decode_tiles)
+                dxcc_target::m1a_graph::prefill_linear_geometry(stored_spec, rows, inv, off, decode_tiles)
                     .is_ok_and(|expected| commands == expected)
             }),
             "commands do not match one row-batched linear with K={k}, N={n}, rows={rows}"
@@ -119,7 +125,15 @@ fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool) -> Result
     } else {
         int8_weight(rmap, weight)?
     };
-    let (q, scale, bias) = target.unpack_linear(spec, &weight)?;
+    let (mut q, scale, bias) = target.unpack_linear(stored_spec, &weight)?;
+    if stored_spec.k != k {
+        ensure!(q.chunks_exact(stored_spec.k).all(|row| row[k..].iter().all(|&x| x == 0)), "nonzero weights on input padding");
+        for channel in 1..n {
+            let start = channel * stored_spec.k;
+            q.copy_within(start..start + k, channel * k);
+        }
+        q.truncate(n * k);
+    }
     Ok((
         DecodedLinear {
             spec,
@@ -439,6 +453,33 @@ mod tests {
         (packed.weight, _) = m1a_pack::pack(&mut commands, &packed.weight, &widths, true).unwrap();
         packed.rmap = dxcc_command::encode(&mut commands, true);
         assert_batch(&packed);
+    }
+
+    #[test]
+    fn prefill_preserves_unaligned_logical_inputs() {
+        for (k, n) in [(32, 768), (720, 64)] {
+            let rows = 64;
+            let q: Vec<i8> = (0..k * n).map(|i| (i % 13) as i8 - 6).collect();
+            let scale = vec![0.5; n];
+            let bias = vec![2.0; n];
+            let proj = Projection { q: &q, s: &scale, b: Some(&bias), inv: 16.0, off: 2.0 };
+            let graph = prefill_projection(k, n, rows, proj, None).unwrap();
+            assert_eq!(graph.input.shape_encoded, [1, 1, rows, k]);
+            assert_eq!(graph.input.size, 4 * rows * k.next_multiple_of(64));
+            let file = container(&graph, k, n, rows, false);
+            let (linear, count) = decode_linear_rows(&M1a, &file).unwrap();
+            assert_eq!(count, rows);
+            assert_eq!(
+                (linear.q.as_slice(), linear.scale.as_slice(), linear.bias.as_slice()),
+                (q.as_slice(), scale.as_slice(), bias.as_slice())
+            );
+            let sim = dxcc_sim::Graph::from_dxnn(&file).unwrap();
+            let out = sim.run(&vec![0.25; rows * k]).unwrap();
+            for (codes, channel) in q.chunks_exact(k).zip(out.chunks_exact(rows)) {
+                let sum: i32 = codes.iter().map(|&code| i32::from(code)).sum();
+                assert!(channel.iter().all(|&value| value == (sum * 3 + 2) as f32));
+            }
+        }
     }
 
     #[test]
