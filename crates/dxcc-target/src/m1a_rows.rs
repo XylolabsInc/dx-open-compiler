@@ -91,6 +91,9 @@ pub fn plan_rows(k: usize, n: usize, pixels: usize) -> Result<RowPlan, TargetErr
     if k == 0 || !k.is_multiple_of(LANES) || n < 2 * LANES || !n.is_multiple_of(LANES) {
         return unsupported(format!("many-pixel linear layer K={k}, N={n} (multiples of 64, N of at least 128)"));
     }
+    if k.checked_mul(n).is_none() || k.checked_mul(pixels).is_none() || n.checked_mul(pixels).is_none() {
+        return unsupported("many-pixel linear dimensions overflow");
+    }
     if pixels < 2 {
         return unsupported("many-pixel linear layers take at least two pixels");
     }
@@ -440,6 +443,13 @@ mod tests {
         for &(w, v) in want {
             assert_eq!(c.get(w), v, "word {w}: {:#x} != {v:#x}", c.get(w));
         }
+    }
+
+    #[test]
+    fn oversized_row_dimensions_are_rejected() {
+        let huge = usize::MAX - (usize::MAX % 64);
+        assert!(plan_rows(huge, 128, 2).is_err());
+        assert!(plan_rows(64, 128, usize::MAX).is_err());
     }
 
     #[test]

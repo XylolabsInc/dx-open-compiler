@@ -782,7 +782,7 @@ impl<'a> Machine<'a> {
             }
         }
         if let Some(walk) = &t.placement {
-            for (i, (unit, lanes)) in dst.chunks_exact(UNIT).zip(&result_lanes).enumerate() {
+            for (i, (unit, lanes)) in dst.as_chunks::<UNIT>().0.iter().zip(&result_lanes).enumerate() {
                 self.write_sram_lanes(walk.unit(i), unit, t.kind, &[*lanes]);
             }
         } else if t.kind == Kind::I8 {

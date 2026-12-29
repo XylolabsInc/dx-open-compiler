@@ -296,9 +296,8 @@ fn formatted_prefill_combines_the_host_planes_after_projection() {
     t.cli(&["validate", "codes.dxnn"], true);
     let high = |c: usize, r: usize| ((31 * c + r) % 256) as u8 as i8;
     let low = |c: usize, r: usize| ((c + 29 * r) % 256) as u8 as i8;
-    let input: Vec<_> = (0..k)
-        .flat_map(|c| (0..rows).map(move |r| high(c, r) as u8).chain((0..rows).map(move |r| low(c, r) as u8)))
-        .collect();
+    let input: Vec<_> =
+        (0..k).flat_map(|c| (0..rows).map(move |r| high(c, r) as u8).chain((0..rows).map(move |r| low(c, r) as u8))).collect();
     let graph = dxcc_sim::Graph::read(t.0.join("codes.dxnn")).unwrap();
     let output = graph.run_bytes(&input, 1).unwrap();
     assert_eq!(output.len(), n * rows * 4);

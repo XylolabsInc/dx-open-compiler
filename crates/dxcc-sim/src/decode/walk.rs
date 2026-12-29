@@ -237,7 +237,7 @@ impl Words<'_> {
         self.expect(101, 0x21)?;
         self.expect(119, 0x4000_0001)?;
         let strided = self.raw(83) & 1;
-        self.expect(83, pixels * LANES | strided as usize)?;
+        self.expect(83, (pixels * LANES) | strided as usize)?;
         let blocks = channels / LANES;
         let pixel_major = self.raw(113) == 1;
         // The loops of the first operand put the channel blocks in the order of the result.

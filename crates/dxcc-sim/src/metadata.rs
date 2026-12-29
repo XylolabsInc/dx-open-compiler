@@ -222,7 +222,18 @@ fn io(t: Tensor, region: &str, region_bytes: usize) -> Result<Io> {
     if encoded != Some(t.memory.size) || t.memory.offset.checked_add(t.memory.size).is_none_or(|end| end > region_bytes) {
         return Err(bad("size disagrees with the aligned shape or lies outside the memory region"));
     }
-    Ok(Io { name: t.name, shape: t.shape, channels, pixels, row, size: t.memory.size, offset: t.memory.offset, transposed, kind, quantizer })
+    Ok(Io {
+        name: t.name,
+        shape: t.shape,
+        channels,
+        pixels,
+        row,
+        size: t.memory.size,
+        offset: t.memory.offset,
+        transposed,
+        kind,
+        quantizer,
+    })
 }
 
 fn tensors_in(tensors: Vec<Tensor>, region: &str, size: usize) -> Result<Vec<Io>> {
@@ -246,7 +257,9 @@ fn tensors_in(tensors: Vec<Tensor>, region: &str, size: usize) -> Result<Vec<Io>
 }
 
 fn same_names(value: &Value, tensors: &[Io]) -> bool {
-    value.as_array().is_some_and(|names| names.len() == tensors.len() && tensors.iter().all(|io| names.iter().any(|name| name == &io.name || name["name"] == io.name)))
+    value.as_array().is_some_and(|names| {
+        names.len() == tensors.len() && tensors.iter().all(|io| names.iter().any(|name| name == &io.name || name["name"] == io.name))
+    })
 }
 
 /// Names of the NPU graphs of a file, in execution order.
