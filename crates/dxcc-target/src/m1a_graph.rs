@@ -507,9 +507,7 @@ impl GraphBuilder {
         Ok(LinearSpec { k, n, flat_input: false })
     }
 
-    /// y = S (W x) + b. The INT8 input has all pixels of one 64-channel group
-    /// together. The FP32 output holds one contiguous row per pixel.
-    pub fn linear(&mut self, x: Tensor, pixels: usize, q: &[i8], s: &[f32], b: &[f32], out: Tensor) -> Result<(), TargetError> {
+    fn linear_commands(&self, x: Tensor, pixels: usize, out: Tensor) -> Result<(m1a::Plan, Vec<Command>), TargetError> {
         let spec = Self::linear_spec(x, pixels, out)?;
         let base = units(self.weight.len());
         let nq = m1a::ceil_div(spec.n, 16) * 16;
@@ -519,13 +517,19 @@ impl GraphBuilder {
             dram_out: Some(out.at),
             weights: Some((base, base + (nq / 16) as u32, base + units(8 * nq))),
         };
-        let (p, cmds) = if self.decode_tiles || self.prefill || pixels > 2 {
-            m1a::batch::linear_commands(spec, pixels, place, self.cmds.len(), self.decode_tiles)?
+        if self.decode_tiles || self.prefill || pixels > 2 {
+            m1a::batch::linear_commands(spec, pixels, place, self.cmds.len(), self.decode_tiles)
         } else {
             let p = m1a::plan_placed(spec, pixels, place)?;
             let cmds = m1a::tile_commands(&p, self.cmds.len());
-            (p, cmds)
-        };
+            Ok((p, cmds))
+        }
+    }
+
+    /// y = S (W x) + b. The INT8 input has all pixels of one 64-channel group
+    /// together. The FP32 output holds one contiguous row per pixel.
+    pub fn linear(&mut self, x: Tensor, pixels: usize, q: &[i8], s: &[f32], b: &[f32], out: Tensor) -> Result<(), TargetError> {
+        let (p, cmds) = self.linear_commands(x, pixels, out)?;
         let packed = m1a::pack_weights(&p, q, s, b)?;
         self.linear_layer();
         if self.weight.is_empty() {
@@ -1805,6 +1809,37 @@ fn finish_prefill(g: GraphBuilder, rows: usize, k: usize, n: usize) -> Result<Np
         graph.output.align_unit = 16;
     }
     Ok(graph)
+}
+
+/// Command layouts of a standalone prefill projection, with decode tiles or the reference
+/// prefill tiling. Build the geometry without allocating or inspecting weights.
+pub fn prefill_linear_geometry(spec: LinearSpec, rows: usize, inv: f32, off: f32, decode_tiles: bool) -> Result<Vec<Command>, TargetError> {
+    let LinearSpec { k, n, .. } = spec;
+    if !(2..=128).contains(&rows)
+        || !(LANES..=12288).contains(&k)
+        || !k.is_multiple_of(LANES)
+        || !(LANES..=65472).contains(&n)
+        || !n.is_multiple_of(LANES)
+    {
+        return unsupported(format!("prefill projection K={k}, N={n}, S={rows}"));
+    }
+    let mut g = GraphBuilder::new(rows * n);
+    g.decode_tiles = decode_tiles;
+    g.prefill = !decode_tiles;
+    let x = g.alloc_i8(rows * k)?;
+    if g.prefill {
+        g.next_layer();
+    }
+    g.input_pixels(k, rows, inv, off, x)?;
+    if g.prefill {
+        g.next_layer();
+    }
+    let (_, commands) = g.linear_commands(x, rows, g.output())?;
+    g.cmds.extend(commands);
+    for command in &mut g.cmds {
+        command.seal();
+    }
+    Ok(g.cmds)
 }
 
 /// A quantized linear layer over several rows, with the weight tiles of its decode graph.

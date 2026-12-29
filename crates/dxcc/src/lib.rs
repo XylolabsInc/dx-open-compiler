@@ -7,7 +7,7 @@ pub mod cnn;
 pub mod npy;
 pub mod refcheck;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use dxcc_container::{Dxnn, Kind, pyjson};
 use dxcc_quant::numerics::{InputQuant, linear_int8};
 use dxcc_target::m1a_pack::{self, Report, Width, Widths};
@@ -39,6 +39,16 @@ fn shape(v: &serde_json::Value) -> Vec<usize> {
 }
 
 pub fn decode_linear(target: &dyn Target, d: &Dxnn) -> Result<DecodedLinear> {
+    decode_linear_impl(target, d, false).map(|(linear, _)| linear)
+}
+
+/// Extract one shared matrix from a serial or row-batched linear graph.
+/// The row count describes the input and output tensors, not the matrix.
+pub fn decode_linear_rows(target: &dyn Target, d: &Dxnn) -> Result<(DecodedLinear, usize)> {
+    decode_linear_impl(target, d, true)
+}
+
+fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool) -> Result<(DecodedLinear, usize)> {
     let npu = target.npu_name();
     let graphs = d.header["data"]["compiled_data"][npu].as_object().context("no compiled data for this target")?;
     if graphs.len() != 1 {
@@ -47,24 +57,84 @@ pub fn decode_linear(target: &dyn Target, d: &Dxnn) -> Result<DecodedLinear> {
     let g = graphs.keys().next().unwrap().clone();
     let info = d.section_json(&["compiled_data", npu, &g, "rmap_info"]).context("rmap_info")?;
     let (inp, out) = (&info["inputs"][0], &info["outputs"][0]);
-    let (ishape, oshape) = (shape(inp), shape(out));
-    let spec = LinearSpec { k: ishape.iter().product(), n: oshape.iter().product(), flat_input: ishape.len() == 2 };
+    let tensor_shape = |tensor: &Value| -> Result<Vec<usize>> {
+        if !allow_rows {
+            return Ok(shape(tensor));
+        }
+        tensor["shape"]
+            .as_array()
+            .context("expected a tensor shape")?
+            .iter()
+            .map(|dim| dim.as_u64().and_then(|n| usize::try_from(n).ok()).context("invalid tensor dimension"))
+            .collect()
+    };
+    let (ishape, oshape) = (tensor_shape(inp)?, tensor_shape(out)?);
+    let (k, n, rows) = if allow_rows {
+        for kind in ["inputs", "outputs"] {
+            ensure!(info[kind].as_array().is_some_and(|tensors| tensors.len() == 1), "expected one tensor in {kind}");
+        }
+        match (ishape.as_slice(), oshape.as_slice()) {
+            ([1, k], [1, n]) => (*k, *n, 1),
+            ([1, k, 1, rows], [1, n, 1, out_rows]) if rows == out_rows => (*k, *n, *rows),
+            _ => bail!("expected matching serial or row-batched linear shapes, got {ishape:?} -> {oshape:?}"),
+        }
+    } else {
+        (ishape.iter().product(), oshape.iter().product(), 1)
+    };
+    ensure!(rows > 0 && k > 0 && n > 0, "empty linear shape");
+    let spec = LinearSpec { k, n, flat_input: ishape.len() == 2 };
     let rmap = d.section(&["compiled_data", npu, &g, "rmap"]).context("rmap")?;
-    let weight = int8_weight(rmap, d.section(&["compiled_data", npu, &g, "weight"]).context("weight")?)?;
-    let (q, scale, bias) = target.unpack_linear(spec, &weight)?;
     let (inv, off) = target.input_constants(spec, rmap)?;
-    Ok(DecodedLinear {
-        spec,
-        q,
-        scale,
-        bias,
-        inv,
-        off,
-        input_name: inp["name"].as_str().unwrap_or("").into(),
-        output_name: out["name"].as_str().unwrap_or("").into(),
-        input_shape: ishape,
-        output_shape: oshape,
-    })
+    let weight = d.section(&["compiled_data", npu, &g, "weight"]).context("weight")?;
+    let weight = if rows > 1 {
+        for (tensor, channels, region, transpose, align) in
+            [(inp, k, "INPUT", "CHANNEL_FIRST_TO_LAST", 64), (out, n, "OUTPUT", "CHANNEL_LAST_TO_FIRST", if n == 64 { 16 } else { 64 })]
+        {
+            let size = rows.checked_mul(channels).and_then(|n| n.checked_mul(4)).context("tensor size overflow")?;
+            ensure!(
+                tensor["shape_encoded"] == serde_json::json!([1, 1, rows, channels])
+                    && tensor["transpose"] == transpose
+                    && tensor["layout"] == "ALIGNED"
+                    && tensor["dtype"] == "FLOAT32"
+                    && tensor["dtype_encoded"] == "FLOAT32"
+                    && tensor["align_unit"] == align
+                    && tensor["memory"]["name"] == region
+                    && tensor["memory"]["offset"] == 0
+                    && tensor["memory"]["size"] == size
+                    && tensor["memory"]["type"] == "DRAM",
+                "unsupported row-batched {region} layout"
+            );
+        }
+        let mut commands = dxcc_command::decode(rmap)?;
+        ensure!(commands.iter().all(dxcc_command::Command::checksum_ok), "invalid row-batched command checksum");
+        let (weight, _) = m1a_pack::unpack(&mut commands, weight)?;
+        ensure!(
+            [true, false].into_iter().any(|decode_tiles| {
+                dxcc_target::m1a_graph::prefill_linear_geometry(spec, rows, inv, off, decode_tiles)
+                    .is_ok_and(|expected| commands == expected)
+            }),
+            "commands do not match one row-batched linear with K={k}, N={n}, rows={rows}"
+        );
+        weight
+    } else {
+        int8_weight(rmap, weight)?
+    };
+    let (q, scale, bias) = target.unpack_linear(spec, &weight)?;
+    Ok((
+        DecodedLinear {
+            spec,
+            q,
+            scale,
+            bias,
+            inv,
+            off,
+            input_name: inp["name"].as_str().unwrap_or("").into(),
+            output_name: out["name"].as_str().unwrap_or("").into(),
+            input_shape: ishape,
+            output_shape: oshape,
+        },
+        rows,
+    ))
 }
 
 impl DecodedLinear {
@@ -298,5 +368,122 @@ impl Lcg {
     pub fn normal(&mut self) -> f64 {
         let (u, v) = (self.uniform(), self.uniform());
         (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dxcc_emit::{LayerMeta, Profile, assemble};
+    use dxcc_target::m1a::{CLS_LINEAR, M1a};
+    use dxcc_target::m1a_graph::{GraphBuilder, Projection, prefill_projection};
+    use dxcc_target::{LinearData, NpuGraph};
+    use serde_json::json;
+
+    const INFO: &[&str] = &["compiled_data", "M1A_4K", "npu_0", "rmap_info"];
+    const RMAP: &[&str] = &["compiled_data", "M1A_4K", "npu_0", "rmap"];
+
+    fn container(graph: &NpuGraph, k: usize, n: usize, rows: usize, flat: bool) -> Dxnn {
+        let shape = |c| if flat { vec![1, c] } else { vec![1, c, 1, rows] };
+        let meta = LayerMeta {
+            input_name: "x".into(),
+            output_name: "y".into(),
+            input_shape: shape(k),
+            output_shape: shape(n),
+            op_type: "Conv".into(),
+            node_name: "linear".into(),
+            node_inputs: vec!["x".into(), "weight".into(), "bias".into()],
+            attrs: Default::default(),
+            calib_num: 0,
+            calib_method: "".into(),
+        };
+        assemble(&M1a, &meta, graph, &Profile::default())
+    }
+
+    fn prefill(k: usize, n: usize, rows: usize) -> NpuGraph {
+        let p = Projection { q: &vec![1; k * n], s: &vec![0.5; n], b: Some(&vec![2.0; n]), inv: 16.0, off: 2.0 };
+        prefill_projection(k, n, rows, p, None).unwrap()
+    }
+
+    #[test]
+    fn extraction_keeps_the_shared_matrix_for_serial_and_batched_inputs() {
+        for flat_input in [true, false] {
+            let spec = LinearSpec { k: 64, n: 128, flat_input };
+            let data = LinearData { q: &[1; 64 * 128], scale: &[0.5; 128], bias: &[2.0; 128], inv: 16.0, off: 2.0 };
+            let serial = M1a.compile_linear(spec, &data).unwrap();
+            let d = container(&serial, 64, 128, 1, flat_input);
+            let old = decode_linear(&M1a, &d).unwrap();
+            let (linear, rows) = decode_linear_rows(&M1a, &d).unwrap();
+            assert_eq!(rows, 1);
+            assert_eq!((linear.q, linear.scale, linear.bias), (old.q, old.scale, old.bias));
+        }
+
+        let graph = prefill(64, 128, 16);
+        let assert_batch = |graph: &NpuGraph| {
+            let (linear, rows) = decode_linear_rows(&M1a, &container(graph, 64, 128, 16, false)).unwrap();
+            assert_eq!((linear.spec.k, linear.spec.n, rows), (64, 128, 16));
+            assert_eq!((linear.q, linear.scale, linear.bias), (vec![1; 64 * 128], vec![0.5; 128], vec![2.0; 128]));
+        };
+        assert_batch(&graph);
+        let reference_tiling = dxcc_target::m1a_graph::compile_projection(
+            LinearSpec { k: 64, n: 128, flat_input: false },
+            Some(16),
+            &LinearData { q: &[1; 64 * 128], scale: &[0.5; 128], bias: &[2.0; 128], inv: 16.0, off: 2.0 },
+            1,
+        )
+        .unwrap();
+        assert_batch(&reference_tiling);
+        let mut packed = graph;
+        let mut commands = dxcc_command::decode(&packed.rmap).unwrap();
+        let widths = Widths::all(Width::Bits(2));
+        (packed.weight, _) = m1a_pack::pack(&mut commands, &packed.weight, &widths, true).unwrap();
+        packed.rmap = dxcc_command::encode(&mut commands, true);
+        assert_batch(&packed);
+    }
+
+    #[test]
+    fn row_extraction_checks_geometry_even_when_the_weight_byte_count_matches() {
+        let mut wrong = prefill(64, 576, 16);
+        let intended = prefill(640, 64, 16);
+        assert_eq!(wrong.weight.len(), intended.weight.len());
+        wrong.input = intended.input;
+        wrong.output = intended.output;
+        let error = decode_linear_rows(&M1a, &container(&wrong, 640, 64, 16, false)).err().unwrap();
+        assert!(error.to_string().contains("commands do not match"), "{error}");
+
+        let mut g = GraphBuilder::new(16 * 128);
+        let x = g.alloc_i8(16 * 128).unwrap();
+        g.input_pixels(128, 16, 16.0, 2.0, x).unwrap();
+        for start in [0, 16 * 64] {
+            g.linear(x, 16, &[1; 64 * 128], &[0.5; 64], &[2.0; 64], g.output().slice(start, 16 * 64)).unwrap();
+        }
+        let mut parallel = g.finish().unwrap();
+        let single = prefill(128, 128, 16);
+        assert_eq!(single.weight.len(), parallel.weight.len());
+        parallel.input = single.input;
+        parallel.output = single.output;
+        assert!(decode_linear_rows(&M1a, &container(&parallel, 128, 128, 16, false)).is_err());
+
+        let d = container(&prefill(64, 128, 16), 64, 128, 16, false);
+        for (field, value) in [
+            ("transpose", json!(null)),
+            ("layout", json!("FORMATTED")),
+            ("shape_encoded", json!([1, 1, 64, 16])),
+            ("shape", json!([1, 128, "invalid", 1, 16])),
+        ] {
+            let mut bad = d.clone();
+            let mut info = d.section_json(INFO).unwrap();
+            info["outputs"][0][field] = value;
+            bad.set_section(INFO, Kind::Str, serde_json::to_vec(&info).unwrap());
+            assert!(decode_linear_rows(&M1a, &bad).is_err(), "{field}");
+        }
+        for (word, mask) in [(2, 1 << 16), (99, 1 << 16), (99, 1 << 6), (94, 32)] {
+            let mut bad = d.clone();
+            let mut commands = dxcc_command::decode(d.section(RMAP).unwrap()).unwrap();
+            let c = commands.iter_mut().find(|c| c.get(0) == CLS_LINEAR).unwrap();
+            c.set(word, c.get(word) ^ mask);
+            bad.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut commands, true));
+            assert!(decode_linear_rows(&M1a, &bad).is_err(), "word {word}, mask {mask:#x}");
+        }
     }
 }
