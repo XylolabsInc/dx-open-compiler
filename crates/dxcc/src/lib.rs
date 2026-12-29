@@ -39,16 +39,59 @@ fn shape(v: &serde_json::Value) -> Vec<usize> {
 }
 
 pub fn decode_linear(target: &dyn Target, d: &Dxnn) -> Result<DecodedLinear> {
-    decode_linear_impl(target, d, false).map(|(linear, _)| linear)
+    decode_linear_impl(target, d, false, false).map(|(linear, _)| linear)
 }
 
 /// Extract one shared matrix from a serial or row-batched linear graph.
 /// The row count describes the input and output tensors, not the matrix.
 pub fn decode_linear_rows(target: &dyn Target, d: &Dxnn) -> Result<(DecodedLinear, usize)> {
-    decode_linear_impl(target, d, true)
+    decode_linear_impl(target, d, true, false)
 }
 
-fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool) -> Result<(DecodedLinear, usize)> {
+/// Import a row-batched M1A linear whose weights use the standard INT8 layout
+/// and whose commands may use the published two-PE output tiling.
+pub fn decode_published_linear_rows(d: &Dxnn) -> Result<(DecodedLinear, usize)> {
+    decode_linear_impl(&dxcc_target::m1a::M1a, d, true, true)
+}
+
+fn published_row_schedule(commands: &[dxcc_command::Command], weight_len: usize, spec: LinearSpec, rows: usize) -> bool {
+    use dxcc_target::m1a::{CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT};
+    let [convert, spill, linear @ .., store] = commands else { return false };
+    let (k, n) = (spec.k, spec.n);
+    if linear.is_empty()
+        || !n.is_multiple_of(64)
+        || !k.is_multiple_of(64)
+        || convert.get(0) != CLS_INPUT_CONVERT
+        || convert.get(13) != 0x600088
+        || convert.get(96) as usize != rows
+        || convert.high(97) as usize != k
+        || spill.get(0) != CLS_STORE_INPUT
+        || store.get(0) != CLS_STORE
+    {
+        return false;
+    }
+    let layer = linear[0].high(2);
+    if !linear.iter().all(|c| {
+        c.get(0) == CLS_LINEAR
+            && c.high(2) == layer
+            && c.get(13) == 0x10280
+            && [0, 85]
+                .into_iter()
+                .all(|pe| c.get(96 + pe) as usize == rows && c.high(97 + pe) as usize == k && c.high(99 + pe) as usize == k)
+    }) {
+        return false;
+    }
+    // The two PEs may fetch interleaved output tiles. Require the fetches to
+    // partition the standard matrix payload after the scale and bias vectors.
+    let mut tiles = m1a_pack::tiles(commands);
+    if tiles.len() != 2 * linear.len() || tiles.iter().any(|t| !t.ok || t.bits != Some(8)) {
+        return false;
+    }
+    tiles.sort_unstable_by_key(|t| t.src);
+    tiles.iter().try_fold(8 * n, |end, t| (t.src == end).then(|| end + t.len)) == Some(weight_len)
+}
+
+fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool, allow_published_schedule: bool) -> Result<(DecodedLinear, usize)> {
     let npu = target.npu_name();
     let graphs = d.header["data"]["compiled_data"][npu].as_object().context("no compiled data for this target")?;
     if graphs.len() != 1 {
@@ -118,7 +161,7 @@ fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool) -> Result
             [true, false].into_iter().any(|decode_tiles| {
                 dxcc_target::m1a_graph::prefill_linear_geometry(stored_spec, rows, inv, off, decode_tiles)
                     .is_ok_and(|expected| commands == expected)
-            }),
+            }) || (allow_published_schedule && stored_spec.k == k && published_row_schedule(&commands, weight.len(), spec, rows)),
             "commands do not match one row-batched linear with K={k}, N={n}, rows={rows}"
         );
         weight
@@ -480,6 +523,47 @@ mod tests {
                 assert!(channel.iter().all(|&value| value == (sum * 3 + 2) as f32));
             }
         }
+    }
+
+    #[test]
+    fn published_row_schedule_checks_full_weight_tiles() {
+        use dxcc_command::Command;
+        use dxcc_target::m1a::{CLS_INPUT_CONVERT, CLS_STORE, CLS_STORE_INPUT};
+
+        let (k, n, rows) = (1024, 256, 16);
+        let spec = LinearSpec { k, n, flat_input: false };
+        let mut commands: [Command; 5] = std::array::from_fn(|_| Command::default());
+        commands[0].set(0, CLS_INPUT_CONVERT);
+        commands[0].set(13, 0x600088);
+        commands[0].set(96, rows as u32);
+        commands[0].set_halves(97, k as u32, rows as u32);
+        commands[1].set(0, CLS_STORE_INPUT);
+        commands[4].set(0, CLS_STORE);
+        let tile_units = k as u32;
+        for (i, command) in commands[2..4].iter_mut().enumerate() {
+            command.set(0, CLS_LINEAR);
+            command.set(13, 0x10280);
+            for pe in [0, 85] {
+                command.set(96 + pe, rows as u32);
+                command.set_halves(97 + pe, k as u32, 1);
+                command.set_halves(99 + pe, k as u32, 0x840);
+                command.set(94 + pe, 64);
+                command.set(125 + pe, 0x41);
+                command.set(130 + pe, 0x4001);
+                command.set_halves(131 + pe, tile_units, tile_units);
+                let tile = i as u32 + if pe == 0 { 0 } else { 2 };
+                command.set(132 + pe, 8 * n as u32 / 64 + tile * tile_units);
+            }
+        }
+        let weight_len = n * (k + 8);
+        assert!(published_row_schedule(&commands, weight_len, spec, rows));
+        assert!(!published_row_schedule(&commands, weight_len, spec, rows + 1));
+        let mut bad = commands.clone();
+        bad[2].set(217, commands[3].get(217));
+        assert!(!published_row_schedule(&bad, weight_len, spec, rows));
+        let mut bad = commands;
+        bad[3].set_halves(99, (k / 2) as u32, 0x840);
+        assert!(!published_row_schedule(&bad, weight_len, spec, rows));
     }
 
     #[test]

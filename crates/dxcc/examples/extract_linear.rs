@@ -8,13 +8,18 @@ use std::path::PathBuf;
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: extract_linear GRAPH.dxnn DIR [--with-rows]";
+    let usage = "usage: extract_linear GRAPH.dxnn DIR [--with-rows | --published-rows]";
     let file = PathBuf::from(args.next().context(usage)?);
     let dir = PathBuf::from(args.next().context(usage)?);
     let rows_flag = args.next();
-    ensure!(rows_flag.as_ref().is_none_or(|arg| arg == "--with-rows") && args.next().is_none(), "{usage}");
-    let target = dxcc_target::m1a::M1a;
-    let (linear, rows) = dxcc::decode_linear_rows(&target, &dxcc_container::Dxnn::read(&file)?)?;
+    ensure!(rows_flag.as_ref().is_none_or(|arg| arg == "--with-rows" || arg == "--published-rows") && args.next().is_none(), "{usage}");
+    let file = dxcc_container::Dxnn::read(&file)?;
+    let (linear, rows) = if rows_flag.as_ref().is_some_and(|arg| arg == "--published-rows") {
+        dxcc_sim::Graph::from_dxnn(&file)?;
+        dxcc::decode_published_linear_rows(&file)?
+    } else {
+        dxcc::decode_linear_rows(&dxcc_target::m1a::M1a, &file)?
+    };
     let (n, k) = (linear.spec.n, linear.spec.k);
 
     std::fs::create_dir_all(&dir)?;
