@@ -12,7 +12,7 @@
 
 use anyhow::{Context, Result, bail};
 use dxcc_calib::FloatModel;
-use dxcc_ir::{Attr, Graph};
+use dxcc_ir::{Attr, Data, Graph};
 use dxcc_target::ConvSpec;
 use dxcc_target::m1a::LANES;
 use dxcc_target::m1a_cnn::{CnnGraph, Conv, Image, Op, Pool, PoolKind, Requant, Resize, r15, t15};
@@ -129,6 +129,10 @@ enum Layer {
     Resize {
         x: String,
         out: String,
+    },
+    Constant {
+        name: String,
+        image: Image,
     },
     /// an image the host computes and the next graph reads, `[c, h, w]`
     External {
@@ -466,6 +470,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                                             Layer::Pool { out, .. } | Layer::Concat { out, .. } | Layer::Resize { out, .. } => out == early,
                                             Layer::Split { outs, .. } => outs.iter().any(|(o, _, _)| o == early),
                                             Layer::External { name, .. } => name == early,
+                                            Layer::Constant { .. } => false,
                                         });
                                     let early_c = shape.get(early)?[0];
                                     let up_c = shape.get(&parts[up])?[0];
@@ -716,13 +721,42 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 out.push(Layer::Resize { x, out: o });
             }
             "Add" => {
-                // an addition of two images we have: an identity 1x1 convolution with the second
-                // image as its residual
-                let (a, b) = (n.inputs[0].clone(), n.inputs[1].clone());
-                let (sa, sb) = (shape.get(&a).cloned(), shape.get(&b).cloned());
-                let (Some(sa), Some(sb)) = (sa, sb) else { bail!("{}: Add of values that are not images we produce", n.name) };
-                if sa != sb {
-                    bail!("{}: Add of images of shapes {sa:?} and {sb:?}", n.name);
+                // Add uses an identity 1x1 convolution with the other operand as its residual.
+                let [a, b] = n.inputs.as_slice() else { bail!("{}: Add requires two operands", n.name) };
+                let (a, b, constant) = match (g.konst(a), g.konst(b)) {
+                    (None, None) => (a, b, None),
+                    (None, Some(t)) => (a, b, Some(t)),
+                    (Some(t), None) => (b, a, Some(t)),
+                    (Some(_), Some(_)) => bail!("{}: Add requires an image", n.name),
+                };
+                let sa = shape.get(a).cloned().with_context(|| format!("{}: Add input {a} is not an image we produce", n.name))?;
+                if let Some(t) = constant {
+                    let [c, h, w] = sa[..] else { unreachable!("image shape is CHW") };
+                    let Data::F32(values) = &t.data else {
+                        bail!("{}: Add initializer {b} must be float32", n.name);
+                    };
+                    if t.shape != [1, c, h, w] || values.len() != c * h * w {
+                        bail!("{}: Add initializer {b} must have the full image shape [1, {c}, {h}, {w}]", n.name);
+                    }
+                    if !out.iter().any(|l| matches!(l, Layer::Constant { name, .. } if name == b)) {
+                        if values.iter().any(|v| !v.is_finite()) {
+                            bail!("{}: Add initializer {b} contains a non-finite value", n.name);
+                        }
+                        // The residual multiplier then needs no zero-point correction.
+                        let step = (values.iter().fold(0.0f32, |m, x| m.max(x.abs())) / 127.0).max(f32::MIN_POSITIVE);
+                        let pixels = h * w;
+                        let mut codes = vec![0i8; c.next_multiple_of(LANES) * pixels];
+                        for ch in 0..c {
+                            for px in 0..pixels {
+                                let at = (ch / LANES * pixels + px) * LANES + ch % LANES;
+                                codes[at] = (values[ch * pixels + px] / step).round_ties_even().clamp(-127.0, 127.0) as i8;
+                            }
+                        }
+                        let image = Image { c, h, w, scale: step, constant: Some(codes), ..Default::default() };
+                        out.push(Layer::Constant { name: b.clone(), image });
+                    }
+                } else if shape.get(b) != Some(&sa) {
+                    bail!("{}: Add inputs {a} and {b} must be images of the same shape", n.name);
                 }
                 let c = sa[0];
                 let pre = n.outputs[0].clone();
@@ -737,14 +771,14 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let spec = ConvSpec { c, n: c, h: sa[1], w: sa[2], k: 1, s: 1, depthwise: false };
                 shape.insert(v.clone(), sa.clone());
                 out.push(Layer::Conv(ConvNode {
-                    x: a,
+                    x: a.clone(),
                     pre,
                     out: v,
                     spec,
                     w,
                     b: vec![0.0; c],
                     act,
-                    residual: Some(b),
+                    residual: Some(b.clone()),
                     gap: None,
                     identity: true,
                     post_add: false,
@@ -1277,7 +1311,7 @@ pub fn lower_with_inputs(
             }
             Layer::Pool { out, .. } => names.push(out.clone()),
             Layer::External { name, .. } => names.push(name.clone()),
-            Layer::Split { .. } | Layer::Concat { .. } | Layer::Resize { .. } => {}
+            Layer::Split { .. } | Layer::Concat { .. } | Layer::Resize { .. } | Layer::Constant { .. } => {}
         }
     }
     names.sort();
@@ -1359,7 +1393,11 @@ pub fn lower_with_inputs(
                     bail!("{}: a depthwise convolution of part of an image", c.out);
                 }
                 let res = rs.as_ref().map(|r| r.img);
-                let m = res.map(|ri| r15(if table && !c.post_add { images[ri].scale } else { images[ri].scale / s_out }));
+                let constant = res.is_some_and(|ri| images[ri].constant.is_some());
+                let m = res.map(|ri| {
+                    let step = images[ri].scale;
+                    r15(if (last && constant) || (table && !c.post_add) { step } else { step / s_out })
+                });
                 // the RGB normalization folds into the convolution that reads the image: with
                 // x' = code - pad, x_c = a_c x' + a_c (pad + 128) - mean_c / std_c, a_c = 1 / (255 std_c)
                 let mut cw = c.w.clone();
@@ -1476,7 +1514,7 @@ pub fn lower_with_inputs(
                         }
                     }
                 };
-                if last && (res.is_some() || c.gap.is_some()) {
+                if last && (res.is_some() && !constant || c.gap.is_some()) {
                     bail!("a residual addition or an average pool in the last layer is not lowered yet");
                 }
                 let y = images.len();
@@ -1586,6 +1624,12 @@ pub fn lower_with_inputs(
                 images.push(Image { c, h, w, scale: s0, zp: z0, ..Default::default() });
                 lq.push(q);
                 slot.insert(out, Slot { img: y, lanes });
+            }
+            Layer::Constant { name, image } => {
+                let img = images.len();
+                lq.push(vec![(image.scale, 0.0); image.c]);
+                slot.insert(name, Slot { img, lanes: (0..image.c).collect() });
+                images.push(image);
             }
             Layer::External { name, shape } => {
                 let (lo, hi) = *r.get(&name).with_context(|| format!("no range for {name}"))?;
@@ -1816,7 +1860,7 @@ fn partition(
     };
     let imported: Vec<(usize, Import)> = keep_b
         .iter()
-        .filter(|&&j| !made_in(j, true) && full.children(j).is_empty())
+        .filter(|&&j| !made_in(j, true) && full.children(j).is_empty() && full.images[j].constant.is_none())
         .map(|&j| {
             (
                 mb[&j],

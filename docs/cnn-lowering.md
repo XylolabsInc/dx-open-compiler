@@ -10,6 +10,7 @@
 | Conv | constant weights, equal strides, odd square kernels, symmetric half-width padding, no dilation: 1x1, 3x3, depthwise 3x3 with one filter per channel |
 | Activation after a Conv | ReLU, Clip(0, 6), Sigmoid, SiLU (`x * Sigmoid(x)`), LeakyReLU, HardSwish, GELU (exact or tanh), and `max(GELU(x) - c, 0)` with a scalar `c >= 0`, each with a single reader |
 | Residual Add | fused into the convolution before it, or into an added 1x1 identity convolution |
+| Constant Add | one image and one finite FP32 initializer of the same NCHW shape in either operand order. The initializer is stored as signed INT8 |
 | MaxPool, AveragePool | square kernel, equal strides, symmetric padding, floor shape; the average divides by the whole window, padding included |
 | GlobalAveragePool | after a Conv, followed by Flatten and Gemm |
 | Concat, Split | over channels |

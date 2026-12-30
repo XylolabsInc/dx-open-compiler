@@ -14,7 +14,7 @@
 //! quantization folded in; a residual addition loads the convolution input through the second
 //! operand descriptor and adds the residual codes times word 21.
 
-use crate::m1a::{LANES, SRAM_BANKS, ceil_div, sram, units};
+use crate::m1a::{BANK_UNITS, DMA, LANES, SRAM_BANKS, ceil_div, sram, units};
 use crate::m1a_conv::conv_steps_gap;
 use crate::m1a_conv::{
     self, CLS_CONV_INT8, ConvAct, ConvIo, ConvPlan, conv_command, input_convert, input_convert_pass, input_passes, pack_rows,
@@ -93,6 +93,8 @@ pub struct Image {
     pub parent: Option<(usize, u32)>,
     /// An FP32 result `[h w][lanes]` (a graph output) instead of INT8 blocks.
     pub fp32: bool,
+    /// Read-only INT8 data in 64-channel block order, copied from WEIGHT before use.
+    pub constant: Option<Vec<i8>>,
 }
 
 impl Image {
@@ -302,6 +304,16 @@ impl CnnGraph {
             }
         }
         for (i, im) in self.images.iter().enumerate() {
+            if let Some(data) = &im.constant
+                && (i == 0
+                    || im.parent.is_some()
+                    || im.fp32
+                    || self.outputs.contains(&i)
+                    || !self.children(i).is_empty()
+                    || data.len() != im.units() as usize * 64)
+            {
+                return Err(TargetError::Invalid(format!("invalid constant image {i}")));
+            }
             if let Some((p, u)) = im.parent {
                 let pi = &self.images[p];
                 let fits = if p == 0 && self.bytes_in {
@@ -324,7 +336,7 @@ impl CnnGraph {
             }
         }
         // an image is written when every image stored inside it is
-        let mut written = vec![false; self.images.len()];
+        let mut written: Vec<bool> = self.images.iter().map(|im| im.constant.is_some()).collect();
         for i in self.input_leaves() {
             written[i] = true;
         }
@@ -1993,6 +2005,33 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
         wsec.resize(wsec.len().next_multiple_of(64), 0);
     }
     let mut cmds = Vec::new();
+    // Stage read-only residuals before the input conversion starts using SRAM.
+    for (i, im) in g.images.iter().enumerate() {
+        let Some(data) = &im.constant else { continue };
+        at[i] = arena.alloc(im.units());
+        placed[i] = true;
+        let source = units(wsec.len());
+        wsec.extend(data.iter().map(|&v| v as u8));
+        for offset in (0..im.units()).step_by(BANK_UNITS as usize) {
+            let len = (im.units() - offset).min(BANK_UNITS);
+            let mut fetch = Command::default();
+            fetch.set(120, 0x3F3F_3F3F);
+            fetch.set(205, 0x3F3F_3F3F);
+            fetch.set(125, 0x40);
+            fetch.set(130, DMA);
+            fetch.set_halves(131, len, len);
+            fetch.set(132, source + offset);
+            fetch.set(133, sram(0));
+            cmds.push(fetch);
+            let mut store = Command::default();
+            store.set(0, crate::m1a::CLS_STORE_INPUT);
+            store.set(120, 0x3F3F_3F3F);
+            store.set(205, 0x3F3F_3F3F);
+            store.set(125, 2);
+            crate::m1a::store(&mut store, 139, len, at[i] + offset, sram(0));
+            cmds.push(store);
+        }
+    }
     let passes = input_passes(x0.c, x0.h, x0.w);
     if g.bytes_in {
         // the bytes as rows of 64 three-byte pixels, converted in place
@@ -2736,6 +2775,11 @@ pub fn emulate_trace(g: &CnnGraph, x: &[f32]) -> Result<Trace, TargetError> {
         }
         codes[0] = Some(Codes { h: x0.h, w: x0.w, c: x0.c, v });
     }
+    for (i, im) in g.images.iter().enumerate() {
+        if let Some(data) = &im.constant {
+            codes[i] = Some(from_blocks(data, im));
+        }
+    }
     let mut out = Vec::new();
     for (i, op) in g.ops.iter().enumerate() {
         match op {
@@ -2909,7 +2953,7 @@ mod tests {
     fn upsampling_and_concatenation_parts() {
         let r = resize_host(&codes(1, 2, 1, vec![3, -4]));
         assert_eq!((r.h, r.w, r.v.clone()), (2, 4, vec![3, 3, -4, -4, 3, 3, -4, -4]));
-        let im = |c: usize, parent: Option<(usize, u32)>| Image { c, h: 1, w: 2, scale: 1.0, zp: 0.0, parent, fp32: false };
+        let im = |c: usize, parent: Option<(usize, u32)>| Image { c, h: 1, w: 2, scale: 1.0, parent, ..Default::default() };
         let g = CnnGraph {
             images: vec![im(16, None), im(80, None), im(16, Some((1, 0))), im(16, Some((1, 2)))],
             inv: 1.0,

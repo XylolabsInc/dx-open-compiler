@@ -480,8 +480,8 @@ impl<'a> Machine<'a> {
 
     fn store(&mut self, t: &Transfer) -> Result<()> {
         let kind = t.kind.or_else(|| self.sram.tensor_kind(t.sram)).ok_or_else(|| self.error(t.word, "store has no operand type"))?;
-        // A contiguous FP32 row can move unchanged from the preceding WEIGHT fetch.
-        let source_kind = if kind == Kind::F32
+        // A contiguous tensor can move unchanged from the preceding raw WEIGHT fetch.
+        let source_kind = if matches!(kind, Kind::F32 | Kind::I8)
             && t.sram_stride == t.bytes
             && self.tiles.get(&t.sram).is_some_and(|f| f.bits == 8 && f.partial == 0 && f.len == t.total() && f.command + 1 == self.command)
         {
