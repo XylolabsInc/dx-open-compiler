@@ -2101,6 +2101,9 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
     let mut layer = if g.im2col.is_some() { 2u32 } else { 3 };
     let mut ci = 0;
     for (i, op) in g.ops.iter().enumerate() {
+        if layer > u16::MAX as u32 {
+            return unsupported("graph has too many layers");
+        }
         let pair = fused[i].as_ref();
         let pair_tail = i > 0 && fused[i - 1].is_some();
         let y = pair.map_or(op.output(), |f| f.out);
@@ -2523,6 +2526,9 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
     if let Some(reason) = cmds.iter().find_map(crate::m1a_check::unsupported_row_linear) {
         return unsupported(reason);
     }
+    if cmds.len() > u16::MAX as usize + 1 {
+        return unsupported(format!("graph has {} commands (limit 65536)", cmds.len()));
+    }
     for (i, c) in cmds.iter_mut().enumerate() {
         c.set_halves(2, c.high(2), i as u32);
         c.seal();
@@ -2890,6 +2896,19 @@ pub fn resize_host(x: &Codes) -> Codes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_command_index_overflow() {
+        let spec = ConvSpec { c: 2048, n: 2048, h: 1, w: 265000, k: 3, s: 1, depthwise: false };
+        let im = Image { c: spec.c, h: 1, w: spec.w, scale: 1.0, zp: 0.0, ..Default::default() };
+        let mut op = conv_of(0, 1, spec, None);
+        if let Op::Conv(c) = &mut op {
+            c.int8_out = false;
+        }
+        let g = graph(vec![im.clone(), im], vec![op]);
+        let err = compile(&g).unwrap_err();
+        assert!(matches!(&err, TargetError::Unsupported { what, .. } if what.contains("commands")), "{err}");
+    }
 
     fn codes(h: usize, w: usize, c: usize, v: Vec<i8>) -> Codes {
         Codes { h, w, c, v }
