@@ -124,6 +124,75 @@ fn temporal_conv_and_positional_add_tile_both_axes() {
 }
 
 #[test]
+fn cnn_rejects_malformed_convolutions_during_import_or_lowering() {
+    let mut base = Graph {
+        inputs: vec![Value { name: "x".into(), shape: vec![1, 16, 4, 4] }],
+        outputs: vec![Value { name: "y".into(), shape: vec![1, 16, 4, 4] }],
+        ..Graph::default()
+    };
+    base.consts.insert("w".into(), Tensor::f32(vec![16, 16, 1, 1], vec![0.5; 16 * 16]));
+    base.consts.insert("b".into(), Tensor::f32(vec![16], vec![0.25; 16]));
+    base.nodes.push(Node::new("conv", "Conv", &["x", "w", "b"], &["y"]));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let sample = vec![vec![1.; 16 * 4 * 4]];
+    let check = |name: &str, g: &Graph, expected: &str| {
+        let file = dir.join(format!("cnn_invalid_{name}.onnx"));
+        std::fs::write(&file, dxcc_onnx::to_bytes(g, "test")).unwrap();
+        let err = dxcc::cnn::lower(&file, &sample).err().expect(name);
+        assert!(err.to_string().contains(expected), "{name}: {err:#}");
+    };
+
+    for (name, attr, value) in [
+        ("short_stride", "strides", vec![1]),
+        ("zero_stride", "strides", vec![0, 0]),
+        ("negative_stride", "strides", vec![-1, -1]),
+        ("short_pads", "pads", vec![0, 0]),
+        ("long_pads", "pads", vec![0; 5]),
+        ("short_dilations", "dilations", vec![1]),
+        ("long_dilations", "dilations", vec![1; 3]),
+    ] {
+        let mut g = base.clone();
+        g.nodes[0].attrs.insert(attr.into(), Attr::Ints(value));
+        check(name, &g, "two positive strides, four pads and two dilations");
+    }
+    let mut g = base.clone();
+    g.nodes[0].attrs.insert("strides".into(), Attr::Int(1));
+    check("stride_type", &g, "must be integer lists");
+    for mode in ["VALID", "SAME_UPPER"] {
+        let mut g = base.clone();
+        g.nodes[0].attrs.insert("auto_pad".into(), Attr::Str(mode.into()));
+        check(mode, &g, "auto_pad must be NOTSET");
+    }
+    let mut g = base.clone();
+    g.consts.insert("w".into(), Tensor::f32(vec![16, 16, 1], vec![0.5; 16 * 16]));
+    check("rank_three", &g, "weights must be rank four");
+
+    for channels in [8, 32] {
+        let mut g = base.clone();
+        g.consts.insert("w".into(), Tensor::f32(vec![16, channels, 1, 1], vec![0.5; 16 * channels]));
+        check(&format!("channels_{channels}"), &g, "weights must match the 16 input channels");
+    }
+    for len in [15, 17] {
+        let mut g = base.clone();
+        g.consts.insert("b".into(), Tensor::f32(vec![len], vec![0.25; len]));
+        check(&format!("bias_{len}"), &g, "bias must have 16 values");
+    }
+    let mut g = base.clone();
+    g.nodes[0].inputs.truncate(1);
+    check("conv_inputs", &g, "Conv requires input, weights and a result");
+    let mut g = base.clone();
+    g.nodes[0].outputs.clear();
+    check("conv_outputs", &g, "Conv requires input, weights and a result");
+
+    let mut g = base;
+    g.nodes[0].outputs[0] = "conv".into();
+    g.nodes.push(Node::new("residual", "Add", &["conv", "x"], &[]));
+    check("add_outputs", &g, "Add requires two operands and a result");
+    g.nodes[1] = Node::new("residual", "Add", &["conv"], &["y"]);
+    check("add_inputs", &g, "Add requires two operands and a result");
+}
+
+#[test]
 fn temporal_front_covers_each_channel_group_and_frame_once() {
     let first = ConvSpec { c: 128, n: 1280, h: 1, w: 3000, k: 3, s: 1, depthwise: false };
     let second = ConvSpec { c: 1280, s: 2, ..first };

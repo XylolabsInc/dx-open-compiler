@@ -76,3 +76,19 @@ fn constant_add_rejects_broadcasting() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("Add initializer offset must have the full image shape [1, 64, 2, 5]"));
 }
+
+#[test]
+fn constant_add_rejects_overflowing_intermediate_multiplier() {
+    let shape = [1, 64, 2, 5];
+    let mut g = graph(shape.to_vec(), &shape, false, true);
+    g.nodes.remove(0);
+    g.nodes[0].inputs[0] = "x".into();
+    let sample: Vec<_> = (0..shape.iter().product()).map(|i| if i % 2 == 0 { 1e35f32 } else { -1e35 }).collect();
+    // The float sum is exactly zero, so its quantization step is tiny even though the
+    // constant itself needs a large step.
+    g.consts.insert("offset".into(), Tensor::f32(shape.to_vec(), sample.iter().map(|&v| -v).collect()));
+    let onnx = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cnn_add_multiplier_overflow.onnx");
+    std::fs::write(&onnx, dxcc_onnx::to_bytes(&g, "test")).unwrap();
+    let err = dxcc::cnn::lower(&onnx, &[sample]).err().expect("an infinite residual multiplier must be rejected");
+    assert!(err.to_string().contains("residual multiplier must be finite"), "{err:#}");
+}

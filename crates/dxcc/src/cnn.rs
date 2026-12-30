@@ -10,7 +10,7 @@
 //! residual addition fuse into the convolution command; its result is requantized for the next
 //! layer (FORMAT.md section 4d).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use dxcc_calib::FloatModel;
 use dxcc_ir::{Attr, Data, Graph};
 use dxcc_target::ConvSpec;
@@ -219,6 +219,17 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
     let mut shape: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     shape.insert(input.name.clone(), input.shape[1..].to_vec());
     let mut done: Vec<bool> = selected(g, cut)?.iter().map(|k| !k).collect();
+    // Residual fusion reads an Add's operands and result before visiting the Add itself.
+    for (n, &skip) in g.nodes.iter().zip(&done) {
+        if skip {
+            continue;
+        }
+        match n.op_type.as_str() {
+            "Conv" => ensure!(n.inputs.len() >= 2 && !n.outputs.is_empty(), "{}: Conv requires input, weights and a result", n.name),
+            "Add" => ensure!(n.inputs.len() == 2 && !n.outputs.is_empty(), "{}: Add requires two operands and a result", n.name),
+            _ => {}
+        }
+    }
     let mut out = Vec::new();
     for v in g.inputs.iter().filter(|v| g.konst(&v.name).is_none() && v.name != input.name) {
         if v.shape.len() != 4 || v.shape[0] != 1 {
@@ -316,8 +327,9 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let x = n.inputs[0].clone();
                 let xs = shape.get(&x).cloned().with_context(|| format!("{}: input {x} is not an image we produce", n.name))?;
                 let wt = g.konst(&n.inputs[1]).context("Conv weights must be constant")?;
+                let [nout, cg, kh, kw] = wt.shape[..] else { bail!("{}: Conv weights must be rank four", n.name) };
+                ensure!(nout > 0, "{}: Conv must produce channels", n.name);
                 let wd = wt.to_f32().context("Conv weights must be float")?;
-                let (nout, cg, kh, kw) = (wt.shape[0], wt.shape[1], wt.shape[2], wt.shape[3]);
                 let group = n.int("group").unwrap_or(1) as usize;
                 let c = xs[0];
                 let depthwise = group > 1 && group == c && cg == 1 && nout == c;
@@ -327,10 +339,26 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 if (group != 1 && !depthwise) || (kh != kw && !temporal) {
                     bail!("{}: grouped or non-square convolutions are not lowered yet", n.name);
                 }
+                ensure!(depthwise || cg == c, "{}: Conv weights must match the {c} input channels", n.name);
+                ensure!(
+                    n.attrs.get("auto_pad").is_none_or(|a| matches!(a, Attr::Str(s) if s == "NOTSET")),
+                    "{}: Conv auto_pad must be NOTSET",
+                    n.name
+                );
                 let k = kw;
+                ensure!(
+                    ["strides", "pads", "dilations"].iter().all(|&key| !n.attrs.contains_key(key) || n.ints(key).is_some()),
+                    "{}: Conv strides, pads and dilations must be integer lists",
+                    n.name
+                );
                 let st = attr_ints(n, "strides").unwrap_or(vec![1, 1]);
                 let pads = attr_ints(n, "pads").unwrap_or(vec![0; 4]);
                 let dil = attr_ints(n, "dilations").unwrap_or(vec![1, 1]);
+                ensure!(
+                    st.len() == 2 && st.iter().all(|&s| s > 0) && pads.len() == 4 && dil.len() == 2,
+                    "{}: Conv needs two positive strides, four pads and two dilations",
+                    n.name
+                );
                 let valid = if temporal {
                     matches!(st.as_slice(), [1, 1 | 2]) && pads == [0, 1, 0, 1]
                 } else {
@@ -347,6 +375,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     Some(bn) => g.konst(bn).and_then(|t| t.to_f32()).context("Conv bias must be constant")?,
                     None => vec![0.0; nout],
                 };
+                ensure!(b.len() == nout, "{}: Conv bias must have {nout} values", n.name);
                 let mut w = vec![0f32; nout * cg * k * k];
                 for o in 0..nout {
                     for ch in 0..cg {
@@ -1415,6 +1444,7 @@ pub fn lower_with_inputs(
                     let step = images[ri].scale;
                     r15(if (last && constant) || (table && !c.post_add) { step } else { step / s_out })
                 });
+                ensure!(m.is_none_or(f32::is_finite), "{}: residual multiplier must be finite", c.out);
                 // the RGB normalization folds into the convolution that reads the image: with
                 // x' = code - pad, x_c = a_c x' + a_c (pad + 128) - mean_c / std_c, a_c = 1 / (255 std_c)
                 let mut cw = c.w.clone();

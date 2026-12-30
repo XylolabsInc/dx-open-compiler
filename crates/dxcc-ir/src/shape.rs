@@ -175,14 +175,19 @@ fn infer(g: &Graph, n: &Node) -> Option<Shape> {
             let pads = n.ints("pads").map(|v| v.to_vec()).unwrap_or(vec![0; 2 * sp]);
             let strides = n.ints("strides").map(|v| v.to_vec()).unwrap_or(vec![1; sp]);
             let dil = n.ints("dilations").map(|v| v.to_vec()).unwrap_or(vec![1; sp]);
+            if pads.len() != 2 * sp || strides.len() != sp || dil.len() != sp || strides.iter().chain(&dil).any(|&v| v <= 0) {
+                return None;
+            }
             let mut out = vec![x[0], w[0]];
             for i in 0..sp {
-                let span = dil[i] * (w[2 + i] as i64 - 1) + 1;
-                let len = x[2 + i] as i64 + pads[i] + pads[sp + i] - span;
+                let kernel = i64::try_from(w[2 + i]).ok()?;
+                let span = dil[i].checked_mul(kernel - 1)?.checked_add(1)?;
+                let input = i64::try_from(x[2 + i]).ok()?;
+                let len = input.checked_add(pads[i])?.checked_add(pads[sp + i])?.checked_sub(span)?;
                 if len < 0 {
                     return None;
                 }
-                out.push((len / strides[i] + 1) as usize);
+                out.push(usize::try_from((len / strides[i]).checked_add(1)?).ok()?);
             }
             Some(out)
         }
