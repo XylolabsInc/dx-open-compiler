@@ -1154,6 +1154,9 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 if seg == 0 || count == 0 {
                     k.fail(format!("PE{pe} scale and bias load is empty"));
                 }
+                if count * seg > SCALE_UNITS {
+                    k.fail(format!("PE{pe} scale and bias load exceeds scale memory"));
+                }
                 k.dram(if pe == 0 { "scale load" } else { "PE1 scale load" }, Region::Weight, c.get(base + 2), extent);
                 k.dram(if pe == 0 { "bias load" } else { "PE1 bias load" }, Region::Weight, c.get(base + 4), extent);
                 // The biases follow the scales, so their distance is the number of scale units. The
@@ -1182,6 +1185,28 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::m1a_graph::{Pwl, TwoPlaneFfn, two_plane_ffn};
+
+    #[test]
+    fn combined_scale_and_bias_segments_must_fit_scale_memory() {
+        use crate::ConvSpec;
+        use crate::m1a::scale_load_at;
+        use crate::m1a_conv::{ConvIo, conv_command, conv_plan};
+
+        let p = conv_plan(ConvSpec { c: 64, n: 64, h: 2, w: 2, k: 1, s: 1, depthwise: false }).unwrap();
+        let cmd = conv_command(&p, &ConvIo::single(&p), None);
+        let r = Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+        for (count, seg) in [(1, 256), (2, 128), (1, 257), (2, 129)] {
+            let mut cmd = cmd.clone();
+            scale_load_at(&mut cmd, (0, 1024), count, seg, seg, 0, 0);
+            cmd.seal();
+            let issues = check(&[cmd], &r);
+            if u64::from(count * seg) <= SCALE_UNITS {
+                assert!(issues.is_empty(), "{issues:?}");
+            } else {
+                assert!(issues.iter().any(|i| i.contains("scale and bias load exceeds scale memory")), "{issues:?}");
+            }
+        }
+    }
 
     fn ffn() -> (Vec<Command>, Regions) {
         let (d, f) = (128, 256);

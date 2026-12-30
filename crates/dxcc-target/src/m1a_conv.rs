@@ -414,6 +414,8 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
     } else {
         [rows_for(&p, p.out_rows[0]), rows_for(&p, p.out_rows[1])]
     };
+    p.check_scale_capacity(residual, int8_out)?;
+    p.check_residual_load(residual)?;
     if !chan_split && !depthwise && n16 > LANES && !n16.is_multiple_of(LANES) {
         p.prefetch = true;
     }
@@ -604,6 +606,14 @@ fn tiles(b: ConvPlan, residual: bool, int8_out: bool, by_size: bool) -> Result<V
     let pe_first = [0, pe_units[0] * LANES];
     let pe_end = |pe: usize| if pe == 1 || !chan_split { n16 } else { pe_units[0] * LANES };
     let rows = if chan_split { [(0, b.ho), (0, b.ho)] } else { [(0, b.ho / 2), (b.ho / 2, b.ho)] };
+    let mut p = b;
+    p.chan_split = chan_split;
+    p.out_rows = rows;
+    p.in_rows = if chan_split { [rows_for(&p, rows[0]), (0, 0)] } else { [rows_for(&p, rows[0]), rows_for(&p, rows[1])] };
+    p.mem0 = if chan_split { pe_first } else { [0, 0] };
+    p.mem_n = if chan_split { [pe_units[0] * LANES, n16 - pe_units[0] * LANES] } else { [n16, n16] };
+    p.check_scale_capacity(residual, int8_out)?;
+    p.check_residual_load(residual)?;
     for t in 2..=units.max(2) {
         let split = |pe: usize| -> Vec<(usize, usize)> {
             let u = pe_units[pe];
@@ -625,10 +635,6 @@ fn tiles(b: ConvPlan, residual: bool, int8_out: bool, by_size: bool) -> Result<V
         if by_size && pe0.iter().chain(&pe1).any(|&(_, c)| c < 2 * LANES) {
             break;
         }
-        let mut p = b.clone();
-        p.chan_split = chan_split;
-        p.out_rows = rows;
-        p.in_rows = if chan_split { [rows_for(&p, rows[0]), (0, 0)] } else { [rows_for(&p, rows[0]), rows_for(&p, rows[1])] };
         let wmax = |v: &[(usize, usize)]| v.iter().map(|&(_, c)| p.w_bytes(c)).max().unwrap_or(0);
         let (w0, w1) = (wmax(&pe0), if chan_split { wmax(&pe1) } else { 0 });
         if (!chan_split && w0 > TILE_WEIGHT_BYTES) || w0.max(w1) > SPLIT_TILE_WEIGHT_BYTES && chan_split {
@@ -695,8 +701,6 @@ fn tiles(b: ConvPlan, residual: bool, int8_out: bool, by_size: bool) -> Result<V
             }
             q.chans = [pe0[i].1, pe1[i].1];
             q.ch0 = [pe0[i].0, pe1[i].0];
-            q.mem0 = if chan_split { pe_first } else { [0, 0] };
-            q.mem_n = if chan_split { [pe_units[0] * LANES, n16 - pe_units[0] * LANES] } else { [n16, n16] };
             q.first = i == 0;
             q.fetch = true;
             q.load = i == 0 || per_set_in;
@@ -708,6 +712,32 @@ fn tiles(b: ConvPlan, residual: bool, int8_out: bool, by_size: bool) -> Result<V
 }
 
 impl ConvPlan {
+    /// The number of channels each scale load writes. In a shared channel split, PE1 reads
+    /// PE0's memory, which therefore holds every channel.
+    fn scale_channels(&self, residual: bool, int8_out: bool) -> [usize; 2] {
+        if int8_out && !residual && !self.single() { self.mem_n } else { [if self.chan_split { self.n16() } else { self.mem_n[0] }, 0] }
+    }
+
+    fn check_scale_capacity(&self, residual: bool, int8_out: bool) -> Result<(), TargetError> {
+        if self.scale_channels(residual, int8_out).into_iter().any(|n| n > 2 * SCALE_CHANNELS_PER_PE) {
+            return unsupported("convolution exceeds scale memory");
+        }
+        Ok(())
+    }
+
+    fn input_is_contiguous(&self, pe: usize) -> bool {
+        let (a, b) = self.in_rows[pe];
+        b - a == self.spec.h && self.in_cols == (0, self.spec.w)
+    }
+
+    fn check_residual_load(&self, residual: bool) -> Result<(), TargetError> {
+        let pes = if self.single() || self.chan_split { 1 } else { 2 };
+        if residual && self.cp / LANES > 0x3f && (0..pes).any(|pe| !self.input_is_contiguous(pe)) {
+            return unsupported("convolution exceeds residual input load block count");
+        }
+        Ok(())
+    }
+
     /// The layer's last 64-channel group is partial and shares a tile with full groups.
     fn prefetch_needed(&self, chan_split: bool) -> bool {
         let n16 = self.n16();
@@ -717,13 +747,16 @@ impl ConvPlan {
 
 /// Passes over output rows: each PE's half of the rows in the fewest passes (at least two) whose
 /// two bank sets fit SRAM after the weights; the first passes take one row more [R].
-fn passes(b: ConvPlan, residual: bool, int8_out: bool) -> Result<Vec<ConvPlan>, TargetError> {
+fn passes(mut b: ConvPlan, residual: bool, int8_out: bool) -> Result<Vec<ConvPlan>, TargetError> {
     let n16 = b.n16();
     let half = b.ho / 2;
     let wb = b.w_banks(n16);
     if b.w_bytes(n16) > TILE_WEIGHT_BYTES {
         return unsupported("row passes with output-channel tiles");
     }
+    b.chans = [n16, n16];
+    b.mem_n = b.chans;
+    b.check_scale_capacity(residual, int8_out)?;
     for np in 2..=half {
         let (base, extra) = (half / np, half % np);
         let mut cuts = Vec::new();
@@ -733,15 +766,13 @@ fn passes(b: ConvPlan, residual: bool, int8_out: bool) -> Result<Vec<ConvPlan>, 
             cuts.push((a, a + r));
             a += r;
         }
-        let mut p = b.clone();
-        p.chans = [n16, n16];
-        p.mem_n = [n16, n16];
         let mut steps = Vec::new();
         let mut need = [0usize; 3];
         for &(a, e) in &cuts {
-            let mut q = p.clone();
+            let mut q = b.clone();
             q.out_rows = [(a, e), (half + a, half + e)];
             q.in_rows = [rows_for(&q, q.out_rows[0]), rows_for(&q, q.out_rows[1])];
+            q.check_residual_load(residual)?;
             for pe in 0..2 {
                 need[0] = need[0].max(banks(q.in_bytes(pe)));
                 need[1] = need[1].max(banks(q.out_bytes(pe, int8_out)));
@@ -1086,12 +1117,10 @@ fn pe1_own_scales(p: &ConvPlan, io: &ConvIo) -> bool {
 
 /// The layer's scale and bias loads (its first command, or its prefetch command).
 fn scale_loads(x: &mut Command, p: &ConvPlan, io: &ConvIo) {
-    // under a channel split without its own memories PE1 reads PE0's, which holds every channel
-    let shared = p.chan_split && !pe1_own_scales(p, io);
-    let n0 = if shared { p.n16() } else { p.mem_n[0] };
+    let [n0, n1] = p.scale_channels(io.residual.is_some(), io.int8_out);
     scale_load(x, io, 144, n0 as u32, p.mem0[0] as u32, SCALE_BASES[0]);
-    if pe1_own_scales(p, io) {
-        scale_load(x, io, 150, p.mem_n[1] as u32, p.mem0[1] as u32, SCALE_BASES[1]);
+    if n1 != 0 {
+        scale_load(x, io, 150, n1 as u32, p.mem0[1] as u32, SCALE_BASES[1]);
     }
 }
 
@@ -1106,12 +1135,12 @@ fn input_loads(x: &mut Command, p: &ConvPlan, io: &ConvIo) {
             // PE1 reads PE0's copy of the input
             continue;
         }
-        let (ra, rb) = p.in_rows[pe];
+        let (ra, _) = p.in_rows[pe];
         // a depthwise channel split reads only the PE's own channel blocks
         let mut blocks = if dw_split { p.pe_lanes(pe) / LANES } else { p.cp / LANES } as u32;
         let mut inpx = p.in_pixels(pe) as u32;
         let mut stride = if blocks > 1 { (h * w) as u32 } else { inpx };
-        if (rb - ra) == h && p.in_cols == (0, w) && blocks > 1 {
+        if p.input_is_contiguous(pe) && blocks > 1 {
             // a PE that reads every row loads all blocks as one run [R]
             inpx *= blocks;
             stride = inpx;
@@ -1655,6 +1684,45 @@ pub fn compile_conv(spec: ConvSpec, d: &ConvData) -> Result<NpuGraph, TargetErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_one_row_layers_reload_scales_per_channel_tile() {
+        for (w, c, n, int8) in [(1, 64, 4160, false), (189, 1280, 10240, false), (64, 256, 8320, true)] {
+            let spec = ConvSpec { c, n, h: 1, w, k: 1, s: 1, depthwise: false };
+            let steps = conv_steps(spec, false, int8).unwrap();
+            assert!(steps.iter().filter(|p| p.first).count() > 1, "{spec:?}");
+            for p in steps.iter().filter(|p| p.first) {
+                let io = ConvIo { int8_out: int8, ..ConvIo::single(p) };
+                let cmd = conv_command(p, &io, None);
+                for at in [144, 150] {
+                    assert!((cmd.low(at) & 0x3fff) as usize * 16 <= 2 * SCALE_CHANNELS_PER_PE, "{spec:?}, word {at}");
+                }
+            }
+        }
+        let fits = ConvSpec { c: 16, n: 4096, h: 1, w: 1, k: 1, s: 1, depthwise: false };
+        assert!(conv_plan(fits).is_ok());
+        assert!(conv_plan_with(ConvSpec { n: 8192, ..fits }, false, true).is_ok());
+    }
+
+    #[test]
+    fn residual_load_rejects_only_unencodable_block_count() {
+        let dense = ConvSpec { c: 4096, n: 4096, h: 2, w: 2, k: 1, s: 1, depthwise: false };
+        assert!(conv_steps(dense, true, false).unwrap_err().to_string().contains("block count"));
+
+        let full = ConvSpec { k: 3, depthwise: true, ..dense };
+        let p = conv_plan_with(full, true, true).unwrap();
+        let io = ConvIo { int8_out: true, residual: Some((1000, 1.)), ..ConvIo::single(&p) };
+        let cmd = conv_command(&p, &io, None);
+        assert_eq!((cmd.high(126), cmd.high(211)), (0x0301, 0x0301));
+
+        let partial = ConvSpec { h: 4, ..full };
+        assert!(conv_plan_with(partial, true, true).unwrap_err().to_string().contains("block count"));
+        assert!(passes(base_plan(partial, true, false).unwrap(), true, true).unwrap_err().to_string().contains("block count"));
+        let fits = ConvSpec { c: 4032, n: 4032, ..partial };
+        let p = conv_plan_with(fits, true, true).unwrap();
+        let cmd = conv_command(&p, &io, None);
+        assert_eq!((cmd.high(126), cmd.high(211)), (0x033f, 0x033f));
+    }
 
     fn cmds(spec: ConvSpec) -> Vec<Command> {
         let p = conv_plan(spec).unwrap();
