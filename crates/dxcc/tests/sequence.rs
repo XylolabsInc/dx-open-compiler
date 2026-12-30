@@ -6,6 +6,8 @@
 use dxcc::npy;
 use dxcc_container::Dxnn;
 use dxcc_ir::{Attr, Graph, Node, Tensor, Value};
+use dxcc_onnx::proto::{ModelProto, TypeValue, data_type};
+use prost::Message;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -198,4 +200,104 @@ fn per_frame_interleaved_cross_keys_and_values() {
     let mut g = graph(SHORT, 8 * C);
     let y = linear(&mut g, &input(SHORT, 712), "seq", "result", 8 * C, 11, false);
     check(&g, "grouped", "%9", &y, 0.9999, 0.02);
+}
+
+#[test]
+fn wide_projection_compiles_and_simulates() {
+    let mut g = graph(1, 4160);
+    let y = linear(&mut g, &input(1, 712), "seq", "result", 4160, 11, true);
+    check(&g, "wide", "%9", &y, 0.9999, 0.13);
+}
+
+fn reject(model: &ModelProto, name: &str, sample: &[f32], error: &str) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let onnx = dir.join(format!("sequence_invalid_{name}.onnx"));
+    let calib = onnx.with_extension("npy");
+    std::fs::write(&onnx, model.encode_to_vec()).unwrap();
+    npy::write_f32(&calib, &[1, sample.len() / C, C], sample).unwrap();
+    let err = dxcc::sequence::compile(&onnx, &calib).unwrap_err();
+    assert!(err.to_string().contains(error), "{name}: {err:#}");
+}
+
+fn single_projection() -> Graph {
+    let mut g = graph(1, C);
+    linear(&mut g, &input(1, 712), "seq", "result", C, 11, true);
+    g
+}
+
+#[test]
+fn rejects_non_finite_projection_parameters() {
+    for (name, initializer, value) in [("nan_weight", "result_w", f32::NAN), ("inf_bias", "result_b", f32::NEG_INFINITY)] {
+        let mut g = single_projection();
+        let t = g.consts.get_mut(initializer).unwrap();
+        let mut data = t.to_f32().unwrap();
+        data[0] = value;
+        *t = Tensor::f32(t.shape.clone(), data);
+        reject(&dxcc_onnx::to_model(&g, "test"), name, &input(1, 51), "projection weights and bias must be finite");
+    }
+
+    let x = input(2, 51);
+    let mut g = graph(2, C);
+    let hidden = linear(&mut g, &x, "seq", "up", C, 19, true);
+    g.nodes.push(Node::new("gelu", "Gelu", &["up"], &["activated"]));
+    linear(&mut g, &hidden, "activated", "result", C, 17, false);
+    g.consts.insert("result_w".into(), Tensor::f32(vec![C, C], vec![f32::NAN; C * C]));
+    reject(&dxcc_onnx::to_model(&g, "test"), "mlp_output", &x, "projection weights and bias must be finite");
+
+    let (mut g, _) = attention::<SHORT>();
+    g.consts.insert("result_b".into(), Tensor::f32(vec![C], vec![f32::INFINITY; C]));
+    reject(&dxcc_onnx::to_model(&g, "test"), "attention_output", &input(SHORT, 51), "projection weights and bias must be finite");
+}
+
+#[test]
+fn rejects_projection_prefix_overflow_from_finite_inputs() {
+    let mut g = single_projection();
+    g.consts.insert("result_w".into(), Tensor::f32(vec![C, C], vec![f32::MAX; C * C]));
+    let sample: Vec<_> = input(1, 51).into_iter().map(|v| v * 1e5).collect();
+    reject(&dxcc_onnx::to_model(&g, "test"), "prefix_overflow", &sample, "quantized projection scale and bias must be finite");
+}
+
+#[test]
+fn rejects_non_fp32_sequence_tensors() {
+    let g = single_projection();
+    let x = input(1, 51);
+    for (name, output, ty) in [("fp16_input", false, data_type::FLOAT16), ("i64_output", true, data_type::INT64)] {
+        let mut model = dxcc_onnx::to_model(&g, "test");
+        let raw = model.graph.as_mut().unwrap();
+        let value = if output { &mut raw.output[0] } else { &mut raw.input[0] };
+        let Some(TypeValue::TensorType(t)) = &mut value.r#type.as_mut().unwrap().value else { unreachable!() };
+        t.elem_type = Some(ty);
+        reject(&model, name, &x, "sequence tensors must be FP32");
+    }
+    for (name, initializer, ty) in [
+        ("i64_weight", "result_w", data_type::INT64),
+        ("i64_bias", "result_b", data_type::INT64),
+        ("fp64_weight", "result_w", data_type::DOUBLE),
+    ] {
+        let mut model = dxcc_onnx::to_model(&g, "test");
+        let t = model.graph.as_mut().unwrap().initializer.iter_mut().find(|t| t.name.as_deref() == Some(initializer)).unwrap();
+        let len = t.raw_data.take().unwrap().len() / 4;
+        t.data_type = Some(ty);
+        if ty == data_type::DOUBLE {
+            t.double_data = vec![1.; len];
+        } else {
+            t.int64_data = vec![1; len];
+        }
+        reject(&model, name, &x, "sequence weights and biases must be FP32");
+    }
+}
+
+#[test]
+fn rejects_unnamed_sequence_input_and_output() {
+    for (name, output) in [("unnamed_input", false), ("unnamed_output", true)] {
+        let mut g = single_projection();
+        if output {
+            g.outputs[0].name.clear();
+            g.nodes.last_mut().unwrap().outputs[0].clear();
+        } else {
+            g.inputs[0].name.clear();
+            g.nodes[0].inputs[0].clear();
+        }
+        reject(&dxcc_onnx::to_model(&g, "test"), name, &input(1, 51), "sequence tensors must be named");
+    }
 }

@@ -417,6 +417,7 @@ dependencies = [
  "dxcc-quant",
  "dxcc-sim",
  "dxcc-target",
+ "prost",
  "rayon",
  "serde_json",
  "sha2",

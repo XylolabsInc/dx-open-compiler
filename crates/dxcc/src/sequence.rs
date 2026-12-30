@@ -7,12 +7,14 @@
 use crate::npy;
 use anyhow::{Context, Result, bail, ensure};
 use dxcc_calib::FloatModel;
-use dxcc_ir::{Attr, FoldAddBias, Graph, LowerLinear, Node, Op, Pass, Value};
+use dxcc_ir::{Attr, Data, FoldAddBias, Graph, LowerLinear, Node, Op, Pass, Value};
+use dxcc_onnx::proto::{TypeValue, data_type};
 use dxcc_quant::numerics::{InputQuant, fold_prefix, r15, weight_step};
 use dxcc_quant::{Matrix, MinMax, WeightQuantizer};
 use dxcc_target::m1a_cnn::{self, Attention, CnnGraph, Conv, Head, Image, Op as Step};
 use dxcc_target::m1a_conv::ConvAct;
 use dxcc_target::{ConvSpec, NpuGraph};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 fn image(t: usize, c: usize) -> Image {
@@ -36,7 +38,11 @@ fn producer<'a>(g: &'a Graph, value: &str, op: &str, arity: usize) -> Result<&'a
 
 fn projection<'a>(g: &'a Graph, value: &str, k: usize, n: usize) -> Result<&'a Node> {
     let a = producer(g, value, "MatMul", 2)?;
-    ensure!(matches!(a.op,Op::Linear{k:ki,n:no,..} if (ki,no)==(k,n)), "expected a constant [{k},{n}] matrix for {value}");
+    let Op::Linear { k: ki, n: no, weight, bias } = &a.op else {
+        bail!("expected a constant [{k},{n}] matrix for {value}");
+    };
+    ensure!((*ki, *no) == (k, n), "expected a constant [{k},{n}] matrix for {value}");
+    ensure!(weight.iter().chain(bias.iter().flatten()).all(|x| x.is_finite()), "{value}: projection weights and bias must be finite");
     Ok(a)
 }
 
@@ -51,6 +57,7 @@ fn project(cnn: &mut CnnGraph, a: &Node, x: usize, iq: &InputQuant, steps: Optio
             bias[i] = r15(bias[i] / steps[i / 64]);
         }
     }
+    ensure!(scale.iter().chain(&bias).all(|x| x.is_finite()), "{}: quantized projection scale and bias must be finite", a.outputs[0]);
     let t = cnn.images[x].w;
     let y = cnn.images.len();
     let int8_out = steps.is_some() || !matches!(act, ConvAct::None);
@@ -214,9 +221,54 @@ fn mlp(g: &Graph, model: &Path, data: &[f32], cnn: &mut CnnGraph, iq: &InputQuan
     Ok(())
 }
 
+fn load(model: &Path) -> Result<Graph> {
+    let model = dxcc_onnx::decode_model(&std::fs::read(model)?)?;
+    let raw = model.graph.as_ref().context("model has no graph")?;
+    let g = dxcc_onnx::from_model(&model)?;
+    for value in raw.input.iter().filter(|v| !g.consts.contains_key(v.name.as_deref().unwrap_or_default())).chain(&raw.output) {
+        let name = value.name.as_deref().unwrap_or_default();
+        ensure!(!name.is_empty(), "sequence tensors must be named");
+        let ty = value.r#type.as_ref().and_then(|t| t.value.as_ref());
+        ensure!(
+            matches!(ty, Some(TypeValue::TensorType(t)) if t.elem_type == Some(data_type::FLOAT)),
+            "{name}: sequence tensors must be FP32"
+        );
+    }
+    // The general ONNX importer also converts DOUBLE tensors to Data::F32.
+    let non_fp32: BTreeSet<_> = raw
+        .initializer
+        .iter()
+        .filter(|t| t.data_type != Some(data_type::FLOAT))
+        .filter_map(|t| t.name.as_deref())
+        .chain(raw.node.iter().filter_map(|n| {
+            if n.op_type.as_deref() != Some("Constant") || !matches!(n.domain.as_deref(), None | Some("")) {
+                return None;
+            }
+            let t = n.attribute.iter().find_map(|a| a.t.as_ref())?;
+            (t.data_type != Some(data_type::FLOAT)).then_some(n.output.first()?.as_str())
+        }))
+        .collect();
+    for n in &g.nodes {
+        ensure!(n.outputs.len() == 1 && !n.inputs.is_empty(), "unsupported sequence node {}", n.name);
+        if n.is("MatMul") || n.is("Add") {
+            for name in &n.inputs {
+                let Some(v) = g.konst(name) else { continue };
+                ensure!(
+                    matches!(&v.data, Data::F32(_)) && !non_fp32.contains(name.as_str()),
+                    "{name}: sequence weights and biases must be FP32"
+                );
+                if n.is("Add") {
+                    ensure!(v.shape.len() <= 3 && v.shape.iter().rev().skip(1).all(|&d| d == 1), "expected a channel bias");
+                }
+            }
+        }
+    }
+    Ok(g)
+}
+
 /// Compile a static sequence block, retaining both logical and encoded shapes.
 pub fn compile(model: &Path, calib: &Path) -> Result<(NpuGraph, Value, Value)> {
-    let mut g = dxcc_onnx::load(model)?;
+    let mut g = load(model)?;
     ensure!(g.inputs.len() == 1 && g.outputs.len() == 1, "expected one sequence input and output");
     let (x, y) = (g.inputs[0].clone(), g.outputs[0].clone());
     for v in [&x, &y] {
@@ -228,14 +280,6 @@ pub fn compile(model: &Path, calib: &Path) -> Result<(NpuGraph, Value, Value)> {
     }
     let (t, c) = (x.shape[1], x.shape[2]);
     ensure!(y.shape[1] == t, "sequence length changed");
-    for n in &g.nodes {
-        ensure!(n.outputs.len() == 1 && !n.inputs.is_empty(), "unsupported sequence node {}", n.name);
-        if n.is("Add") {
-            for v in n.inputs.iter().filter_map(|name| g.konst(name)) {
-                ensure!(v.shape.len() <= 3 && v.shape.iter().rev().skip(1).all(|&d| d == 1), "expected a channel bias");
-            }
-        }
-    }
     LowerLinear.run(&mut g)?;
     FoldAddBias.run(&mut g)?;
     let a = npy::read(calib)?;
