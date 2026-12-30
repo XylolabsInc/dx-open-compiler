@@ -77,7 +77,8 @@ main ones:
 
 | Command | Use |
 | --- | --- |
-| `compile` | ONNX to DXNN. `--plus` selects per-group quantization, with `--bits 7/6/5/4/2` and `--importance` from a llama.cpp imatrix |
+| `compile` | Compile supported ONNX models, including single constant-weight MatMul and 1×1 Conv projections. `--prefill-seq` selects fixed-row prefill. `--plus` selects per-group quantization, with `--bits 7/6/5/4/2` and `--importance` from a llama.cpp imatrix |
+| `linear`, `prefill-linear` | Rebuild decode and fixed-row prefill projections from prepared quantized weights and scales |
 | `cnn` | INT8 CNNs in one graph (`--rgb`, `--resident`, `--calib-method`, `--emulate`) |
 | `ffn2`, `sconv`, `mega`, `lfm-chain`, `gemma4-mega` | Fused LLM blocks built from prepared weight directories |
 | `pack` | Repack weights to 7, 6, 5, 4 or 2 bits (`--unpack` restores INT8) |
@@ -89,6 +90,10 @@ main ones:
 LLM packs come from the scripts in `tools/llm/`: `qwen3_plus.py build
 --bits-map` sets per-group weight widths and `bits_search.py` picks them for a
 size budget ([quantization guide](docs/quantization-and-calibration.md#mixed-widths-and-importance-matrices)).
+The published-pack sweep rebuilt 4,102 of 4,106 projection paths from prepared
+tensors across 35 packs, with bit-for-bit simulator matches. ONNX compilation
+calibrates and quantizes the projection. Whole attention graphs with a KV cache
+still run on the host.
 Multi-input CNNs take extra calibration arrays through repeated
 `--calib-extra` ([CNN lowering](docs/cnn-lowering.md)).
 
