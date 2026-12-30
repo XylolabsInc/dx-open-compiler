@@ -134,6 +134,37 @@ fn prefill_rows(t: &Files, file: &str, x: &[f32], k: usize) -> Vec<f32> {
 }
 
 #[test]
+fn compile_prefill_splits_inputs_wider_than_one_linear_command() {
+    let t = Files::new("compile-prefill-wide-k");
+    let (k, n, rows) = (12544, 64, 16);
+    let columns = [0, k / 4, k / 2, k - 1];
+    let mut weights = vec![0.0; n * k];
+    for (i, row) in weights.chunks_exact_mut(k).enumerate() {
+        row[columns[i % columns.len()]] = if i % 2 == 0 { 1.0 } else { -1.0 };
+    }
+    fs::write(t.0.join("model.onnx"), dxcc_onnx::linear_model(k, n, &weights, None, false, 18)).unwrap();
+    npy::write_f32(t.0.join("calib.npy"), &[2, k], &[vec![-1.0; k], vec![1.0; k]].concat()).unwrap();
+    let mut args = vec!["compile", "model.onnx", "--calib", "calib.npy", "--prefill-seq", "16", "-o", "prompt.dxnn"];
+    t.cli(&args, false);
+    args.extend(["--k-split", "auto"]);
+    t.cli(&args, true);
+    t.cli(&["validate", "prompt.dxnn"], true);
+
+    let mut x = vec![0.0; rows * k];
+    for (i, row) in x.chunks_exact_mut(k).enumerate() {
+        row[columns[i % columns.len()]] = (i as f32 + 1.0) / 16.0;
+    }
+    let y = prefill_rows(&t, "prompt.dxnn", &x, k);
+    for (row, result) in x.chunks_exact(k).zip(y.chunks_exact(n)) {
+        for (i, &actual) in result.iter().enumerate() {
+            let col = columns[i % columns.len()];
+            let expected = row[col] * weights[i * k + col];
+            assert!((actual - expected).abs() < 0.02, "channel {i}: {actual}, expected {expected}");
+        }
+    }
+}
+
+#[test]
 fn prefill_linear_matches_the_decode_graph_per_row() {
     let t = Files::new("prefill-linear");
     let (k, n, rows) = (2560, 2048, 16);

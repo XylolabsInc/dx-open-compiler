@@ -1638,7 +1638,9 @@ pub fn rmsnorm_with_options(gamma: &[f32], eps: f32, fast_rsqrt: bool) -> Result
 pub fn compile_projection(spec: LinearSpec, seq: Option<usize>, data: &LinearData, chunks: usize) -> Result<NpuGraph, TargetError> {
     let LinearSpec { k, n, flat_input } = spec;
     let pixels = seq.unwrap_or(1);
-    let max_k = if seq.is_some() { 12288 } else { 32768 };
+    // Input conversion can handle the full width. The prefill linear command
+    // checks its own limit on each K group.
+    let max_k = if seq.is_some() && chunks <= 1 { 12288 } else { 32768 };
     if !(1..=128).contains(&pixels)
         || !(LANES..=65472).contains(&n)
         || !n.is_multiple_of(LANES)
