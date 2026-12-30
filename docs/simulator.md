@@ -5,8 +5,9 @@
 
 `dxcc-sim` runs one compiled graph from a DXNN v9 file on the host and computes what the card would return. It reads the commands and weights of the file, so it also finds mistakes in the command stream.
 
+The installer puts `dxcc-sim` in the same `bin` directory as `dxcc`.
+
 ```sh
-cargo build -p dxcc-sim
 dxcc-sim run graph.dxnn x.bin y.bin --frames 1
 dxcc-sim run graph.dxnn image=image.bin,calib=calib.bin y.bin
 dxcc-sim run graph.dxnn x.bin query=query.bin,key=key.bin
@@ -15,8 +16,6 @@ dxcc-sim check graph.dxnn --inputs data/in --golden data/out
 dxcc-sim coverage graph.dxnn
 dxcc-sim time graph.dxnn
 ```
-
-Put the binary on `PATH` or prefix each subcommand with `cargo run -p dxcc-sim --`.
 
 | Subcommand | Use |
 | --- | --- |

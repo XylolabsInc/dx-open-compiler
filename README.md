@@ -33,7 +33,7 @@ Set up https://github.com/XylolabsInc/dx-open-compiler by following its docs/age
 
 ## Slowstart for humans
 
-On Linux x86-64 you need only curl and tar. This installs `dxcc` in `~/.local/bin`, makes a small test model, compiles it and compares the compiled file with the original on a simulated DX-M1:
+On Linux x86-64 you need only curl and tar. This installs `dxcc` and `dxcc-sim` in `~/.local/bin`, makes a small test model, compiles it and compares the compiled file with the original on a simulated DX-M1:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/XylolabsInc/dx-open-compiler/main/scripts/install.sh | bash -s -- --prebuilt

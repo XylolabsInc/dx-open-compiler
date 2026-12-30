@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-# Install the dxcc CLI (from prebuilt Linux x86_64 release tarball or from source) into PREFIX/bin.
+# Install dxcc and dxcc-sim from a prebuilt release or source into PREFIX/bin.
 set -euo pipefail
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
@@ -91,6 +91,12 @@ if [[ $PREBUILT -eq 1 ]]; then
     install -m 0755 "$TMP_DL/dxcc" "$BIN_DIR/dxcc"
     echo "Installed prebuilt: $BIN_DIR/dxcc"
     "$BIN_DIR/dxcc" --help >/dev/null
+    # Releases before v0.5.1 ship dxcc alone.
+    if [[ -f "$TMP_DL/dxcc-sim" ]]; then
+        install -m 0755 "$TMP_DL/dxcc-sim" "$BIN_DIR/dxcc-sim"
+        echo "Installed prebuilt: $BIN_DIR/dxcc-sim"
+        "$BIN_DIR/dxcc-sim" --help >/dev/null
+    fi
 else
     if [[ -z "$HERE" || ! -f "$HERE/Cargo.toml" ]]; then
         echo "No local checkout detected. Pass --prebuilt for a zero-toolchain Linux x86_64 install, or clone https://github.com/$REPO_SLUG first." >&2
@@ -99,12 +105,14 @@ else
     command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64)." >&2; exit 1; }
 
     TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/target}"
-    cargo build --locked --release --manifest-path "$HERE/Cargo.toml" --bin dxcc
+    cargo build --locked --release --manifest-path "$HERE/Cargo.toml" --bin dxcc --bin dxcc-sim
 
     mkdir -p "$BIN_DIR"
     install -m 0755 "$TARGET_DIR/release/dxcc" "$BIN_DIR/dxcc"
-    echo "Installed: $BIN_DIR/dxcc"
+    install -m 0755 "$TARGET_DIR/release/dxcc-sim" "$BIN_DIR/dxcc-sim"
+    echo "Installed: $BIN_DIR/dxcc and $BIN_DIR/dxcc-sim"
     "$BIN_DIR/dxcc" --help >/dev/null
+    "$BIN_DIR/dxcc-sim" --help >/dev/null
 
     if [[ $RUN_CHECK -eq 1 ]]; then
         cargo test --locked --workspace --release --manifest-path "$HERE/Cargo.toml"
