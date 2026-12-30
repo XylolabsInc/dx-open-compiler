@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- Lower full-shape constant image Add and one-row convolution front ends, with time and channel tiling.
+- Add `dxcc sequence` for encoder self-attention, GELU MLPs and grouped cross projections. These paths have been tested in the simulator, not on a device.
+- Add `dxcc cnn --output-name-encoded` to preserve ONNX names and set an encoded output name.
+- Reject malformed CNN convolutions and Adds, invalid sequence tensors and projection parameters, empty preserved names, and unencodable command or memory loads.
+
 ## 0.5.1
 
 - Install `dxcc-sim` alongside `dxcc` from source and from the Linux x86-64 release archive.
