@@ -10,20 +10,20 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const C: usize = 128;
-const T: usize = 189;
+const SHORT: usize = 189;
 
-fn graph(n: usize) -> Graph {
+fn graph(t: usize, n: usize) -> Graph {
     Graph {
         opset: 20,
-        inputs: vec![Value { name: "seq".into(), shape: vec![1, T, C] }],
-        outputs: vec![Value { name: "result".into(), shape: vec![1, T, n] }],
+        inputs: vec![Value { name: "seq".into(), shape: vec![1, t, C] }],
+        outputs: vec![Value { name: "result".into(), shape: vec![1, t, n] }],
         ..Graph::default()
     }
 }
 
-fn input(seed: u32) -> Vec<f32> {
+fn input(t: usize, seed: u32) -> Vec<f32> {
     let mut s = seed;
-    (0..T * C)
+    (0..t * C)
         .map(|_| {
             s = s.wrapping_mul(1664525).wrapping_add(1013904223);
             (s >> 16) as f32 / 32768.0 - 0.85
@@ -34,10 +34,11 @@ fn input(seed: u32) -> Vec<f32> {
 // Vary signs, scale, bias and source lanes across heads. Compute FP32
 // outputs directly from the selected channels, independent of the importer.
 fn linear(g: &mut Graph, x: &[f32], from: &str, to: &str, n: usize, shift: usize, bias: bool) -> Vec<f32> {
-    let k = x.len() / T;
+    let t = g.inputs[0].shape[1];
+    let k = x.len() / t;
     let mut w = vec![0.; k * n];
     let mut b = vec![0.; n];
-    let mut y = vec![0.; T * n];
+    let mut y = vec![0.; t * n];
     for j in 0..n {
         let i = (j * 37 + shift) % k;
         let scale = if j % 3 == 0 { -1.25 } else { 1.0 } * (1. + (j / 64) as f32 * 0.125);
@@ -45,7 +46,7 @@ fn linear(g: &mut Graph, x: &[f32], from: &str, to: &str, n: usize, shift: usize
         if bias {
             b[j] = (j as f32 * 0.23).sin() * 0.13;
         }
-        for r in 0..T {
+        for r in 0..t {
             y[r * n + j] = x[r * k + i] * scale + b[j];
         }
     }
@@ -61,12 +62,13 @@ fn linear(g: &mut Graph, x: &[f32], from: &str, to: &str, n: usize, shift: usize
 }
 
 fn check(g: &Graph, name: &str, encoded: &str, expected: &[f32], cos: f64, tolerance: f32) {
+    let t = g.inputs[0].shape[1];
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let onnx = dir.join(format!("sequence_{name}.onnx"));
     let calib = onnx.with_extension("npy");
     let dxnn = onnx.with_extension("dxnn");
     std::fs::write(&onnx, dxcc_onnx::to_bytes(g, "test")).unwrap();
-    npy::write_f32(&calib, &[2, T, C], &[input(51), input(171)].concat()).unwrap();
+    npy::write_f32(&calib, &[2, t, C], &[input(t, 51), input(t, 171)].concat()).unwrap();
     let cli = || Command::new(env!("CARGO_BIN_EXE_dxcc"));
     let result = cli().arg("sequence").arg(&onnx).arg("--calib").arg(&calib).arg("-o").arg(&dxnn).output().unwrap();
     assert!(result.status.success(), "{name}: {}", String::from_utf8_lossy(&result.stderr));
@@ -87,7 +89,7 @@ fn check(g: &Graph, name: &str, encoded: &str, expected: &[f32], cos: f64, toler
         assert_eq!(a["memory"]["size"], 4 * v.shape.iter().product::<usize>());
     }
     let sim = dxcc_sim::Graph::read(&dxnn).unwrap();
-    let y = sim.run(&input(712)).unwrap();
+    let y = sim.run(&input(t, 712)).unwrap();
     assert_eq!(y.len(), expected.len());
     let cosine = dxcc::cosine(&y, expected);
     assert!(cosine > cos, "cosine {cosine}");
@@ -96,9 +98,9 @@ fn check(g: &Graph, name: &str, encoded: &str, expected: &[f32], cos: f64, toler
     }
 }
 
-fn attention() -> (Graph, Vec<f32>) {
-    let mut g = graph(C);
-    let x = input(712);
+fn attention<const T: usize>() -> (Graph, Vec<f32>) {
+    let mut g = graph(T, C);
+    let x = input(T, 712);
     g.consts.insert("split".into(), Tensor::i64(vec![4], vec![1, T as i64, 2, 64]));
     g.consts.insert("join".into(), Tensor::i64(vec![3], vec![1, T as i64, C as i64]));
     g.consts.insert("factor".into(), Tensor::f32(vec![], vec![0.125]));
@@ -144,18 +146,26 @@ fn attention() -> (Graph, Vec<f32>) {
 }
 
 #[test]
+fn full_width_attention_tiles_both_products_and_reductions() {
+    // Exercise the 128-column score tiles, 21-row reduction tiles, and two
+    // passes of 375 rows per PE with the same small pair of heads.
+    let (g, y) = attention::<1500>();
+    check(&g, "attention_long", "%513", &y, 0.999, 0.025);
+}
+
+#[test]
 fn two_heads_short_key_tile_and_unequal_pe_rows() {
-    let (g, y) = attention();
+    let (g, y) = attention::<SHORT>();
     check(&g, "attention", "%513", &y, 0.999, 0.025);
 }
 
 #[test]
 fn rejects_wrong_reduction_or_key_permutation() {
-    let (g, _) = attention();
+    let (g, _) = attention::<SHORT>();
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let onnx = dir.join("sequence_invalid.onnx");
     let calib = onnx.with_extension("npy");
-    npy::write_f32(&calib, &[1, T, C], &input(31)).unwrap();
+    npy::write_f32(&calib, &[1, SHORT, C], &input(SHORT, 31)).unwrap();
     for (node, key, val, msg) in [("prob", "axis", Attr::Int(2), "key axis"), ("keys", "perm", Attr::Ints(vec![0, 2, 1, 3]), "permutation")]
     {
         let mut bad = g.clone();
@@ -168,8 +178,8 @@ fn rejects_wrong_reduction_or_key_permutation() {
 
 #[test]
 fn time_major_gelu_mlp() {
-    let mut g = graph(C);
-    let mut hidden = linear(&mut g, &input(712), "seq", "up", 4 * C, 19, true);
+    let mut g = graph(SHORT, C);
+    let mut hidden = linear(&mut g, &input(SHORT, 712), "seq", "up", 4 * C, 19, true);
     g.nodes.push(Node::new("gelu", "Gelu", &["up"], &["activated"]));
     // Independently integrate the normal density from 0 to x.
     for z in &mut hidden {
@@ -185,7 +195,7 @@ fn time_major_gelu_mlp() {
 fn per_frame_interleaved_cross_keys_and_values() {
     // Eight distinct groups. Checking each lane catches K/V swaps or a
     // projection that concatenates the 189-row matrices on the wrong axis.
-    let mut g = graph(8 * C);
-    let y = linear(&mut g, &input(712), "seq", "result", 8 * C, 11, false);
+    let mut g = graph(SHORT, 8 * C);
+    let y = linear(&mut g, &input(SHORT, 712), "seq", "result", 8 * C, 11, false);
     check(&g, "grouped", "%9", &y, 0.9999, 0.02);
 }
