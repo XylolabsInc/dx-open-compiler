@@ -720,6 +720,16 @@ fn write_graph_with_input(
     Ok(())
 }
 
+fn cnn_names<'a>(temporal: bool, encoded: Option<&str>, input: &'a str, output: &'a str) -> Result<Option<(&'a str, &'a str)>> {
+    anyhow::ensure!(encoded != Some(""), "--output-name-encoded must not be empty");
+    if temporal || encoded.is_some() {
+        anyhow::ensure!(!input.is_empty() && !output.is_empty(), "ONNX input and output tensors must be named");
+        Ok(Some((input, output)))
+    } else {
+        Ok(None)
+    }
+}
+
 /// The logical input shape of a CNN graph: a byte graph's own packed shape, [1, H, W, 3] for RGB
 /// bytes, else the model's input shape.
 fn cnn_input_shape(bytes: Option<&[usize]>, rgb: bool, model_input: &[usize]) -> Vec<usize> {
@@ -1589,7 +1599,7 @@ fn main() -> Result<()> {
             // previously supported graphs unless an encoded name was requested.
             let temporal =
                 c.graph.ops.iter().any(|op| matches!(op, dxcc_target::m1a_cnn::Op::Conv(cv) if cv.spec.h == 1 && cv.spec.k == 3));
-            let names = (temporal || output_name_encoded.is_some()).then_some((c.input_name.as_str(), c.output_name.as_str()));
+            let names = cnn_names(temporal, output_name_encoded.as_deref(), &c.input_name, &c.output_name)?;
             let io = GraphIo { names, output_name_encoded, ..Default::default() };
             write_graph_with_input(&g, "cnn", &profile, &output, (ishape, c.output_shape.clone()), io)?;
             println!(
@@ -2030,6 +2040,17 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cnn_preserved_names_must_be_nonempty() {
+        for (temporal, encoded) in [(true, None), (false, Some("%18")), (true, Some("%18"))] {
+            assert!(cnn_names(temporal, encoded, "", "y").is_err());
+            assert!(cnn_names(temporal, encoded, "x", "").is_err());
+            assert_eq!(cnn_names(temporal, encoded, "x", "y").unwrap(), Some(("x", "y")));
+        }
+        assert!(cnn_names(false, Some(""), "x", "y").is_err());
+        assert_eq!(cnn_names(false, None, "", "").unwrap(), None);
+    }
 
     /// The images of an RGB graph stay in SRAM unless --no-resident; other graphs only with
     /// --resident; the two flags exclude each other.

@@ -219,3 +219,33 @@ fn temporal_front_covers_each_channel_group_and_frame_once() {
         assert!(next.into_iter().all(|t| t == spec.w.div_ceil(spec.s)));
     }
 }
+
+#[test]
+fn cnn_rejects_empty_preserved_names() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let shape = vec![1, 64, 1, 4];
+    let sample = dir.join("empty_name.npy");
+    let values: Vec<f32> = (0..256).map(|i| i as f32 / 256.0).collect();
+    npy::write_f32(&sample, &shape, &values).unwrap();
+    for (case, input, output, encoded) in [("encoded_empty", "x", "y", Some(""))] {
+        let mut g = Graph {
+            inputs: vec![Value { name: input.into(), shape: shape.clone() }],
+            outputs: vec![Value { name: output.into(), shape: shape.clone() }],
+            ..Graph::default()
+        };
+        g.consts.insert("w".into(), Tensor::f32(vec![64, 64, 1, 3], vec![0.5; 64 * 64 * 3]));
+        g.nodes.push(Node::new("conv", "Conv", &[input, "w"], &[output]).with("pads", Attr::Ints(vec![0, 1, 0, 1])));
+        let onnx = dir.join(format!("empty_name_{case}.onnx"));
+        let dxnn = dir.join(format!("empty_name_{case}.dxnn"));
+        std::fs::write(&onnx, dxcc_onnx::to_bytes(&g, "test")).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dxcc"));
+        cmd.arg("cnn").arg(onnx).arg("--calib").arg(&sample).arg("-o").arg(&dxnn);
+        if let Some(name) = encoded {
+            cmd.args(["--output-name-encoded", name]);
+        }
+        let result = cmd.output().unwrap();
+        assert!(!result.status.success(), "{case}: compiler accepted an empty name");
+        let expected = if case == "encoded_empty" { "must not be empty" } else { "must be named" };
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected), "{case}: {}", String::from_utf8_lossy(&result.stderr));
+    }
+}
