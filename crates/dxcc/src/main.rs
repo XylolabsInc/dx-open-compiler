@@ -411,7 +411,7 @@ enum Cmd {
         #[arg(long, default_value = "own")]
         profile: String,
     },
-    /// Compile one [1, time, channels] self-attention block
+    /// Compile [1, time, channels] self-attention, a GELU MLP or a projection
     Sequence {
         model: PathBuf,
         /// Calibration samples, float32 [N, time, channels]

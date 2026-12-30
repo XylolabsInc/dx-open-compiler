@@ -165,3 +165,27 @@ fn rejects_wrong_reduction_or_key_permutation() {
         assert!(err.to_string().contains(msg), "{err}");
     }
 }
+
+#[test]
+fn time_major_gelu_mlp() {
+    let mut g = graph(C);
+    let mut hidden = linear(&mut g, &input(712), "seq", "up", 4 * C, 19, true);
+    g.nodes.push(Node::new("gelu", "Gelu", &["up"], &["activated"]));
+    // Independently integrate the normal density from 0 to x.
+    for z in &mut hidden {
+        let dx = *z as f64 / 128.;
+        let area = (0..128).map(|i| (-0.5 * ((i as f64 + 0.5) * dx).powi(2)).exp()).sum::<f64>() * dx;
+        *z *= (0.5 + area / std::f64::consts::TAU.sqrt()) as f32;
+    }
+    let y = linear(&mut g, &hidden, "activated", "result", C, 17, true);
+    check(&g, "mlp", "%31", &y, 0.9995, 0.04);
+}
+
+#[test]
+fn per_frame_interleaved_cross_keys_and_values() {
+    // Eight distinct groups. Checking each lane catches K/V swaps or a
+    // projection that concatenates the 189-row matrices on the wrong axis.
+    let mut g = graph(8 * C);
+    let y = linear(&mut g, &input(712), "seq", "result", 8 * C, 11, false);
+    check(&g, "grouped", "%9", &y, 0.9999, 0.02);
+}

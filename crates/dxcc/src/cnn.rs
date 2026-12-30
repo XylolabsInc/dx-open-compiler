@@ -1080,6 +1080,10 @@ fn qparams(lo: f32, hi: f32) -> (f32, f32) {
     (s, zp)
 }
 
+pub(crate) fn gelu_table(lo: f32, hi: f32, output: &dxcc_quant::numerics::InputQuant) -> Pwl {
+    fit_table(|x| Act::Gelu { tanh: false }.f(x), lo as f64, hi as f64, output.scale as f64, output.zero_point)
+}
+
 /// A 16-segment table of f over [lo, hi] (minimax lines, breakpoints where the error is equal),
 /// mapped to output codes: y = f(x) / s_out + zp_out.
 pub fn fit_table(f: impl Fn(f64) -> f64, lo: f64, hi: f64, s_out: f64, zp_out: f64) -> Pwl {

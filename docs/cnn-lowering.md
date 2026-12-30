@@ -106,3 +106,12 @@ The projection of the mean V goes into the output bias so that rounding a
 small probability to zero does not drop its share of that constant. The
 context uses one symmetric range with 25% headroom before the last projection.
 The command simulator covers this path. Device execution remains unverified.
+
+The same command also accepts a single constant MatMul (encoded output
+`%9`) or two projections with exact ONNX Gelu between them (`%31`).
+Channel biases can follow the MatMuls. The MLP uses a calibrated 16-segment
+activation table and keeps the hidden sequence in INT8. For grouped cross
+attention, concatenate the K and V matrices for each layer along the output
+axis in layer order before export. A `[1280,10240]` matrix produces rows
+`[K0,V0,K1,V1,K2,V2,K3,V3]` for four layers. Omit biases applied by the host.
+Host input transforms and output scaling belong in the exported weights.

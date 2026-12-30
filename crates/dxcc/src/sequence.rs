@@ -5,9 +5,9 @@
 //! emitter are already time-major. No host transpose or reshape is needed.
 
 use crate::npy;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use dxcc_calib::FloatModel;
-use dxcc_ir::{FoldAddBias, Graph, LowerLinear, Node, Op, Pass, Value};
+use dxcc_ir::{Attr, FoldAddBias, Graph, LowerLinear, Node, Op, Pass, Value};
 use dxcc_quant::numerics::{InputQuant, fold_prefix, r15, weight_step};
 use dxcc_quant::{Matrix, MinMax, WeightQuantizer};
 use dxcc_target::m1a_cnn::{self, Attention, CnnGraph, Conv, Head, Image, Op as Step};
@@ -185,6 +185,35 @@ fn attention(g: &Graph, model: &Path, data: &[f32], cnn: &mut CnnGraph, iq: &Inp
     Ok(())
 }
 
+fn mlp(g: &Graph, model: &Path, data: &[f32], cnn: &mut CnnGraph, iq: &InputQuant) -> Result<()> {
+    let (x, y) = (&g.inputs[0], &g.outputs[0]);
+    let (t, c) = (x.shape[1], x.shape[2]);
+    let last = producer(g, &y.name, "MatMul", 2)?;
+    let Op::Linear { k: hidden, .. } = last.op else { bail!("expected a constant second projection") };
+    ensure!(hidden > 0 && hidden.is_multiple_of(64), "MLP hidden width must be a multiple of 64");
+    let last = projection(g, &y.name, hidden, y.shape[2])?;
+    let gelu = producer(g, &last.inputs[0], "Gelu", 1)?;
+    if let Some(method) = gelu.attrs.get("approximate") {
+        ensure!(matches!(method,Attr::Str(s) if s=="none"), "expected exact GELU");
+    }
+    let first = projection(g, &gelu.inputs[0], c, hidden)?;
+    ensure!(first.inputs[0] == x.name, "FC1 must read the sequence input");
+    let captures = [first.outputs[0].clone(), gelu.outputs[0].clone()];
+    let fm = FloatModel::load(model, &x.shape, &captures)?;
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut post_lo, mut post_hi) = (lo, hi);
+    for sample in data.chunks_exact(t * c) {
+        let values = fm.run(sample)?;
+        range(&values[1], &mut lo, &mut hi)?;
+        range(&values[2], &mut post_lo, &mut post_hi)?;
+    }
+    let mid = InputQuant::from_range(post_lo, post_hi)?;
+    let table = crate::cnn::gelu_table(lo, hi, &mid);
+    let id = project(cnn, first, 0, iq, None, ConvAct::Table(table))?;
+    project(cnn, last, id, &mid, None, ConvAct::None)?;
+    Ok(())
+}
+
 /// Compile a static sequence block, retaining both logical and encoded shapes.
 pub fn compile(model: &Path, calib: &Path) -> Result<(NpuGraph, Value, Value)> {
     let mut g = dxcc_onnx::load(model)?;
@@ -225,10 +254,27 @@ pub fn compile(model: &Path, calib: &Path) -> Result<(NpuGraph, Value, Value)> {
         im2col: None,
         outputs: vec![],
     };
-    ensure!(g.nodes.len() == 16, "expected a fused attention block");
-    attention(&g, model, &a.data, &mut cnn, &iq)?;
+    let encoded = match g.nodes.len() {
+        16 => {
+            attention(&g, model, &a.data, &mut cnn, &iq)?;
+            "%513"
+        }
+        3 => {
+            mlp(&g, model, &a.data, &mut cnn, &iq)?;
+            "%31"
+        }
+        1 => {
+            // Grouped cross K/V arrives as one [C,2*layers*C] matrix.
+            // Preserve the exporter's order within each time row.
+            let a = projection(&g, &y.name, c, y.shape[2])?;
+            ensure!(a.inputs[0] == x.name, "projection must read the sequence input");
+            project(&mut cnn, a, 0, &iq, None, ConvAct::None)?;
+            "%9"
+        }
+        _ => bail!("expected self-attention, a GELU MLP or a sequence projection"),
+    };
     let mut graph = m1a_cnn::compile(&cnn)?;
-    graph.output.name_encoded = "%513";
+    graph.output.name_encoded = encoded;
     for (layout, value) in [(&mut graph.input, &x), (&mut graph.output, &y)] {
         layout.shape_encoded = value.shape.clone();
         layout.transpose = None;
