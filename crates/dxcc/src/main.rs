@@ -411,6 +411,15 @@ enum Cmd {
         #[arg(long, default_value = "own")]
         profile: String,
     },
+    /// Compile one [1, time, channels] self-attention block
+    Sequence {
+        model: PathBuf,
+        /// Calibration samples, float32 [N, time, channels]
+        #[arg(long)]
+        calib: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Compile a convolutional network (Conv, activations, residual Add, pooling) into one graph
     Cnn {
         model: PathBuf,
@@ -1378,6 +1387,17 @@ fn main() -> Result<()> {
                 patch.records,
                 patch.words,
             );
+        }
+        Cmd::Sequence { model, calib, output } => {
+            let (g, x, y) = dxcc::sequence::compile(&model, &calib)?;
+            write_graph_with_input(
+                &g,
+                "sequence",
+                "own",
+                &output,
+                (x.shape, y.shape),
+                GraphIo { names: Some((&x.name, &y.name)), ..Default::default() },
+            )?;
         }
         Cmd::Cnn {
             model,

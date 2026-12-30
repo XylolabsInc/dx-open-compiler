@@ -6,6 +6,7 @@
 pub mod cnn;
 pub mod npy;
 pub mod refcheck;
+pub mod sequence;
 
 use anyhow::{Context, Result, bail, ensure};
 use dxcc_container::{Dxnn, Kind, pyjson};

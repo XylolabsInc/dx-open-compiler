@@ -14,6 +14,9 @@
 //! quantization folded in; a residual addition loads the convolution input through the second
 //! operand descriptor and adds the residual codes times word 21.
 
+mod attention;
+pub use attention::{Attention, Head};
+
 use crate::m1a::{BANK_UNITS, DMA, LANES, SRAM_BANKS, ceil_div, sram, units};
 use crate::m1a_conv::conv_steps_gap;
 use crate::m1a_conv::{
@@ -173,6 +176,7 @@ pub struct Resize {
 
 #[derive(Clone, Debug)]
 pub enum Op {
+    Attention(Attention),
     Conv(Box<Conv>),
     Pool(Pool),
     Requant(Requant),
@@ -182,6 +186,7 @@ pub enum Op {
 impl Op {
     pub fn output(&self) -> usize {
         match self {
+            Op::Attention(a) => a.y,
             Op::Conv(c) => c.y,
             Op::Pool(p) => p.y,
             Op::Requant(r) => r.y,
@@ -190,6 +195,7 @@ impl Op {
     }
     pub fn inputs(&self) -> Vec<usize> {
         match self {
+            Op::Attention(a) => vec![a.q, a.k, a.v],
             Op::Conv(c) => std::iter::once(c.x).chain(c.residual.map(|r| r.0)).collect(),
             Op::Pool(p) => vec![p.x],
             Op::Requant(r) => vec![r.x],
@@ -1880,7 +1886,7 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
         .iter()
         .map(|op| match op {
             Op::Conv(c) => conv_steps_gap(c.spec, c.residual.is_some(), c.int8_out, c.gap).map(Some),
-            Op::Pool(_) | Op::Requant(_) | Op::Resize(_) => Ok(None),
+            Op::Pool(_) | Op::Requant(_) | Op::Resize(_) | Op::Attention(_) => Ok(None),
         })
         .collect::<Result<_, _>>()?;
     // each stored image (a root) lives from the first operation that writes a part of it to the
@@ -2462,6 +2468,7 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                 }
                 cmds.push(pool_store(passes.last().unwrap(), layer, at[y]));
             }
+            Op::Attention(a) => a.emit(&g.images, &at, &mut arena, &mut cmds, &mut layer, &mut wsec)?,
             Op::Requant(r) => {
                 let sx = &g.images[r.x];
                 if (sx.h, sx.w) != (1, 1) || (img.c, img.h, img.w) != (sx.c, 1, 1) {
@@ -2811,6 +2818,7 @@ pub fn emulate_trace(g: &CnnGraph, x: &[f32]) -> Result<Trace, TargetError> {
                 let pad = if p.kind == PoolKind::Max { -128 } else { g.images[p.x].pad_code() };
                 codes[p.y] = Some(pool_host(p, &xin, pad));
             }
+            Op::Attention(_) => return unsupported("attention in the CNN host emulator (use dxcc-sim)"),
             Op::Requant(r) => {
                 codes[r.y] = Some(requant_host(r, &gather(g, &codes, r.x)));
             }

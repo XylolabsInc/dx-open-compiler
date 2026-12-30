@@ -84,3 +84,25 @@ dxcc validate graph1-build/g0.dxnn
 ```
 
 At `model.16/cv1`, a 1x1 convolution after Concat and Resize, `dxcc` computes the share of the first input early, stores it as INT8 `<split_output>__dxcc_partial` and adds it after the resize. The extra rounding step can change the accuracy; `--ranges-in` can set the range of this value. [Results](results.md) has the mAP.
+
+## Time-major sequences
+
+`dxcc sequence block.onnx --calib samples.npy -o block.dxnn` accepts a single
+FP32 input and output with static shape `[1,T,C]` and channel counts divisible
+by 64. Calibration takes `[N,T,C]` in that same order. The file keeps the ONNX
+names and time-major rows. Use `dxcc-sim run block.dxnn x.f32 y.f32` to execute
+the emitted commands.
+
+For unmasked self-attention the graph contains three constant MatMuls from
+one input, optional channel biases, explicit head reshapes and permutations,
+`Softmax((Q @ Kᵀ) * 0.125, axis=-1) @ V`, a head merge and a fourth projection.
+The encoded output name is `%513`. The two supported row widths are 189 and
+1500, with 1 to 64 heads of 64 channels. The two dynamic products use both
+PEs and share one matrix. Each head reuses the same scratch. The reductions
+exclude the final padded lanes and the padded value rows are zero.
+
+Calibration measures Q, K, centered V and probabilities separately per head.
+The projection of the mean V goes into the output bias so that rounding a
+small probability to zero does not drop its share of that constant. The
+context uses one symmetric range with 25% headroom before the last projection.
+The command simulator covers this path. Device execution remains unverified.

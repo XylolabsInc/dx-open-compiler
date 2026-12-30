@@ -1829,6 +1829,7 @@ fn partition(
                     *r = m[r];
                 }
             }
+            Op::Attention(a) => (a.q, a.k, a.v, a.y) = (m[&a.q], m[&a.k], m[&a.v], m[&a.y]),
             Op::Pool(p) => (p.x, p.y) = (m[&p.x], m[&p.y]),
             Op::Requant(r) => (r.x, r.y) = (m[&r.x], m[&r.y]),
             Op::Resize(r) => (r.x, r.y) = (m[&r.x], m[&r.y]),
@@ -1936,6 +1937,7 @@ pub fn probe_map(g: &CnnGraph, at: &[u32]) -> serde_json::Value {
                 "residual": c.residual.map(|(r, m)| json!([r, m])), "int8": c.int8_out, "gap": c.gap,
                 "act": match &c.act { ConvAct::Table(_) => "table".to_string(), a => format!("{a:?}") },
             }),
+            Op::Attention(a) => json!({"op": "attention", "q": a.q, "k": a.k, "v": a.v, "y": a.y}),
             Op::Pool(p) => json!({"op": "pool", "x": p.x, "y": p.y, "kind": format!("{:?}", p.kind), "k": p.k, "s": p.s, "p": p.p}),
             Op::Requant(r) => json!({"op": "requant", "x": r.x, "y": r.y, "scale": r.scale, "off": r.off}),
             Op::Resize(r) => json!({"op": "resize", "x": r.x, "y": r.y}),

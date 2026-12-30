@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+//! Whole ONNX -> calibrated M1A file -> independent command simulator.
+
+use dxcc::npy;
+use dxcc_container::Dxnn;
+use dxcc_ir::{Attr, Graph, Node, Tensor, Value};
+use std::path::PathBuf;
+use std::process::Command;
+
+const C: usize = 128;
+const T: usize = 189;
+
+fn graph(n: usize) -> Graph {
+    Graph {
+        opset: 20,
+        inputs: vec![Value { name: "seq".into(), shape: vec![1, T, C] }],
+        outputs: vec![Value { name: "result".into(), shape: vec![1, T, n] }],
+        ..Graph::default()
+    }
+}
+
+fn input(seed: u32) -> Vec<f32> {
+    let mut s = seed;
+    (0..T * C)
+        .map(|_| {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 16) as f32 / 32768.0 - 0.85
+        })
+        .collect()
+}
+
+// Vary signs, scale, bias and source lanes across heads. Compute FP32
+// outputs directly from the selected channels, independent of the importer.
+fn linear(g: &mut Graph, x: &[f32], from: &str, to: &str, n: usize, shift: usize, bias: bool) -> Vec<f32> {
+    let k = x.len() / T;
+    let mut w = vec![0.; k * n];
+    let mut b = vec![0.; n];
+    let mut y = vec![0.; T * n];
+    for j in 0..n {
+        let i = (j * 37 + shift) % k;
+        let scale = if j % 3 == 0 { -1.25 } else { 1.0 } * (1. + (j / 64) as f32 * 0.125);
+        w[i * n + j] = scale;
+        if bias {
+            b[j] = (j as f32 * 0.23).sin() * 0.13;
+        }
+        for r in 0..T {
+            y[r * n + j] = x[r * k + i] * scale + b[j];
+        }
+    }
+    let (weight, offset) = (format!("{to}_w"), format!("{to}_b"));
+    let mid = if bias { format!("{to}_mm") } else { to.to_string() };
+    g.consts.insert(weight.clone(), Tensor::f32(vec![k, n], w));
+    g.nodes.push(Node::new(&mid, "MatMul", &[from, &weight], &[&mid]));
+    if bias {
+        g.consts.insert(offset.clone(), Tensor::f32(vec![n], b));
+        g.nodes.push(Node::new(to, "Add", &[&mid, &offset], &[to]));
+    }
+    y
+}
+
+fn check(g: &Graph, name: &str, encoded: &str, expected: &[f32], cos: f64, tolerance: f32) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let onnx = dir.join(format!("sequence_{name}.onnx"));
+    let calib = onnx.with_extension("npy");
+    let dxnn = onnx.with_extension("dxnn");
+    std::fs::write(&onnx, dxcc_onnx::to_bytes(g, "test")).unwrap();
+    npy::write_f32(&calib, &[2, T, C], &[input(51), input(171)].concat()).unwrap();
+    let cli = || Command::new(env!("CARGO_BIN_EXE_dxcc"));
+    let result = cli().arg("sequence").arg(&onnx).arg("--calib").arg(&calib).arg("-o").arg(&dxnn).output().unwrap();
+    assert!(result.status.success(), "{name}: {}", String::from_utf8_lossy(&result.stderr));
+    for op in ["validate", "roundtrip"] {
+        let result = cli().arg(op).arg(&dxnn).output().unwrap();
+        assert!(result.status.success(), "{name} {op}: {}", String::from_utf8_lossy(&result.stderr));
+    }
+    let dx = Dxnn::read(&dxnn).unwrap();
+    let info = dx.section_json(&["compiled_data", "M1A_4K", "npu_0", "rmap_info"]).unwrap();
+    for (key, v, id) in [("inputs", &g.inputs[0], "%arg0"), ("outputs", &g.outputs[0], encoded)] {
+        let a = &info[key][0];
+        assert_eq!(a["name"], v.name);
+        assert_eq!(a["name_encoded"], id);
+        assert_eq!(a["shape"], serde_json::json!(v.shape));
+        assert_eq!(a["shape_encoded"], a["shape"]);
+        assert!(a["transpose"].is_null());
+        assert_eq!(a["align_unit"], 64);
+        assert_eq!(a["memory"]["size"], 4 * v.shape.iter().product::<usize>());
+    }
+    let sim = dxcc_sim::Graph::read(&dxnn).unwrap();
+    let y = sim.run(&input(712)).unwrap();
+    assert_eq!(y.len(), expected.len());
+    let cosine = dxcc::cosine(&y, expected);
+    assert!(cosine > cos, "cosine {cosine}");
+    for (i, (&a, &b)) in y.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < tolerance, "{name} output {i}: {a} vs {b}");
+    }
+}
+
+fn attention() -> (Graph, Vec<f32>) {
+    let mut g = graph(C);
+    let x = input(712);
+    g.consts.insert("split".into(), Tensor::i64(vec![4], vec![1, T as i64, 2, 64]));
+    g.consts.insert("join".into(), Tensor::i64(vec![3], vec![1, T as i64, C as i64]));
+    g.consts.insert("factor".into(), Tensor::f32(vec![], vec![0.125]));
+    let mut proj = |name: &str, shift| {
+        let a = format!("{name}_projection");
+        let b = format!("{name}_split");
+        let v = linear(&mut g, &x, "seq", &a, C, shift, name != "keys");
+        g.nodes.push(Node::new(&b, "Reshape", &[&a, "split"], &[&b]));
+        let perm = if name == "keys" { vec![0, 2, 3, 1] } else { vec![0, 2, 1, 3] };
+        g.nodes.push(Node::new(name, "Transpose", &[&b], &[name]).with("perm", Attr::Ints(perm)));
+        v
+    };
+    let v = proj("values", 11);
+    let k = proj("keys", 29);
+    let q = proj("queries", 94);
+    g.nodes.extend([
+        Node::new("dot", "MatMul", &["queries", "keys"], &["dot"]),
+        Node::new("scaled", "Mul", &["factor", "dot"], &["scaled"]),
+        Node::new("prob", "Softmax", &["scaled"], &["prob"]).with("axis", Attr::Int(-1)),
+        Node::new("value", "MatMul", &["prob", "values"], &["value"]),
+        Node::new("mix", "Transpose", &["value"], &["mix"]).with("perm", Attr::Ints(vec![0, 2, 1, 3])),
+        Node::new("context", "Reshape", &["mix", "join"], &["context"]),
+    ]);
+    let mut context = vec![0.; T * C];
+    for r in 0..T {
+        for h in [0, 64] {
+            let mut scores = [0f32; T];
+            for (s, score) in scores.iter_mut().enumerate() {
+                *score = (0..64).map(|i| q[r * C + h + i] * k[s * C + h + i]).sum::<f32>() / 8.;
+            }
+            let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let e = scores.map(|z| (z - peak).exp());
+            let sum = e.iter().sum::<f32>();
+            for (s, p) in e.iter().enumerate() {
+                for j in h..h + 64 {
+                    context[r * C + j] += p / sum * v[s * C + j];
+                }
+            }
+        }
+    }
+    let y = linear(&mut g, &context, "context", "result", C, 43, true);
+    (g, y)
+}
+
+#[test]
+fn two_heads_short_key_tile_and_unequal_pe_rows() {
+    let (g, y) = attention();
+    check(&g, "attention", "%513", &y, 0.999, 0.025);
+}
+
+#[test]
+fn rejects_wrong_reduction_or_key_permutation() {
+    let (g, _) = attention();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let onnx = dir.join("sequence_invalid.onnx");
+    let calib = onnx.with_extension("npy");
+    npy::write_f32(&calib, &[1, T, C], &input(31)).unwrap();
+    for (node, key, val, msg) in [("prob", "axis", Attr::Int(2), "key axis"), ("keys", "perm", Attr::Ints(vec![0, 2, 1, 3]), "permutation")]
+    {
+        let mut bad = g.clone();
+        bad.nodes.iter_mut().find(|a| a.name == node).unwrap().attrs.insert(key.into(), val);
+        std::fs::write(&onnx, dxcc_onnx::to_bytes(&bad, "test")).unwrap();
+        let err = dxcc::sequence::compile(&onnx, &calib).expect_err("invalid graph accepted");
+        assert!(err.to_string().contains(msg), "{err}");
+    }
+}
