@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+- Install `dxcc-sim` alongside `dxcc` from source and from the Linux x86-64 release archive.
+
 ## 0.5.0
 
 - `dxcc compile` imports single constant-weight ONNX projections such as MatMul and 1×1 Conv. Use `--prefill-seq` for fixed-row prefill. The compiler folds supported constant weight quantization and dequantization, then calibrates and quantizes for the DX-M1.
