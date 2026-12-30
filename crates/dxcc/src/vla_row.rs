@@ -295,7 +295,8 @@ pub fn reemit(source: &Path, output: &Path, profile: &str, two_plane: bool) -> R
     meta["logical_input"] = json!(logical_k);
     meta["inv_bits"] = json!(inv.to_bits());
     meta["off_bits"] = json!(off.to_bits());
-    super::write_graph_with_input(&graph, "vla_row", profile, output, (vec![1, k, planes, rows], vec![1, n, 1, rows]), Some(meta))
+    let io = super::GraphIo { vla_input: Some(meta), ..Default::default() };
+    super::write_graph_with_input(&graph, "vla_row", profile, output, (vec![1, k, planes, rows], vec![1, n, 1, rows]), io)
 }
 
 #[cfg(test)]

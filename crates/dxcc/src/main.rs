@@ -414,6 +414,9 @@ enum Cmd {
     /// Compile a convolutional network (Conv, activations, residual Add, pooling) into one graph
     Cnn {
         model: PathBuf,
+        /// Preserve ONNX tensor names and set the encoded output name for a replacement graph
+        #[arg(long)]
+        output_name_encoded: Option<String>,
         /// calibration images, float32 [N, C, H, W]
         #[arg(long)]
         calib: PathBuf,
@@ -654,7 +657,14 @@ fn write_graph_shaped(
     output: &std::path::Path,
     shapes: (Vec<usize>, Vec<usize>),
 ) -> Result<()> {
-    write_graph_with_input(g, name, profile, output, shapes, None)
+    write_graph_with_input(g, name, profile, output, shapes, GraphIo::default())
+}
+
+#[derive(Default)]
+struct GraphIo<'a> {
+    names: Option<(&'a str, &'a str)>,
+    output_name_encoded: Option<String>,
+    vla_input: Option<serde_json::Value>,
 }
 
 fn write_graph_with_input(
@@ -663,27 +673,33 @@ fn write_graph_with_input(
     profile: &str,
     output: &std::path::Path,
     (input_shape, output_shape): (Vec<usize>, Vec<usize>),
-    vla_input: Option<serde_json::Value>,
+    io: GraphIo<'_>,
 ) -> Result<()> {
     let prof = Profile::by_name(profile).with_context(|| format!("unknown profile {profile}"))?;
+    let (input_name, output_name) = io.names.unwrap_or(("x", "y"));
     let meta = dxcc_emit::LayerMeta {
-        input_name: "x".into(),
-        output_name: "y".into(),
+        input_name: input_name.into(),
+        output_name: output_name.into(),
         input_shape,
         output_shape,
         op_type: "Gemm".into(),
         node_name: name.into(),
-        node_inputs: vec!["x".into()],
+        node_inputs: vec![input_name.into()],
         attrs: Default::default(),
         calib_num: 0,
         calib_method: "minmax".into(),
     };
     let tg = target("M1A")?;
     let mut dx = dxcc_emit::assemble(tg.as_ref(), &meta, g, &prof);
-    if let Some(vla_input) = vla_input {
+    if io.vla_input.is_some() || io.output_name_encoded.is_some() {
         let path = ["compiled_data", "M1A_4K", dxcc_emit::GRAPH, "rmap_info"];
         let mut info = dx.section_json(&path).context("rmap_info")?;
-        info["vla_input"] = vla_input;
+        if let Some(vla_input) = io.vla_input {
+            info["vla_input"] = vla_input;
+        }
+        if let Some(encoded) = io.output_name_encoded {
+            info["outputs"][0]["name_encoded"] = encoded.into();
+        }
         let bytes = dxcc_container::pyjson::to_string(&info, dxcc_container::pyjson::Style::Indent2).into_bytes();
         dx.set_section(&path, dxcc_container::Kind::Str, bytes);
     }
@@ -1270,7 +1286,14 @@ fn main() -> Result<()> {
                         }))
                     })
                     .transpose()?;
-                write_graph_with_input(&g, "ffn2", &profile, &output, ffn_rows_shapes(d, r, io, out_ch), vla_input)?;
+                write_graph_with_input(
+                    &g,
+                    "ffn2",
+                    &profile,
+                    &output,
+                    ffn_rows_shapes(d, r, io, out_ch),
+                    GraphIo { vla_input, ..Default::default() },
+                )?;
                 (g.commands, g.layers, g.weight.len(), d, f)
             } else {
                 let (g, d, f) = graphs::ffn2(
@@ -1358,6 +1381,7 @@ fn main() -> Result<()> {
         }
         Cmd::Cnn {
             model,
+            output_name_encoded,
             calib,
             calib_extra,
             output,
@@ -1412,6 +1436,9 @@ fn main() -> Result<()> {
             }
             let samples: Vec<Vec<Vec<f32>>> = (0..arrays[0].len()).map(|i| arrays.iter().map(|a| a[i].clone()).collect()).collect();
             let cut = dxcc::cnn::Cut { outputs, host_in, host_out };
+            if output_name_encoded.is_some() && (!cut.is_empty() || !calib_extra.is_empty()) {
+                bail!("--output-name-encoded requires a single uncut CNN");
+            }
             if packed_inputs.is_some() && calib_extra.is_empty() {
                 bail!("--packed-inputs requires a multi-input model with --calib-extra");
             }
@@ -1538,7 +1565,13 @@ fn main() -> Result<()> {
                 Some(_) => vec![1, c.input_shape[2], c.input_shape[3], 3],
                 None => c.input_shape.clone(),
             };
-            write_graph_shaped(&g, "cnn", &profile, &output, (ishape, c.output_shape.clone()))?;
+            // New one-row filters retain the ONNX interface. Preserve x/y for all
+            // previously supported graphs unless an encoded name was requested.
+            let temporal =
+                c.graph.ops.iter().any(|op| matches!(op, dxcc_target::m1a_cnn::Op::Conv(cv) if cv.spec.h == 1 && cv.spec.k == 3));
+            let names = (temporal || output_name_encoded.is_some()).then_some((c.input_name.as_str(), c.output_name.as_str()));
+            let io = GraphIo { names, output_name_encoded, ..Default::default() };
+            write_graph_with_input(&g, "cnn", &profile, &output, (ishape, c.output_shape.clone()), io)?;
             println!(
                 "{}: {} ops, {} commands, weight {} B, OUTPUT {} B",
                 output.display(),

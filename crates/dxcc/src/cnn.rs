@@ -321,17 +321,28 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let group = n.int("group").unwrap_or(1) as usize;
                 let c = xs[0];
                 let depthwise = group > 1 && group == c && cg == 1 && nout == c;
-                if (group != 1 && !depthwise) || kh != kw {
+                // At height one the outer rows of a 3x3 filter only see padding.
+                // Embed a 1x3 filter in its centre row and use the ordinary square MAC.
+                let temporal = group == 1 && xs[1] == 1 && (kh, kw) == (1, 3);
+                if (group != 1 && !depthwise) || (kh != kw && !temporal) {
                     bail!("{}: grouped or non-square convolutions are not lowered yet", n.name);
                 }
-                let k = kh;
+                let k = kw;
                 let st = attr_ints(n, "strides").unwrap_or(vec![1, 1]);
                 let pads = attr_ints(n, "pads").unwrap_or(vec![0; 4]);
                 let dil = attr_ints(n, "dilations").unwrap_or(vec![1, 1]);
-                if st[0] != st[1] || pads.iter().any(|&p| p != (k / 2) as i64) || dil.iter().any(|&d| d != 1) || k % 2 == 0 {
+                let valid = if temporal {
+                    matches!(st.as_slice(), [1, 1 | 2]) && pads == [0, 1, 0, 1]
+                } else {
+                    st[0] == st[1] && pads.iter().all(|&p| p == (k / 2) as i64)
+                };
+                if !valid || dil.iter().any(|&d| d != 1) || k % 2 == 0 {
+                    if temporal {
+                        bail!("{}: one-row 1x3 Conv needs strides [1,1] or [1,2], pads [0,1,0,1] and no dilation", n.name);
+                    }
                     bail!("{}: only odd square kernels with padding k/2, equal strides and no dilation", n.name);
                 }
-                let s = st[0] as usize;
+                let s = st[1] as usize;
                 let b = match n.inputs.get(2).filter(|v| !v.is_empty()) {
                     Some(bn) => g.konst(bn).and_then(|t| t.to_f32()).context("Conv bias must be constant")?,
                     None => vec![0.0; nout],
@@ -339,9 +350,10 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let mut w = vec![0f32; nout * cg * k * k];
                 for o in 0..nout {
                     for ch in 0..cg {
-                        for y in 0..k {
+                        for y in 0..kh {
+                            let row = y + (k - kh) / 2;
                             for xx in 0..k {
-                                w[((o * k + y) * k + xx) * cg + ch] = wd[((o * cg + ch) * k + y) * k + xx];
+                                w[((o * k + row) * k + xx) * cg + ch] = wd[((o * cg + ch) * kh + y) * k + xx];
                             }
                         }
                     }
@@ -1138,6 +1150,7 @@ pub fn fit_table(f: impl Fn(f64) -> f64, lo: f64, hi: f64, s_out: f64, zp_out: f
 
 pub struct Compiled {
     pub graph: CnnGraph,
+    pub input_name: String,
     pub input_shape: Vec<usize>,
     pub output_shape: Vec<usize>,
     pub output_name: String,
@@ -1354,7 +1367,7 @@ pub fn lower_with_inputs(
     let get = |slot: &BTreeMap<String, Slot>, v: &str| slot.get(v).cloned().with_context(|| format!("{v} is not an image"));
     let mut ops = Vec::new();
     let mut partial_images = Vec::new();
-    let mut externals = if multi { vec![(0, input)] } else { Vec::new() };
+    let mut externals = if multi { vec![(0, input.clone())] } else { Vec::new() };
     let n_layers = ls.len();
     for (li, l) in ls.into_iter().enumerate() {
         match l {
@@ -1660,7 +1673,7 @@ pub fn lower_with_inputs(
         }
         let o = graph.output();
         let output_shape = vec![1, o.c, o.h, o.w];
-        return Ok(Compiled { graph, input_shape: ishape, output_shape, output_name, parts: Vec::new() });
+        return Ok(Compiled { graph, input_name: input, input_shape: ishape, output_shape, output_name, parts: Vec::new() });
     }
     let outs: Vec<usize> = cut.outputs.iter().map(|v| get(&slot, v).map(|s| s.img)).collect::<Result<_>>()?;
     let host_in: Vec<usize> = cut.host_in.iter().map(|v| get(&slot, v).map(|s| s.img)).collect::<Result<_>>()?;
@@ -1683,7 +1696,7 @@ pub fn lower_with_inputs(
         parts.remove(0);
     }
     let graph = parts[0].graph.clone();
-    Ok(Compiled { graph, input_shape: ishape, output_shape: Vec::new(), output_name, parts })
+    Ok(Compiled { graph, input_name: input, input_shape: ishape, output_shape: Vec::new(), output_name, parts })
 }
 
 /// Split a lowered network at the images the host computes (`externals`): operations that

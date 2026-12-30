@@ -12,12 +12,12 @@
 //!
 //! 16, 32 or 48 outputs compute 64 lanes into a scratch area and copy the valid channels out.
 //!
-//! Not yet: odd output rows with more outputs (a channel split) or a 1x1 kernel, other output
-//! widths below 64, 3-channel inputs, depthwise kernels, images large enough to need several passes.
+//! Dense one-row layers can tile both output channels and time. Each time tile loads the
+//! input interval reached by its windows, including any overlap with adjacent tiles.
 
 use crate::m1a::{
-    BANK_BYTES, BANK_UNITS, BIAS_OFFSET, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, SCALE_BASES, SRAM_BANKS, banks,
-    ceil_div, scale_descriptor,
+    BANK_BYTES, BANK_UNITS, BIAS_OFFSET, CLS_INPUT_CONVERT, CLS_LINEAR, CLS_STORE, CLS_STORE_INPUT, LANES, SCALE_BASES,
+    SCALE_CHANNELS_PER_PE, SRAM_BANKS, banks, ceil_div, scale_descriptor,
 };
 use crate::{ConvData, ConvSpec, MemRegion, NpuGraph, TargetError, TensorLayout, Unpacked};
 use dxcc_command::{Command, encode};
@@ -30,9 +30,8 @@ fn unsupported<T>(what: impl Into<String>) -> Result<T, TargetError> {
     Err(TargetError::Unsupported { target: "M1A", what: what.into() })
 }
 
-/// Shapes, row ranges, output channels and SRAM placement of one convolution command. A layer
-/// whose buffers do not fit one command runs as several (see [`conv_steps`]): passes over output
-/// rows that reuse the weights, or output-channel tiles that reuse the input.
+/// Shapes, spatial ranges, output channels and SRAM placement of one convolution command.
+/// See [`conv_steps`] for the schedules for layers that need more than one command.
 #[derive(Clone, Debug)]
 pub struct ConvPlan {
     pub spec: ConvSpec,
@@ -48,6 +47,10 @@ pub struct ConvPlan {
     pub out_rows: [(usize, usize); 2],
     /// input rows [start, end) each processing element reads
     pub in_rows: [(usize, usize); 2],
+    /// Column intervals of this command. The full widths remain the DRAM block pitches
+    /// for one-row layers, even when only part of a block is in SRAM.
+    pub in_cols: (usize, usize),
+    pub out_cols: (usize, usize),
     pub weight_bank: usize,
     pub in_bank: [usize; 2],
     pub out_bank: [usize; 2],
@@ -70,11 +73,10 @@ pub struct ConvPlan {
     /// a prefetch command (class 0) before this one loads the input, the full 64-channel groups
     /// and the scales; this command fetches the partial group [R]
     pub prefetch: bool,
-    /// first channel held by each PE's scale memory, and how many channels the layer's first
-    /// command loads into it
+    /// First channel held by each PE's scale memory and the number of channels loaded.
     pub mem0: [usize; 2],
     pub mem_n: [usize; 2],
-    /// the layer's first command (it loads the scales)
+    /// First command of the layer or a new set of scales.
     pub first: bool,
     /// a global average pool fused after the convolution: one PE computes every row of its
     /// channels and the result is one pixel [R]
@@ -146,10 +148,13 @@ impl ConvPlan {
         ceil_div(self.spec.n, LANES) * LANES
     }
     pub fn pixels(&self, pe: usize) -> usize {
-        (self.out_rows[pe].1 - self.out_rows[pe].0) * self.wo
+        (self.out_rows[pe].1 - self.out_rows[pe].0) * (self.out_cols.1 - self.out_cols.0)
     }
     pub fn in_pixels(&self, pe: usize) -> usize {
-        (self.in_rows[pe].1 - self.in_rows[pe].0) * self.spec.w
+        (self.in_rows[pe].1 - self.in_rows[pe].0) * (self.in_cols.1 - self.in_cols.0)
+    }
+    fn output_start(&self, pe: usize) -> usize {
+        self.out_rows[pe].0 * self.wo + self.out_cols.0
     }
     /// SRAM bytes of a PE's input, output and residual in this command.
     fn in_bytes(&self, pe: usize) -> usize {
@@ -237,6 +242,8 @@ fn blank(spec: ConvSpec) -> ConvPlan {
         wo: 0,
         out_rows: [(0, 0); 2],
         in_rows: [(0, 0); 2],
+        in_cols: (0, spec.w),
+        out_cols: (0, spec.w),
         weight_bank: 0,
         in_bank: [0; 2],
         out_bank: [0; 2],
@@ -279,6 +286,9 @@ fn base_plan(spec: ConvSpec, int8_out: bool, gap: bool) -> Result<ConvPlan, Targ
     if depthwise && n < LANES && !n.is_multiple_of(16) {
         return unsupported(format!("a depthwise convolution over {n} channels"));
     }
+    if h == 0 || w == 0 {
+        return unsupported("empty convolution images");
+    }
     let pad = k / 2;
     let mut p = blank(spec);
     p.cp = ceil_div(c, LANES) * LANES;
@@ -286,8 +296,9 @@ fn base_plan(spec: ConvSpec, int8_out: bool, gap: bool) -> Result<ConvPlan, Targ
     p.pad = pad;
     p.ho = (h + 2 * pad - k) / s + 1;
     p.wo = (w + 2 * pad - k) / s + 1;
+    p.out_cols = (0, p.wo);
     p.stage_banks = banks(4 * h * w * p.cp).min(16);
-    if h < 2 && !(k == 1 && s == 1) {
+    if h == 1 && !((k == 1 && s == 1) || (k == 3 && !depthwise && !gap && !stem)) {
         return unsupported("images of one row");
     }
     if gap && !int8_out {
@@ -298,12 +309,17 @@ fn base_plan(spec: ConvSpec, int8_out: bool, gap: bool) -> Result<ConvPlan, Targ
 }
 
 /// Input rows [start, end) the output rows [a, b) of a plan read (its padding excluded).
-pub fn rows_for(p: &ConvPlan, (a, b): (usize, usize)) -> (usize, usize) {
+pub fn rows_for(p: &ConvPlan, rows: (usize, usize)) -> (usize, usize) {
+    input_interval(p, rows, p.spec.h)
+}
+
+/// Union of the input windows of [a, b) along one spatial axis, clipped to the image.
+fn input_interval(p: &ConvPlan, (a, b): (usize, usize), extent: usize) -> (usize, usize) {
     if b == 0 {
         return (0, 0);
     }
     let lo = (a * p.spec.s).saturating_sub(p.pad);
-    let hi = ((b - 1) * p.spec.s + p.spec.k - p.pad).min(p.spec.h);
+    let hi = ((b - 1) * p.spec.s + p.spec.k - p.pad).min(extent);
     (lo, hi)
 }
 
@@ -487,7 +503,8 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
 /// Every command of one convolution layer: one when its buffers fit, else output-channel tiles
 /// (weights over a quarter of SRAM; the input stays, two sets of output and weight banks
 /// alternate) or passes over output rows (large images; the weights stay, two sets of input,
-/// output and residual banks alternate), as in our reference compiles [R].
+/// output and residual banks alternate), as in our reference compiles [R]. A dense
+/// one-row layer can fall back to tiling both output channels and columns.
 pub fn conv_steps(spec: ConvSpec, residual: bool, int8_out: bool) -> Result<Vec<ConvPlan>, TargetError> {
     conv_steps_gap(spec, residual, int8_out, false)
 }
@@ -506,6 +523,9 @@ pub fn conv_steps_gap(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool)
     let forced = b.w_bytes(b.n16()) > TILE_WEIGHT_BYTES || (odd && units >= 2);
     let (w_banks, own_banks) = (b.w_banks(b.n16()), banks(b.w_bytes(b.n16())));
     let t = tiles(b.clone(), residual, int8_out, !forced);
+    if t.is_err() && spec.h == 1 && !spec.depthwise && !gap {
+        return temporal_steps(b, residual, int8_out);
+    }
     let r = if odd { unsupported("passes over an odd number of rows") } else { passes(b, residual, int8_out) };
     match (t, r) {
         (Ok(t), Ok(r)) => Ok(if t.len() <= r.len() { t } else { r }),
@@ -518,6 +538,56 @@ pub fn conv_steps_gap(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool)
             one => one.map(|p| vec![p]),
         },
     }
+}
+
+/// Keep one dense weight tile on PE0 across all its time steps. With no second PE
+/// or second weight copy, even a single group larger than TILE_WEIGHT_BYTES can fit
+/// (e.g. 64 x 1280 x 3 x 3 takes six banks). Alternate output buffers so the next
+/// command can drain the previous result, including across weight tile boundaries.
+fn temporal_steps(mut p: ConvPlan, residual: bool, int8_out: bool) -> Result<Vec<ConvPlan>, TargetError> {
+    let ConvSpec { s, k, w, .. } = p.spec;
+    const BUFFER: usize = 2 * BANK_BYTES;
+    let input_pixels = BUFFER / p.cp;
+    if input_pixels < k.min(w) || p.lanes() > u16::MAX as usize || p.cp > u16::MAX as usize {
+        return unsupported("a temporal convolution window that does not fit");
+    }
+    let by_input = if input_pixels >= w { p.wo } else { (input_pixels - k) / s + 1 };
+    let groups = (TILE_WEIGHT_BYTES / p.w_bytes(LANES)).clamp(1, SCALE_CHANNELS_PER_PE / LANES);
+    // A partial last group has its own fetch descriptor.
+    let channels = if p.n16().is_multiple_of(LANES) { (groups * LANES).min(p.lanes()) } else { LANES };
+    let out_pixel = channels * if int8_out { 1 } else { 4 };
+    let width = by_input.min(BUFFER / out_pixel);
+    let wb = p.w_banks(channels);
+    let ib = banks(((width - 1) * s + k).min(w) * p.cp);
+    let rb = if residual { banks(width * channels) } else { 0 };
+    let ob = banks(width * out_pixel);
+    if wb + ib + rb + 2 * ob > SRAM_BANKS || (residual && p.cp / LANES > 0x3f) {
+        return unsupported("temporal convolution exceeds SRAM or residual load limits");
+    }
+    p.out_rows[0] = (0, 1);
+    p.in_rows[0] = (0, 1);
+    p.in_bank[0] = wb;
+    if residual {
+        p.res_bank[0] = wb + ib;
+    }
+    let mut steps = Vec::new();
+    for first in (0..p.n16()).step_by(channels) {
+        let count = channels.min(p.n16() - first);
+        p.ch0[0] = first;
+        p.chans[0] = count;
+        p.mem0 = p.ch0;
+        p.mem_n = p.chans;
+        for a in (0..p.wo).step_by(width) {
+            let b = (a + width).min(p.wo);
+            p.out_cols = (a, b);
+            p.in_cols = input_interval(&p, p.out_cols, w);
+            p.out_bank[0] = wb + ib + rb + (steps.len() % 2) * ob;
+            p.first = a == 0;
+            p.fetch = p.first;
+            steps.push(p.clone());
+        }
+    }
+    Ok(steps)
 }
 
 /// Output-channel tiles: the fewest whose weights fit [`TILE_WEIGHT_BYTES`] and whose two bank
@@ -1041,14 +1111,14 @@ fn input_loads(x: &mut Command, p: &ConvPlan, io: &ConvIo) {
         let mut blocks = if dw_split { p.pe_lanes(pe) / LANES } else { p.cp / LANES } as u32;
         let mut inpx = p.in_pixels(pe) as u32;
         let mut stride = if blocks > 1 { (h * w) as u32 } else { inpx };
-        if (rb - ra) == h && blocks > 1 {
+        if (rb - ra) == h && p.in_cols == (0, w) && blocks > 1 {
             // a PE that reads every row loads all blocks as one run [R]
             inpx *= blocks;
             stride = inpx;
             blocks = 1;
         }
         let first_block = if dw_split { (p.ch0[pe] / LANES * h * w) as u32 } else { 0 };
-        let in_at = io.input_at + first_block + (ra * w) as u32;
+        let in_at = io.input_at + first_block + (ra * w + p.in_cols.0) as u32;
         if io.residual.is_some() {
             // the convolution input moves to the second-operand load [R]
             let at = if pe == 0 { 126 } else { 211 };
@@ -1081,7 +1151,7 @@ fn residual_loads(x: &mut Command, p: &ConvPlan, io: &ConvIo) {
         }
         x.set(134 + o, 0xC000_0000 | (blocks << 16) | n);
         x.set(135 + o, if blocks > 1 { opx } else { n });
-        x.set(136 + o, res_at + (p.ch0[pe] / LANES) as u32 * opx + (p.out_rows[pe].0 * p.wo) as u32);
+        x.set(136 + o, res_at + (p.ch0[pe] / LANES) as u32 * opx + p.output_start(pe) as u32);
         x.set(137 + o, n);
         x.set(138 + o, sram(p.res_bank[pe]));
     }
@@ -1112,6 +1182,8 @@ pub fn prefetch_command(p: &ConvPlan, io: &ConvIo) -> Command {
 /// previous command of the layer, whose result this one stores (double-buffered steps).
 pub fn conv_command(p: &ConvPlan, io: &ConvIo, prev: Option<(&ConvPlan, u32)>) -> Command {
     let ConvSpec { h, w, k, s, .. } = p.spec;
+    let iw = p.in_cols.1 - p.in_cols.0;
+    let ow = p.out_cols.1 - p.out_cols.0;
     let (k32, s32) = (k as u32, s as u32);
     let nl = p.lanes() as u32;
     let kk = p.k_bytes() as u32;
@@ -1224,7 +1296,8 @@ pub fn conv_command(p: &ConvPlan, io: &ConvIo, prev: Option<(&ConvPlan, u32)>) -
     let pes = if p.single() { 1 } else { 2 };
     if p.single() {
         x.set(177, 0x8001_0000);
-        x.set(179, nl << 16);
+        // The idle PE has no output store and always names a single group.
+        x.set_halves(179, LANES as u32, 0);
         x.set(187, 0x41_0000);
         x.set(205, 0x3F3F_3F3F);
     } else if p.chan_split {
@@ -1251,20 +1324,20 @@ pub fn conv_command(p: &ConvPlan, io: &ConvIo, prev: Option<(&ConvPlan, u32)>) -
         x.set(92 + o, if p.spec.depthwise { 0x8001_0101 } else { 0x8100_0100 | ((px.min(chunk) as u32) << 16) });
         x.set(93 + o, ((r as u32) << 26) | (px - r) as u32);
         x.set(94 + o, (nl << 16) | nlp);
-        x.set(95 + o, (((b - a) as u32) << 16) | p.wo as u32);
+        x.set(95 + o, (((b - a) as u32) << 16) | ow as u32);
         x.set(96 + o, px32);
         // a depthwise filter reads the channels it filters (the PE's own under a channel split)
         let cin = if p.spec.depthwise { p.chans[pe] } else { p.ce } as u32;
         x.set(97 + o, (cin << 16) | (rb - ra) as u32);
-        x.set(98 + o, ((w as u32) << 16) | nlp);
+        x.set(98 + o, ((iw as u32) << 16) | nlp);
         x.set(99 + o, ((p.c_filter() as u32) << 16) | (k32 << 11) | (k32 << 6));
         if k > 1 {
             // padding of each side: the rows and columns the windows reach outside the image [R]
             let top = p.pad.saturating_sub(a * s) as u32;
             let bottom = ((b - 1) * s + k).saturating_sub(h + p.pad).min(p.pad) as u32;
-            let right = ((p.wo - 1) * s + k).saturating_sub(w + p.pad).min(p.pad) as u32;
-            let pd = p.pad as u32;
-            x.set(100 + o, ((io.pad_code as u8 as u32) << 24) | (right << 18) | (pd << 12) | top | (bottom << 6));
+            let left = p.pad.saturating_sub(p.out_cols.0 * s) as u32;
+            let right = ((p.out_cols.1 - 1) * s + k).saturating_sub(w + p.pad).min(p.pad) as u32;
+            x.set(100 + o, ((io.pad_code as u8 as u32) << 24) | (right << 18) | (left << 12) | top | (bottom << 6));
         }
         x.set(101 + o, ((2 * s32) << 4) | s32);
         x.set(102 + o, 0x41_0000);
@@ -1281,7 +1354,7 @@ pub fn conv_command(p: &ConvPlan, io: &ConvIo, prev: Option<(&ConvPlan, u32)>) -
             x.set(116 + o, if wide { 0x4_0000 } else { 0 } | (px32 * nlp / 16));
             x.set(118 + o, 0x1E04);
         }
-        x.set(119 + o, (1u32 << 30) / p.wo as u32 + 1);
+        x.set(119 + o, (1u32 << 30) / ow as u32 + 1);
     }
     if !p.prefetch {
         residual_loads(&mut x, p, io);
@@ -1309,7 +1382,7 @@ fn store_int8_words(x: &mut Command, p: &ConvPlan, out_at: u32) {
         let o = 85 * pe;
         let px = if p.gap { 1 } else { p.pixels(pe) as u32 };
         let blocks = (p.pe_lanes(pe) / LANES) as u32;
-        let first = (p.ch0[pe] / LANES) as u32 * opx + (p.out_rows[pe].0 * p.wo) as u32;
+        let first = (p.ch0[pe] / LANES) as u32 * opx + p.output_start(pe) as u32;
         let (blocks, px) = if px == opx && blocks > 1 { (1, px * blocks) } else { (blocks, px) };
         x.set(139 + o, ((0x4000 | blocks) << 16) | px);
         x.set(140 + o, if blocks > 1 { opx } else { px });
@@ -1351,7 +1424,7 @@ fn store_f32_words(x: &mut Command, p: &ConvPlan, out_at: u32) {
         let o = 85 * pe;
         let ch = p.pe_lanes(pe) as u32;
         let px = p.pixels(pe) as u32;
-        let row_off = (p.out_rows[pe].0 * p.wo) as u32 * (n / 16);
+        let row_off = p.output_start(pe) as u32 * (n / 16);
         if p.chan_split || ch < n {
             // a channel split or an output-channel tile writes its channels of each pixel,
             // rows of the layer's lanes apart

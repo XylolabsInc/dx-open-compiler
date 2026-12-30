@@ -1864,7 +1864,17 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
             return Err(TargetError::Invalid("the first convolution must read the input image".into()));
         }
     }
-    let in_plan = if g.rgb || g.bytes_in { m1a_conv::input_plan(LANES, x0.h, x0.w)? } else { m1a_conv::input_plan(x0.c, x0.h, x0.w)? };
+    // Conversion is pointwise. For a long one-row filter or an input too large
+    // for any previous one-row plan (at most three banks plus one output bank),
+    // let the row-pass converter split it at pixel boundaries. The external layout
+    // and the distance between successive 64-channel blocks stay unchanged.
+    let in_plan = if g.rgb || g.bytes_in {
+        m1a_conv::input_plan(LANES, x0.h, x0.w)?
+    } else if x0.h == 1 && (x0.units() > 3 * BANK_UNITS || matches!(&g.ops[0], Op::Conv(c) if c.spec.k == 3)) {
+        m1a_conv::input_plan(x0.c, x0.w, 1)?
+    } else {
+        m1a_conv::input_plan(x0.c, x0.h, x0.w)?
+    };
     let plans: Vec<Option<Vec<ConvPlan>>> = g
         .ops
         .iter()
@@ -2032,7 +2042,7 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
             cmds.push(store);
         }
     }
-    let passes = input_passes(x0.c, x0.h, x0.w);
+    let passes = input_passes(in_plan.spec.c, in_plan.spec.h, in_plan.spec.w);
     if g.bytes_in {
         // the bytes as rows of 64 three-byte pixels, converted in place
         byte_convert(&mut cmds, x0.w / 3, 64, at[0], g.inv, g.off)?;
@@ -2073,7 +2083,7 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
         cmds.push(store_input_at(&in_plan, at[0]));
     } else {
         // passes of rows, double-buffered: each conversion stores the previous one's rows [R]
-        let row_at = |r: (usize, usize)| at[0] + (r.0 * x0.w) as u32;
+        let row_at = |r: (usize, usize)| at[0] + (r.0 * in_plan.spec.w) as u32;
         for (i, &r) in passes.iter().enumerate() {
             let prev = if i > 0 { Some((passes[i - 1], row_at(passes[i - 1]))) } else { None };
             cmds.push(input_convert_pass(&in_plan, g.inv, g.off, r, i % 2, prev));

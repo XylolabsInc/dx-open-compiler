@@ -8,6 +8,7 @@
 | Operator | Supported forms |
 | --- | --- |
 | Conv | constant weights, equal strides, odd square kernels, symmetric half-width padding, no dilation: 1x1, 3x3, depthwise 3x3 with one filter per channel |
+| One-row Conv | dense 1x3 with strides [1,1] or [1,2], pads [0,1,0,1] and no dilation, or its equivalent centred 3x3 |
 | Activation after a Conv | ReLU, Clip(0, 6), Sigmoid, SiLU (`x * Sigmoid(x)`), LeakyReLU, HardSwish, GELU (exact or tanh), and `max(GELU(x) - c, 0)` with a scalar `c >= 0`, each with a single reader |
 | Residual Add | fused into the convolution before it, or into an added 1x1 identity convolution |
 | Constant Add | one image and one finite FP32 initializer of the same NCHW shape in either operand order. The initializer is stored as signed INT8 |
@@ -36,7 +37,28 @@ For MobileNetV2, quantize the weights with [`gptq_cnn.py --bc`](quantization-and
 | `--rgb-formatter` | input rows without padding (`PRE_FORMATTER`). By default the rows are padded to 64 bytes (`PRE_IM2COL`) |
 | `--resident`, `--no-resident` | keep images in SRAM between layers, or store each one in DRAM. `--resident` is the default with `--rgb` |
 | `--calib-extra FILE` | calibration data of a further input, in model order; repeat it per input |
+| `--output-name-encoded NAME` | keep the ONNX input and output names and set the encoded output name of an uncut single-input graph |
 | `--check`, `--emulate`, `--probe DIR` | [host checks](validation.md) |
+
+## One-row convolutional front ends
+
+Keep time in the last dimension of the NCHW tensor. A dense 1x3 filter is placed
+in the centre row of a 3x3 filter. When a whole row or its weights do not fit,
+the compiler tiles the output channels and time. It reloads the input overlap
+for each time tile, pads at the image edges and keeps the filters for the next
+time tile. The same schedule supports a full-shape positional Add via a 1x1
+identity convolution. All tiles write into one output tensor.
+
+Single-input graphs with a one-row 3x3 or 1x3 convolution keep the logical
+ONNX tensor names. Other graphs keep the default `x` and `y` names unless
+`--output-name-encoded` is supplied. For example, to replace a graph whose
+encoded output is `%18`, export the original logical names in ONNX and run
+
+```sh
+dxcc cnn front.onnx --calib mel.npy --output-name-encoded '%18' -o front.dxnn
+dxcc validate front.dxnn
+dxcc roundtrip front.dxnn
+```
 
 ## Run part of the model on the host
 
