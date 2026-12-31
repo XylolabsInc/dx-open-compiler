@@ -427,6 +427,9 @@ impl GraphBuilder {
         if !dst.int8 || dst.ch != k * pixels || !k.is_multiple_of(LANES) {
             return Err(TargetError::Invalid(format!("input of {pixels} x {k} channels into {dst:?}")));
         }
+        if (k / LANES).checked_mul(pixels).and_then(|u| u.checked_mul(4)).is_none_or(|u| u > m1a::BANK_UNITS as usize) {
+            return self.input_pixels(k, pixels, inv, off, dst);
+        }
         let (kc, px, k32) = ((k / LANES) as u32, pixels as u32, k as u32);
         let layer = self.next_layer();
         let mut c = Command::default();
@@ -501,8 +504,8 @@ impl GraphBuilder {
             return Err(TargetError::Invalid(format!("linear from {x:?} to {out:?} over {pixels} pixels")));
         }
         let (k, n) = (x.ch / pixels, out.ch / pixels);
-        if !(1..=32768).contains(&k) || !(1..=65472).contains(&n) {
-            return unsupported(format!("linear K={k}, N={n} over {pixels} pixels"));
+        if !(LANES..=32768).contains(&k) || !(LANES..=65472).contains(&n) || !k.is_multiple_of(LANES) || !n.is_multiple_of(LANES) {
+            return unsupported(format!("linear K={k}, N={n} over {pixels} pixels (64-aligned K and N required)"));
         }
         Ok(LinearSpec { k, n, flat_input: false })
     }
@@ -950,6 +953,7 @@ impl GraphBuilder {
             return Err(TargetError::Invalid("expected a finite, nonempty constant vector aligned to 64 channels".into()));
         }
         Self::check_f32(&[&x, &out], v.len())?;
+        Self::check_written(&[&x, &out])?;
         let layer = self.next_layer();
         let u = x.units();
         let offset = units(self.weight.len());
@@ -1128,7 +1132,14 @@ impl GraphBuilder {
         if gamma.is_empty() || !gamma.len().is_multiple_of(LANES) || !gamma.iter().all(|v| v.is_finite()) {
             return Err(TargetError::Invalid("expected aligned finite gamma".into()));
         }
-        Self::check_f32(&[&b, &sum_out], gamma.len())?;
+        Self::check_f32(&[&a, &b, &sum_out], gamma.len())?;
+        Self::check_written(&[&b, &sum_out, &q_out])?;
+        if a.input != a_from_input {
+            return Err(TargetError::Invalid(format!("operand {a:?} disagrees with a_from_input={a_from_input}")));
+        }
+        if a_from_input {
+            self.check_input_slice(a.at, a.ch)?;
+        }
         if !q_out.int8 || q_out.ch != gamma.len() {
             return Err(TargetError::Invalid(format!("expected INT8 output of {} channels", gamma.len())));
         }
@@ -1211,6 +1222,7 @@ impl GraphBuilder {
         if !out.int8 || out.ch != x.ch {
             return Err(TargetError::Invalid(format!("expected INT8 output of {} channels", x.ch)));
         }
+        Self::check_written(&[&out])?;
         let layer = self.prefetch_vec(x, gamma, x, 1)?;
         let u = x.units();
         self.push(Self::sram_op(0xa0, u, 1, NO_EVENT, 6), layer);
@@ -1284,10 +1296,8 @@ impl GraphBuilder {
         Ok(())
     }
 
-    /// out = pwl(a) * b (FP32), keeping pwl(a) in SRAM bank 6 and prefetching b into bank 4.
-    pub fn act_mul(&mut self, a: Tensor, pwl: &Pwl, b: Tensor, out: Tensor) -> Result<(), TargetError> {
-        Self::check_f32(&[&a, &b, &out], a.ch)?;
-        pwl.check()?;
+    /// Emit `pwl(a)` into SRAM bank 6 while preloading `b` into bank 4; returns the new layer id.
+    fn act_preload(&mut self, a: Tensor, pwl: &Pwl, b: Tensor) -> u32 {
         let u = a.units();
         let mut c = Command::default();
         c.set(0, CLS_ELEMENTWISE);
@@ -1319,6 +1329,15 @@ impl GraphBuilder {
         Self::second_block(&mut c, u);
         let layer = self.next_layer();
         self.push(c, layer);
+        layer
+    }
+
+    /// out = pwl(a) * b (FP32), keeping pwl(a) in SRAM bank 6 and prefetching b into bank 4.
+    pub fn act_mul(&mut self, a: Tensor, pwl: &Pwl, b: Tensor, out: Tensor) -> Result<(), TargetError> {
+        Self::check_f32(&[&a, &b, &out], a.ch)?;
+        Self::check_written(&[&a, &b, &out])?;
+        pwl.check()?;
+        let layer = self.act_preload(a, pwl, b);
         self.mul_prefetched(out, layer);
         Ok(())
     }
@@ -1343,44 +1362,7 @@ impl GraphBuilder {
             return Err(TargetError::Invalid("act_mul_quant requires finite scale".into()));
         }
         pwl.check()?;
-        let (u, ch) = (a.units(), a.ch as u32);
-        let mut c = Command::default();
-        c.set(0, CLS_ELEMENTWISE);
-        c.set(1, 0x4040_2000);
-        c.set(13, 0x1080);
-        c.set_f32(17, 1.0);
-        pwl.write(&mut c);
-        c.set(83, 0x41);
-        c.set_halves(85, u, 4);
-        c.set_halves(86, u, 1);
-        c.set(87, 0x4_0001);
-        c.set_halves(88, 4, u);
-        c.set(89, 0x1_0004);
-        Self::common(&mut c);
-        c.set_halves(94, ch, ch);
-        c.set(95, 0x1_0001);
-        c.set(96, 1);
-        c.set_halves(97, ch, 1);
-        c.set(98, 0x1_0000);
-        c.set(101, 0x21);
-        c.set(113, 0x2000_0000);
-        c.set(114, u);
-        c.set(115, 1);
-        c.set(116, u);
-        c.set(118, 4);
-        c.set_halves(126, DMA_SECOND, u);
-        c.set(127, u);
-        c.set(128, b.at);
-        c.set(129, sram(4));
-        c.set_halves(134, DMA_INT8_IN, u);
-        c.set(135, u);
-        c.set(136, a.at);
-        c.set(137, u);
-        c.set(138, sram(0));
-        c.set_bytes(120, [0, NO_EVENT, 6, NO_EVENT]);
-        Self::second_block(&mut c, u);
-        let layer = self.next_layer();
-        self.push(c, layer);
+        let layer = self.act_preload(a, pwl, b);
         self.mul_prefetched_quant(out, a.ch, scale, layer, plane);
         Ok(())
     }
@@ -1445,11 +1427,14 @@ impl GraphBuilder {
     fn check_q(a: &[&Tensor], out: &Tensor, plane: Option<(usize, usize)>) -> Result<(), TargetError> {
         let ch = a[0].ch;
         Self::check_f32(a, ch)?;
+        if ch == 0 || !ch.is_multiple_of(LANES) || ch > QUANT_CHUNK {
+            return unsupported(format!("quantizer commands over {ch} channels (at most {QUANT_CHUNK}, multiple of {LANES})"));
+        }
         Self::check_written(a)?;
         Self::check_written(&[out])?;
-        let want = plane.map_or(ch, |(i, n)| if i < n { n * ch } else { 0 });
-        if !out.int8 || out.ch != want {
-            return Err(TargetError::Invalid(format!("quantizer output {out:?} must be INT8 of {want} channels")));
+        let want = plane.map_or(Some(ch), |(i, n)| (i < n).then(|| n.checked_mul(ch)).flatten());
+        if !out.int8 || want != Some(out.ch) {
+            return Err(TargetError::Invalid(format!("quantizer output {out:?} must be INT8 of {want:?} channels")));
         }
         Ok(())
     }
@@ -1511,11 +1496,15 @@ impl GraphBuilder {
 
     /// out = s * a_plane + off (INT8 to FP32), optionally reading plane `i` of `n` interleaved planes.
     pub fn dequant_plane(&mut self, a: Tensor, plane: Option<(usize, usize)>, s: f32, off: f32, out: Tensor) -> Result<(), TargetError> {
-        let want = plane.map_or(out.ch, |(i, n)| if i < n { n * out.ch } else { 0 });
-        if !a.int8 || out.int8 || a.ch != want || a.input || out.input {
+        let ch = out.ch;
+        let want = plane.map_or(Some(ch), |(i, n)| (i < n).then(|| n.checked_mul(ch)).flatten());
+        if !a.int8 || out.int8 || want != Some(a.ch) || a.input || out.input {
             return Err(TargetError::Invalid(format!("dequantize {a:?} (plane {plane:?}) into {out:?}")));
         }
-        Self::check_f32(&[&out], out.ch)?;
+        Self::check_f32(&[&out], ch)?;
+        if ch == 0 || !ch.is_multiple_of(LANES) || ch > QUANT_CHUNK {
+            return unsupported(format!("dequantizer commands over {ch} channels (at most {QUANT_CHUNK}, multiple of {LANES})"));
+        }
         let (q, u, ch) = (units(out.ch), out.units(), out.ch as u32);
         let mut c = Command::default();
         c.set(0, CLS_LINEAR);
@@ -1741,18 +1730,30 @@ pub fn two_plane_ffn(m: &TwoPlaneFfn) -> Result<NpuGraph, TargetError> {
     two_plane_ffn_until(m, FfnStage::Out)
 }
 
+fn dequant_chunks(g: &mut GraphBuilder, src: Tensor, s: f32, off: f32, dst: Tensor) -> Result<(), TargetError> {
+    for (from, ch) in chunks_of(dst.ch, QUANT_CHUNK) {
+        g.dequant(src.slice(from, ch), s, off, dst.slice(from, ch))?;
+    }
+    Ok(())
+}
+
 /// Split an FP32 tensor in quantization units into planes `(hi_idx, hi_idx + 1)` of `total`
 /// interleaved planes without freeing `x`.
 fn split_planes_into(g: &mut GraphBuilder, x: Tensor, k: f32, planes: Tensor, hi_idx: usize, total: usize) -> Result<(), TargetError> {
     let identity = Pwl::linear(1.0);
-    g.quant_act(x, &identity, planes, Some((hi_idx, total)))?;
-    let hi = g.alloc_i8(x.ch)?;
-    g.quant_act(x, &identity, hi, None)?;
-    let residual = g.alloc_f32(x.ch)?;
-    g.dequant(hi, -1.0, 0.0, residual)?;
-    g.free(hi)?;
-    g.quant_binary_scaled_plane(Binary::Add, x, k, residual, k, 0.0, planes, Some((hi_idx + 1, total)))?;
-    g.free(residual)
+    for (from, ch) in chunks_of(x.ch, QUANT_CHUNK) {
+        let xs = x.slice(from, ch);
+        let ps = planes.slice(total * from, total * ch);
+        g.quant_act(xs, &identity, ps, Some((hi_idx, total)))?;
+        let hi = g.alloc_i8(ch)?;
+        g.quant_act(xs, &identity, hi, None)?;
+        let residual = g.alloc_f32(ch)?;
+        g.dequant(hi, -1.0, 0.0, residual)?;
+        g.free(hi)?;
+        g.quant_binary_scaled_plane(Binary::Add, xs, k, residual, k, 0.0, ps, Some((hi_idx + 1, total)))?;
+        g.free(residual)?;
+    }
+    Ok(())
 }
 
 /// Legacy bump-allocated two-plane split matching `origin/main` byte-for-byte.
@@ -1996,14 +1997,14 @@ fn two_plane_ffn_legacy(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, Tar
         split_planes_legacy(&mut g, xs, m.k, xin)?;
         if stop == XPlanes {
             let out = g.output();
-            g.dequant(xin, 1.0, 0.0, out)?;
+            dequant_chunks(&mut g, xin, 1.0, 0.0, out)?;
             return g.finish();
         }
     } else {
         g.input_pixels_legacy(d, 2, m.inv_x, 0.0, xin)?;
         if stop == XPlanes {
             let out = g.output();
-            g.dequant(xin, 1.0, 0.0, out)?;
+            dequant_chunks(&mut g, xin, 1.0, 0.0, out)?;
             return g.finish();
         }
     }
@@ -2037,7 +2038,7 @@ fn two_plane_ffn_legacy(m: &TwoPlaneFfn, stop: FfnStage) -> Result<NpuGraph, Tar
     split_product(&mut g, (sg, up), p, m.k, planes)?;
     if stop == Planes {
         let out = g.output();
-        g.dequant(planes, 1.0, 0.0, out)?;
+        dequant_chunks(&mut g, planes, 1.0, 0.0, out)?;
         return g.finish();
     }
     let y2 = dst(&mut g, Down, 2 * d)?;
@@ -2389,7 +2390,7 @@ fn two_plane_ffn_body(
     let (d, f) = (m.d, m.f);
     let pixels = if one_plane_x { 1 } else { 2 };
     if stop == XPlanes {
-        g.dequant(xin, 1.0, 0.0, out)?;
+        dequant_chunks(g, xin, 1.0, 0.0, out)?;
         return g.free(xin);
     }
 
@@ -2423,7 +2424,7 @@ fn two_plane_ffn_body(
         m.silu.emit_mul_quant(g, gate, up, 1.0, q)?;
         g.free(gu)?;
         if stop == Planes {
-            g.dequant(q, 1.0, 0.0, out)?;
+            dequant_chunks(g, q, 1.0, 0.0, out)?;
             return g.free(q);
         }
         let b2 = plane_bias(m.b2, d, 1, 1.0);
@@ -2440,7 +2441,7 @@ fn two_plane_ffn_body(
     let planes = g.alloc_i8(2 * f)?;
     split_planes(g, p, m.k, planes)?;
     if stop == Planes {
-        g.dequant(planes, 1.0, 0.0, out)?;
+        dequant_chunks(g, planes, 1.0, 0.0, out)?;
         return g.free(planes);
     }
     let y2 = if stop == Down { out } else { g.alloc_f32(2 * d)? };
@@ -2753,7 +2754,7 @@ pub fn two_plane_short_conv_until(m: &TwoPlaneShortConv, stop: ConvStage) -> Res
     split_product(&mut g, (c, conv), z, m.k, planes)?;
     if stop == Planes {
         let out = g.output();
-        g.dequant(planes, 1.0, 0.0, out)?;
+        dequant_chunks(&mut g, planes, 1.0, 0.0, out)?;
         return g.finish();
     }
     let y2 = g.alloc_f32(2 * d)?;
@@ -4853,6 +4854,64 @@ mod tests {
             }
             let s_cmp = two_plane_short_conv(&TwoPlaneShortConv { compact_ops: true, ..sc_default }).unwrap();
             assert_eq!(s_cmp.commands, want_cmp, "sconv compact d={sd}");
+        }
+    }
+
+    #[test]
+    fn quantizer_commands_stay_within_one_chunk() {
+        for ch in [QUANT_CHUNK + LANES, ELEMENTWISE_CHUNK] {
+            let mut g = GraphBuilder::new(ch);
+            let a = g.alloc_f32(ch).unwrap();
+            let b = g.alloc_f32(ch).unwrap();
+            let q = g.alloc_i8(ch).unwrap();
+            let y = g.output();
+            assert!(matches!(g.quant_act(a, &Pwl::linear(1.0), q, None), Err(TargetError::Unsupported { .. })), "quant_act ch={ch}");
+            assert!(matches!(g.quant_binary(Binary::Add, a, b, 0.0, q), Err(TargetError::Unsupported { .. })), "quant_binary ch={ch}");
+            assert!(matches!(g.dequant(q, 1.0, 0.0, y), Err(TargetError::Unsupported { .. })), "dequant ch={ch}");
+        }
+    }
+
+    #[test]
+    fn operands_must_be_written_tensors() {
+        let mut g = GraphBuilder::new(64);
+        let x = g.input_f32(64).unwrap();
+        let a = g.alloc_f32(64).unwrap();
+        let b = g.alloc_f32(64).unwrap();
+        let q = g.alloc_i8(64).unwrap();
+        let q_in = Tensor { input: true, ..q };
+        let y = g.output();
+        let gamma = [1.0; 64];
+        let pwl = Pwl::linear(1.0);
+
+        assert!(matches!(g.rmsnorm(x, &gamma, 1e-6, y), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.rmsnorm(a, &gamma, 1e-6, x), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.mul_const_vec(x, &gamma, y), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.mul_const_vec(a, &gamma, x), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.act_mul(x, &pwl, b, y), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.act_mul(a, &pwl, x, y), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.act_mul(a, &pwl, b, x), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.rmsnorm_quant(x, &gamma, 1e-6, 1.0, q), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.rmsnorm_quant(a, &gamma, 1e-6, 1.0, q_in), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.add_rmsnorm_quant(x, false, b, y, &gamma, 1e-6, 1.0, q), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.add_rmsnorm_quant(a, true, b, y, &gamma, 1e-6, 1.0, q), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.add_rmsnorm_quant(q, false, b, y, &gamma, 1e-6, 1.0, q), Err(TargetError::Invalid(_))));
+        let wide = g.alloc_f32(128).unwrap();
+        assert!(matches!(g.add_rmsnorm_quant(wide, false, b, y, &gamma, 1e-6, 1.0, q), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.add_rmsnorm_quant(a, false, x, y, &gamma, 1e-6, 1.0, q), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.add_rmsnorm_quant(a, false, b, x, &gamma, 1e-6, 1.0, q), Err(TargetError::Invalid(_))));
+        assert!(matches!(g.add_rmsnorm_quant(a, false, b, y, &gamma, 1e-6, 1.0, q_in), Err(TargetError::Invalid(_))));
+        assert!(g.cmds.is_empty());
+    }
+
+    #[test]
+    fn linear_refuses_shapes_that_are_not_multiples_of_64() {
+        for n in [32usize, 80] {
+            let mut g = GraphBuilder::new(n);
+            let x = g.alloc_i8(64).unwrap();
+            let _t = g.alloc_f32(64).unwrap();
+            g.input_flat(64, 1.0, 0.0, x).unwrap();
+            let err = g.linear(x, 1, &vec![1; n * 64], &vec![1.0; n], &vec![0.0; n], g.output());
+            assert!(matches!(err, Err(TargetError::Unsupported { .. })), "n={n} should be refused: {err:?}");
         }
     }
 }

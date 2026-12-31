@@ -1491,3 +1491,71 @@ fn refuses_a_store_that_its_own_command_overwrites() {
         assert!(matches!(&error, Error::Command { command, word: 143, reason } if *command == at && reason.contains("overlap")), "{error}");
     }
 }
+
+#[test]
+fn activation_product_quantizes_like_the_arithmetic() {
+    use dxcc_target::m1a_cnn::{mul24, t15};
+    use dxcc_target::m1a_graph::{GraphBuilder, Pwl};
+
+    let ch = 256;
+    let mut g = GraphBuilder::new(ch);
+    g.set_total_input(2 * ch).unwrap();
+    let a = g.alloc_f32(ch).unwrap();
+    let b = g.alloc_f32(ch).unwrap();
+    let q = g.alloc_i8(ch).unwrap();
+    g.input_copy_slice(0, ch, 1.0, a).unwrap();
+    g.input_copy_slice((ch / 16) as u32, ch, 1.0, b).unwrap();
+    let mut pwl = Pwl::linear(1.0);
+    pwl.slope[..8].fill(0.25);
+    g.act_mul_quant(a, b, &pwl, 1.0, q).unwrap();
+    let out = g.output();
+    g.dequant(q, 1.0, 0.0, out).unwrap();
+    let npu = g.finish().unwrap();
+    let file = support::container(&npu, &[1, 2 * ch], &[1, ch], "Gemm", &Profile::own());
+    let graph = Graph::from_dxnn(&file).unwrap();
+    let x: Vec<f32> = (0..2 * ch).map(|i| ((i % 29) as f32 - 14.0) * 0.5).collect();
+    let y = graph.run(&x).unwrap();
+    assert_eq!(y.len(), ch);
+    for i in 0..ch {
+        let av = t15(x[i]);
+        let bv = t15(x[ch + i]);
+        let act = mul24(av, if av < 0.0 { 0.25 } else { 1.0 });
+        let want = mul24(act, bv).round_ties_even().clamp(-128.0, 127.0);
+        assert_eq!(y[i], want, "channel {i}");
+    }
+}
+
+#[test]
+fn large_legacy_pixel_input_stays_in_its_bank() {
+    use dxcc_target::m1a_graph::{FfnStage, Pwl, TwoPlaneFfn, two_plane_ffn_until};
+
+    let (d, f) = (16448, 64);
+    let q13 = vec![1i8; 2 * f * d];
+    let s13 = vec![0.01f32; 2 * f];
+    let q2 = vec![1i8; d * f];
+    let s2 = vec![0.01f32; d];
+    let silu = Pwl::linear(1.0);
+    let m = TwoPlaneFfn {
+        d,
+        f,
+        k: 256.0,
+        inv_x: 10.0,
+        off_x: 0.0,
+        q13: &q13,
+        s13: &s13,
+        b13: None,
+        q2: &q2,
+        s2: &s2,
+        b2: None,
+        down_k_split: 1,
+        silu: &silu,
+        device_split: false,
+        one_plane_in: false,
+        one_plane_down: false,
+        wbits: [8, 8],
+        compact_ops: false,
+    };
+    let g = two_plane_ffn_until(&m, FfnStage::GateUp).unwrap();
+    let output_bytes = g.memory.iter().find(|r| r.name == "OUTPUT").unwrap().size;
+    Program::decode(&g.rmap, InputKind::F32, g.input.size, output_bytes, g.weight.len()).unwrap();
+}
