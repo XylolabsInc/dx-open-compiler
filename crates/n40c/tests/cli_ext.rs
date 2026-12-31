@@ -193,3 +193,115 @@ fn cli_ext_attach_inspect_bundle_and_pack_hf_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn cli_ext_xyloq_writers_emit_verified_xyloq_bundles() {
+    let base = std::env::temp_dir().join(format!("n40c_cli_xyloq_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("mkdir");
+
+    let n40_path = base.join("card.n40");
+    let card = compile_npu40_gemm(&Npu40GemmSpec {
+        name: "card",
+        m: 1,
+        k: 256,
+        n: 256,
+        bits: 8,
+        w_q: &vec![1i8; 256 * 256],
+        w_scales: &[0.01; 256],
+        bias: None,
+        in_scale: 0.05,
+        out_scale: 0.05,
+        out_scales: None,
+        n40_version: 8,
+        core_mode: CoreMode::Single,
+        knobs: Npu40GemmIsaKnobs::default(),
+    })
+    .unwrap()
+    .to_bytes();
+    std::fs::write(&n40_path, &card).expect("write n40");
+
+    let host_bin_path = base.join("embed.bin");
+    std::fs::write(&host_bin_path, vec![0x5au8; 8192]).expect("write host bin");
+    let tok_path = base.join("tokenizer.json");
+    std::fs::write(&tok_path, br#"{"version":"1.0"}"#).expect("write tok");
+
+    // 1. `n40c bundle --out model.xyloq`
+    let bundle_xq = base.join("model.xyloq");
+    let st = Command::new(n40c_bin())
+        .args(["bundle", "--out"])
+        .arg(&bundle_xq)
+        .args(["--n40", &format!("decoder.n40={}", n40_path.display())])
+        .args([
+            "--host-tensor",
+            &format!("embed_tokens={}", host_bin_path.display()),
+        ])
+        .args(["--tokenizer"])
+        .arg(&tok_path)
+        .args(["--chunk-mib", "1", "--compress", "lz4"])
+        .status()
+        .expect("run bundle xyloq");
+    assert!(st.success(), "bundle xyloq failed");
+    assert!(
+        std::fs::read(&bundle_xq)
+            .expect("read bundle xyloq")
+            .starts_with(&n40c_ext::xyloq_layout::XYLOQ_MAGIC)
+    );
+    let manifest = n40c_ext::verify_xyloq_bundle(&bundle_xq).expect("verify bundle xyloq");
+    assert_eq!(manifest.entries.len(), 3);
+
+    // 2. `n40c pack-hf-bundle <dir> -o llama.xyloq`
+    let hf_dir = base.join("Llama-3.2-1B-npu40-rb");
+    std::fs::create_dir_all(&hf_dir).expect("mkdir hf");
+    std::fs::copy(&n40_path, hf_dir.join("decoder.n40")).expect("copy decoder");
+    std::fs::write(
+        hf_dir.join("config.json"),
+        br#"{"model_type":"llama","hidden_size":2048,"vocab_size":128256}"#,
+    )
+    .expect("write cfg");
+    std::fs::write(hf_dir.join("tokenizer.json"), br#"{"version":"1.0"}"#).expect("write tok");
+
+    let hf_xq = base.join("llama.xyloq");
+    let st = Command::new(n40c_bin())
+        .args(["pack-hf-bundle"])
+        .arg(&hf_dir)
+        .args(["-o"])
+        .arg(&hf_xq)
+        .status()
+        .expect("run pack-hf-bundle xyloq");
+    assert!(st.success(), "pack-hf-bundle xyloq failed");
+    assert!(
+        std::fs::read(&hf_xq)
+            .expect("read hf xyloq")
+            .starts_with(&n40c_ext::xyloq_layout::XYLOQ_MAGIC)
+    );
+    n40c_ext::verify_xyloq_bundle(&hf_xq).expect("verify hf xyloq");
+
+    // 3. `n40c compile-onnx-pack linear.onnx -o linear.xyloq`
+    let onnx_path = base.join("linear.onnx");
+    let st = Command::new(n40c_bin())
+        .args(["testgen", "linear", "-o"])
+        .arg(&onnx_path)
+        .status()
+        .expect("run testgen");
+    assert!(st.success(), "testgen failed");
+
+    let onnx_xq = base.join("linear.xyloq");
+    let st = Command::new(n40c_bin())
+        .args(["compile-onnx-pack"])
+        .arg(&onnx_path)
+        .args(["-o"])
+        .arg(&onnx_xq)
+        .args(["--mode", "single"])
+        .status()
+        .expect("run compile-onnx-pack xyloq");
+    assert!(st.success(), "compile-onnx-pack xyloq failed");
+    assert!(
+        std::fs::read(&onnx_xq)
+            .expect("read onnx xyloq")
+            .starts_with(&n40c_ext::xyloq_layout::XYLOQ_MAGIC)
+    );
+    n40c_ext::verify_xyloq_bundle(&onnx_xq).expect("verify onnx xyloq");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

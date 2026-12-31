@@ -20,8 +20,12 @@ use crate::error::{ExtError, Result};
 use crate::schema::XyloExt;
 
 mod rewrite;
+mod xyloq_write;
 
 pub use rewrite::{EncodedReplacement, N40PackRewrite};
+pub use xyloq_write::{
+    verify_xyloq_bundle, write_n40pack_bytes_to_xyloq, write_n40pack_reader_to_xyloq,
+};
 
 pub const N40P_MAGIC: [u8; 4] = *b"N40P";
 pub const N40P_VERSION: u16 = 3;
@@ -1180,6 +1184,9 @@ impl N40PackBuilder {
     }
 
     pub fn write_to_file(self, path: &Path) -> Result<usize> {
+        if crate::xyloq_layout::is_xyloq_path(path) {
+            return self.write_xyloq_file(path);
+        }
         let bytes = self.build_bytes()?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()

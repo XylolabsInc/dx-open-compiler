@@ -42,6 +42,8 @@ pub enum Error {
     Invalid(String),
     #[error("container: {0}")]
     Container(#[from] dxcc_container::Error),
+    #[error("xyloq: {0}")]
+    Xyloq(#[from] xyloq::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("io: {0}")]

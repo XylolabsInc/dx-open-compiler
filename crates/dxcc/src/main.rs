@@ -571,7 +571,7 @@ enum Cmd {
     },
     /// Inspect the optional xylo_ext JSON section inside a .dxnn v9 file
     ExtInspect { file: PathBuf },
-    /// Build a unified .dxpack (DXPK v1) multi-graph shared-weight bundle
+    /// Build a unified .dxpack (DXPK v1) or .xyloq (XyloQ 1.0) multi-graph shared-weight bundle
     Bundle {
         #[arg(short, long)]
         out: PathBuf,
@@ -603,7 +603,7 @@ enum Cmd {
         #[arg(long, default_value = "none")]
         compress: String,
     },
-    /// Convert a standard pack/ + graphs/ directory layout into a single .dxpack bundle
+    /// Convert a standard pack/ + graphs/ directory layout into a single .dxpack or .xyloq bundle
     ConvertDir {
         dir: PathBuf,
         #[arg(short, long)]
@@ -615,7 +615,7 @@ enum Cmd {
         #[arg(long, default_value = "none")]
         compress: String,
     },
-    /// Inspect a .dxpack (DXPK v1) bundle and optionally verify CRC-32 and SHA-256 digests
+    /// Inspect a .dxpack (DXPK v1) or .xyloq (XyloQ 1.0) bundle and optionally verify digests
     InspectBundle {
         file: PathBuf,
         /// Verify every section's CRC-32 and SHA-256 digest
@@ -1988,10 +1988,10 @@ fn main() -> Result<()> {
             let reader = dxcc_pack::DxPackReader::open(&file).with_context(|| format!("reading {}", file.display()))?;
             let h = reader.header();
             let m = reader.manifest();
+            let kind = if reader.is_xyloq() { "XYLOQ".to_owned() } else { format!("DXPK v{}", h.version) };
             println!(
-                "{}: DXPK v{} bundle='{}' arch={:?} ({}) sections={} graphs={} host_tensors={} total={} B",
+                "{}: {kind} bundle='{}' arch={:?} ({}) sections={} graphs={} host_tensors={} total={} B",
                 file.display(),
-                h.version,
                 m.bundle_name,
                 m.arch.family,
                 m.arch.model_name,

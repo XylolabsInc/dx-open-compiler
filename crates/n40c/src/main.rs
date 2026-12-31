@@ -368,7 +368,8 @@ fn parse_prefill_rows(prefill_batch: usize, entries: &[String]) -> Result<BTreeM
 use n40c_ext::{
     CompressionKind, EntryKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, N40PackBuilder,
     N40PackReader, N40PackValidator, PackHfOptions, XyloArch, XyloDynParams, XyloExt,
-    attach_xylo_ext_file, extract_xylo_ext_from_n40, hex_encode, pack_hf_bundle_dir, sha256_bytes,
+    attach_xylo_ext_file, extract_xylo_ext_from_n40, hex_encode, is_xyloq_path, pack_hf_bundle_dir,
+    sha256_bytes, write_n40pack_bytes_to_xyloq,
 };
 use n40c_isa::{Severity, decode_stream, diff_containers, first_difference};
 use n40c_onnx::{generate_synthetic_onnx, load_file};
@@ -3114,8 +3115,13 @@ fn run_cli(cli: Cli, compile_args: Option<&ArgMatches>) -> Result<()> {
             }
 
             let written = builder.write_to_file(&out)?;
+            let kind_label = if is_xyloq_path(&out) {
+                ".xyloq"
+            } else {
+                ".n40pack"
+            };
             println!(
-                "Built .n40pack {} ({written} bytes, chunk={} MiB, compress={compress})",
+                "Built {kind_label} {} ({written} bytes, chunk={} MiB, compress={compress})",
                 out.display(),
                 chunk_mib
             );
@@ -5034,9 +5040,16 @@ fn run_cli(cli: Cli, compile_args: Option<&ArgMatches>) -> Result<()> {
             let mut summary = summary;
             if added_rows == PromptRows::default() {
                 let timer = n40c_container::compile_timing::Stage::WritePack.start();
-                std::fs::write(&output, &pack_bytes)
-                    .with_context(|| format!("writing {}", output.display()))?;
-                timer.finish(pack_bytes.len());
+                if is_xyloq_path(&output) {
+                    let written = write_n40pack_bytes_to_xyloq(&pack_bytes, &output)
+                        .with_context(|| format!("writing {}", output.display()))?;
+                    summary.n40pack_bytes = written;
+                    timer.finish(written);
+                } else {
+                    std::fs::write(&output, &pack_bytes)
+                        .with_context(|| format!("writing {}", output.display()))?;
+                    timer.finish(pack_bytes.len());
+                }
             } else {
                 let added = write_with_prompt_reuse(
                     &pack_bytes,
@@ -5367,14 +5380,19 @@ fn run_cli(cli: Cli, compile_args: Option<&ArgMatches>) -> Result<()> {
                 core_mode: parse_core_mode(&core_mode)?,
                 prefill_batch,
             };
-            let (bytes, summary) = compile_gemma4_mm_dir(&model_dir, &modality, &opts)?;
+            let (bytes, mut summary) = compile_gemma4_mm_dir(&model_dir, &modality, &opts)?;
             if let Some(parent) = output.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&output, &bytes)
-                .with_context(|| format!("writing {}", output.display()))?;
+            if is_xyloq_path(&output) {
+                summary.bundle_bytes = write_n40pack_bytes_to_xyloq(&bytes, &output)
+                    .with_context(|| format!("writing {}", output.display()))?;
+            } else {
+                std::fs::write(&output, &bytes)
+                    .with_context(|| format!("writing {}", output.display()))?;
+            }
             println!(
                 "Compiled Gemma4 MM ({:?}) -> {} ({} bytes, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB, sim_vs_fp32_cos={:.6})",
                 summary.kind,
@@ -5420,20 +5438,28 @@ fn run_cli(cli: Cli, compile_args: Option<&ArgMatches>) -> Result<()> {
                 a16_linear,
             };
             let calib_refs: Vec<&Path> = calib.iter().map(PathBuf::as_path).collect();
-            let (bytes, summary) =
+            let (bytes, mut summary) =
                 compile_onnx_file_to_n40pack(&model, &calib_refs, calib_samples, &opts)?;
             if let Some(parent) = output.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&output, &bytes)
-                .with_context(|| format!("writing {}", output.display()))?;
+            let written_bytes = if is_xyloq_path(&output) {
+                let written = write_n40pack_bytes_to_xyloq(&bytes, &output)
+                    .with_context(|| format!("writing {}", output.display()))?;
+                summary.bundle_bytes = written;
+                written
+            } else {
+                std::fs::write(&output, &bytes)
+                    .with_context(|| format!("writing {}", output.display()))?;
+                bytes.len()
+            };
             println!(
                 "Compiled ONNX pack {} -> {} ({:.2} MiB, INT{}, mode={:?})",
                 model.display(),
                 output.display(),
-                bytes.len() as f64 / (1024.0 * 1024.0),
+                written_bytes as f64 / (1024.0 * 1024.0),
                 bits,
                 core_mode,
             );

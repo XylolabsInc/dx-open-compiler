@@ -10,6 +10,8 @@ repository.workspace = true
 
 [dependencies]
 dxcc-container.workspace = true
+dx-pack.workspace = true
+xyloq.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 crc32fast.workspace = true

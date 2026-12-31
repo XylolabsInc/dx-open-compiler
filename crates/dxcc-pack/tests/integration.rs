@@ -815,3 +815,240 @@ fn validator_rejects_misplaced_weight_slices() {
     let val_c = DxPackValidator::validate(&reader_c, true);
     assert!(!val_c.ok && !val_c.issues.is_empty(), "expected validation failure for overlapping weight_refs");
 }
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_rich_test_bundle(g_shared: &Dxnn, g_head: &Dxnn) -> DxPackBuilder {
+    let mut arch = ArchSpec::minimal(ArchFamily::Qwen3, "Qwen3-xyloq-test");
+    arch.num_layers = 2;
+    arch.hidden_size = 64;
+    arch.intermediate_size = 128;
+    arch.num_attention_heads = 4;
+    arch.num_kv_heads = 2;
+    arch.head_dim = 16;
+    arch.rope_theta = 1_000_000.0;
+    arch.norm_eps = 1e-5;
+    arch.rope_scaling = Some(RopeScaling {
+        kind: "linear".into(),
+        factor: 2.5,
+        low_freq_factor: Some(1.0),
+        high_freq_factor: Some(4.0),
+        original_max_position_embeddings: Some(4096),
+    });
+
+    let ext = sample_full_xylo_ext();
+    let norms: Vec<f32> = vec![1.0, -2.5, 3.25, 0.5];
+    let norm_bytes: Vec<u8> = norms.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let non_finite: Vec<u8> = [f32::NEG_INFINITY, 0.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let mut b = DxPackBuilder::new("qwen3-xyloq", arch);
+    b.set_metadata("source_dims.txt", "2 64 128 4 2 16 1024\nsecond line\twith tab");
+    b.add_dxnn_graph("prefill_128", GraphRole::Prefill { seq_len: 128 }, g_shared).unwrap();
+    b.add_dxnn_graph("decode_1", GraphRole::Decode, g_shared).unwrap();
+    b.add_dxnn_graph("lm_head_0", GraphRole::LmHead { shard: 0 }, g_head).unwrap();
+    b.add_host_tensor("norms.f32", HostDType::F32, vec![4], HostTensorRole::Norm, norm_bytes).unwrap();
+    b.add_host_tensor("embed.bf16", HostDType::Bf16, vec![8, 64], HostTensorRole::Embedding, vec![0x3c; 8 * 64 * 2]).unwrap();
+    b.add_host_tensor("raw_blob.bin", HostDType::Raw, vec![4], HostTensorRole::Generic, vec![0xde, 0xad, 0xbe, 0xef]).unwrap();
+    b.add_host_tensor("mask.f32", HostDType::F32, vec![2], HostTensorRole::Generic, non_finite).unwrap();
+    b.add_host_tensor("empty.u8", HostDType::U8, vec![0], HostTensorRole::Generic, Vec::new()).unwrap();
+    b.add_host_tensor("../weird name:0/t.i8", HostDType::I8, vec![4], HostTensorRole::Generic, vec![1, 2, 3, 4]).unwrap();
+    b.set_tokenizer(br#"{"version":"1.0","vocab":{"hello":0}}"#.to_vec());
+    b.set_chat_template(b"{% for m in messages %}\n{{ m.content }}\n{% endfor %}".to_vec());
+    b.set_hybrid_dag(ext.hybrid_dag.unwrap()).unwrap();
+    b.set_exec_chain(ext.exec_chain.unwrap()).unwrap();
+    b
+}
+
+#[test]
+fn xyloq_roundtrip_matches_native_dxpack_losslessly() {
+    let dir = TempDirGuard::new("dxcc_pack_xyloq_rt");
+    let mut g_shared = compile_real_dxnn(64, 128, 42);
+    attach_xylo_ext(&mut g_shared, &sample_full_xylo_ext()).unwrap();
+    let g_head = compile_real_dxnn(64, 128, 99);
+
+    let native_path = dir.0.join("bundle.dxpack");
+    let xyloq_path = dir.0.join("bundle.xyloq");
+
+    let native_rep = build_rich_test_bundle(&g_shared, &g_head).write_to_file(&native_path).unwrap();
+    let xyloq_rep = build_rich_test_bundle(&g_shared, &g_head).write_to_file(&xyloq_path).unwrap();
+    assert_eq!(native_rep.section_count, xyloq_rep.section_count);
+    assert_eq!(native_rep.graph_count, xyloq_rep.graph_count);
+    assert_eq!(native_rep.host_tensor_count, xyloq_rep.host_tensor_count);
+    assert_eq!(native_rep.logical_weight_bytes, xyloq_rep.logical_weight_bytes);
+    assert_eq!(native_rep.pooled_weight_bytes, xyloq_rep.pooled_weight_bytes);
+    assert_eq!(native_rep.dedup_saved_bytes, xyloq_rep.dedup_saved_bytes);
+
+    // Confirm on-disk file magic.
+    assert!(std::fs::read(&native_path).unwrap().starts_with(DXPK_MAGIC));
+    assert!(dx_pack::xyloq_layout::has_xyloq_magic(&std::fs::read(&xyloq_path).unwrap()));
+
+    // Verify directly with xyloq::Reader that row types, names, and assets follow the documented layout.
+    let raw_xq = xyloq::Reader::open(&xyloq_path).unwrap();
+    raw_xq.verify().unwrap();
+    assert_eq!(raw_xq.row(dx_pack::xyloq_layout::MANIFEST_ROW).unwrap().dtype, "blob");
+    assert!(raw_xq.manifest()["assets"].get(dx_pack::xyloq_layout::MANIFEST_ASSET_ID).is_some());
+    assert!(raw_xq.manifest()["assets"].get(dx_pack::xyloq_layout::TOKENIZER_ASSET_ID).is_some());
+    assert!(raw_xq.manifest()["assets"].get(dx_pack::xyloq_layout::CHAT_TEMPLATE_ASSET_ID).is_some());
+    let norms_row = raw_xq.rows().find(|r| r.name.ends_with("norms.f32")).unwrap();
+    assert_eq!(norms_row.dtype, "f32");
+    assert_eq!(norms_row.shape().collect::<Vec<_>>(), vec![4]);
+    let mask_row = raw_xq.rows().find(|r| r.name.ends_with("mask.f32")).unwrap();
+    assert_eq!(mask_row.dtype, "blob");
+
+    // Compiler reader round-trip comparison.
+    let comp_native = DxPackReader::open(&native_path).unwrap();
+    let comp_xq = DxPackReader::open(&xyloq_path).unwrap();
+    assert!(!comp_native.is_xyloq());
+    assert!(comp_xq.is_xyloq());
+    assert!(DxPackValidator::validate(&comp_xq, true).ok);
+    assert_eq!(comp_native.manifest(), comp_xq.manifest());
+    assert_eq!(comp_native.toc().len(), comp_xq.toc().len());
+    for i in 0..comp_native.toc().len() as u32 {
+        assert_eq!(comp_native.read_section(i).unwrap().as_ref(), comp_xq.read_section(i).unwrap().as_ref());
+    }
+    for g in ["prefill_128", "decode_1", "lm_head_0"] {
+        assert_eq!(comp_native.reconstruct_graph_weight(g).unwrap(), comp_xq.reconstruct_graph_weight(g).unwrap());
+        assert_eq!(comp_native.reconstruct_dxnn(g).unwrap().to_bytes(), comp_xq.reconstruct_dxnn(g).unwrap().to_bytes());
+    }
+    for t in ["norms.f32", "embed.bf16", "raw_blob.bin", "mask.f32", "empty.u8", "../weird name:0/t.i8"] {
+        assert_eq!(comp_native.host_tensor_bytes(t).unwrap().as_ref(), comp_xq.host_tensor_bytes(t).unwrap().as_ref());
+    }
+    assert_eq!(
+        comp_native.tokenizer_bytes().unwrap().map(Cow::into_owned),
+        comp_xq.tokenizer_bytes().unwrap().map(Cow::into_owned)
+    );
+    assert_eq!(
+        comp_native.chat_template_bytes().unwrap().map(Cow::into_owned),
+        comp_xq.chat_template_bytes().unwrap().map(Cow::into_owned)
+    );
+
+    // Runtime reader (dx-pack) round-trip comparison, including magic detection under a .dxpack extension.
+    let disguised_path = dir.0.join("disguised.dxpack");
+    std::fs::copy(&xyloq_path, &disguised_path).unwrap();
+    let rt_native = dx_pack::DxPackArchive::open(&native_path).unwrap();
+    for xq_file in [&xyloq_path, &disguised_path] {
+        let rt_xq = dx_pack::DxPackArchive::open(xq_file).unwrap();
+        assert!(rt_xq.is_xyloq());
+        assert!(rt_xq.verify(true).ok);
+        assert_eq!(rt_native.manifest(), rt_xq.manifest());
+        assert_eq!(rt_native.toc().len(), rt_xq.toc().len());
+        for i in 0..rt_native.toc().len() as u32 {
+            assert_eq!(rt_native.section_bytes(i).unwrap().as_ref(), rt_xq.section_bytes(i).unwrap().as_ref());
+        }
+        for g in ["prefill_128", "decode_1", "lm_head_0"] {
+            assert_eq!(rt_native.graph_rmap_bytes(g).unwrap().as_ref(), rt_xq.graph_rmap_bytes(g).unwrap().as_ref());
+            assert_eq!(rt_native.graph_weight_bytes(g).unwrap(), rt_xq.graph_weight_bytes(g).unwrap());
+        }
+        for t in ["norms.f32", "embed.bf16", "raw_blob.bin", "mask.f32", "empty.u8", "../weird name:0/t.i8"] {
+            assert_eq!(rt_native.host_tensor_bytes(t).unwrap().as_ref(), rt_xq.host_tensor_bytes(t).unwrap().as_ref());
+        }
+        assert_eq!(rt_native.host_tensor_f32("norms.f32").unwrap(), rt_xq.host_tensor_f32("norms.f32").unwrap());
+        assert_eq!(
+            rt_native.tokenizer_bytes().unwrap().map(Cow::into_owned),
+            rt_xq.tokenizer_bytes().unwrap().map(Cow::into_owned)
+        );
+        assert_eq!(
+            rt_native.chat_template_bytes().unwrap().map(Cow::into_owned),
+            rt_xq.chat_template_bytes().unwrap().map(Cow::into_owned)
+        );
+    }
+}
+
+#[test]
+fn convert_dir_writes_xyloq_identical_to_dxpack() {
+    let dir = TempDirGuard::new("dxcc_pack_convert_xyloq");
+    let model_dir = dir.0.join("lfm3-model");
+    std::fs::create_dir_all(model_dir.join("pack")).unwrap();
+    std::fs::create_dir_all(model_dir.join("graphs")).unwrap();
+    std::fs::write(model_dir.join("pack/layout.txt"), "lfm3 1 18 1\n").unwrap();
+    std::fs::write(model_dir.join("pack/embed.bf16"), vec![0x3cu8; 512]).unwrap();
+    std::fs::write(model_dir.join("pack/host.f32"), [1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+    std::fs::write(model_dir.join("pack/tokenizer.json"), br#"{"model":{}}"#).unwrap();
+    std::fs::write(model_dir.join("pack/chat_template.jinja"), b"{{ bos_token }}").unwrap();
+
+    let mut g = compile_real_dxnn(64, 64, 5);
+    let g_bytes = g.to_bytes();
+    std::fs::write(model_dir.join("graphs/l00_ffn.dxnn"), &g_bytes).unwrap();
+    std::fs::write(model_dir.join("graphs/p00_ffn.dxnn"), &g_bytes).unwrap();
+
+    let out_native = dir.0.join("model.dxpack");
+    let out_xyloq = dir.0.join("model.xyloq");
+    let opts = ConvertOptions { compression: Compression::Lz4, ..Default::default() };
+    convert_dir_to_dxpack(&model_dir, &out_native, &opts).unwrap();
+    convert_dir_to_dxpack(&model_dir, &out_xyloq, &opts).unwrap();
+
+    let rt_native = dx_pack::DxPackArchive::open(&out_native).unwrap();
+    let rt_xq = dx_pack::DxPackArchive::open(&out_xyloq).unwrap();
+    assert!(rt_xq.is_xyloq());
+    assert!(rt_xq.verify(true).ok);
+    assert_eq!(rt_native.manifest(), rt_xq.manifest());
+    for i in 0..rt_native.toc().len() as u32 {
+        assert_eq!(rt_native.section_bytes(i).unwrap().as_ref(), rt_xq.section_bytes(i).unwrap().as_ref());
+    }
+}
+
+#[test]
+fn corrupted_xyloq_bundle_is_refused() {
+    let dir = TempDirGuard::new("dxcc_pack_xyloq_corrupt");
+    let g = compile_real_dxnn(64, 64, 17);
+    let path = dir.0.join("valid.xyloq");
+    build_rich_test_bundle(&g, &g).write_to_file(&path).unwrap();
+
+    let valid_bytes = std::fs::read(&path).unwrap();
+    let raw_xq = xyloq::Reader::open(&path).unwrap();
+    let inline_total: u64 = raw_xq.rows().map(|r| r.len.next_multiple_of(4096)).sum();
+    let payload_base = raw_xq.file_bytes() - inline_total;
+    let manifest_row_pos = (payload_base + raw_xq.row(dx_pack::xyloq_layout::MANIFEST_ROW).unwrap().offset) as usize;
+    let norms_row_pos = (payload_base + raw_xq.rows().find(|r| r.name.ends_with("norms.f32")).unwrap().offset) as usize;
+    drop(raw_xq);
+
+    // 1. Corrupted payload row -> verify and ranged read fail in both runtime and compiler readers.
+    let mut bad_payload = valid_bytes.clone();
+    bad_payload[norms_row_pos] ^= 0x5a;
+    let bad_payload_path = dir.0.join("bad_payload.xyloq");
+    std::fs::write(&bad_payload_path, &bad_payload).unwrap();
+    let rt_bad = dx_pack::DxPackArchive::open(&bad_payload_path).unwrap();
+    assert!(!rt_bad.verify(true).ok);
+    assert!(rt_bad.host_tensor_bytes("norms.f32").is_err());
+    let comp_bad = DxPackReader::open(&bad_payload_path).unwrap();
+    assert!(!DxPackValidator::validate(&comp_bad, true).ok);
+    assert!(comp_bad.host_tensor_bytes("norms.f32").is_err());
+
+    // 2. Corrupted embedded dxpack:manifest row -> rejected immediately on open.
+    let mut bad_manifest_row = valid_bytes.clone();
+    bad_manifest_row[manifest_row_pos] ^= 0x01;
+    let bad_manifest_row_path = dir.0.join("bad_manifest_row.xyloq");
+    std::fs::write(&bad_manifest_row_path, &bad_manifest_row).unwrap();
+    assert!(dx_pack::DxPackArchive::open(&bad_manifest_row_path).is_err());
+    assert!(DxPackReader::open(&bad_manifest_row_path).is_err());
+
+    // 3. Corrupted XyloQ envelope/manifest JSON -> rejected immediately on open.
+    let mut bad_envelope = valid_bytes.clone();
+    bad_envelope[80] ^= 0x01;
+    let bad_envelope_path = dir.0.join("bad_envelope.xyloq");
+    std::fs::write(&bad_envelope_path, &bad_envelope).unwrap();
+    assert!(dx_pack::DxPackArchive::open(&bad_envelope_path).is_err());
+    assert!(DxPackReader::open(&bad_envelope_path).is_err());
+
+    // 4. Truncated XyloQ file -> rejected immediately on open.
+    let trunc_path = dir.0.join("truncated.xyloq");
+    std::fs::write(&trunc_path, &valid_bytes[..valid_bytes.len() - 64]).unwrap();
+    assert!(dx_pack::DxPackArchive::open(&trunc_path).is_err());
+    assert!(DxPackReader::open(&trunc_path).is_err());
+}

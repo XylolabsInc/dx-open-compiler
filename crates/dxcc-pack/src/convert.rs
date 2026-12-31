@@ -17,7 +17,8 @@ pub struct ConvertOptions {
 }
 
 /// Convert a model directory (`pack/` + `graphs/`, `runtime/` + `build/baseline/`, or flat dir)
-/// into a single unified `.dxpack` (`DXPK` v1) file with automatic weight-pool deduplication.
+/// into a single unified `.dxpack` (`DXPK` v1) or `.xyloq` (XyloQ 1.0, selected when `output`
+/// ends in `.xyloq`) bundle with automatic weight-pool deduplication.
 pub fn convert_dir_to_dxpack(dir: impl AsRef<Path>, output: impl AsRef<Path>, opts: &ConvertOptions) -> Result<BuildReport> {
     let dir = dir.as_ref();
     if !dir.is_dir() {

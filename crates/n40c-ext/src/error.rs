@@ -16,6 +16,9 @@ pub enum ExtError {
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("XyloQ container error: {0}")]
+    XyloQ(#[from] xyloq::Error),
+
     #[error("invalid @MMA root payload: expected MessagePack map")]
     MmaRootNotMap,
 

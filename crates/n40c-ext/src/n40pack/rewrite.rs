@@ -5,7 +5,7 @@ use std::io::Write;
 
 use super::*;
 
-enum Payload<'a> {
+pub(super) enum Payload<'a> {
     Pack(&'a PackSource<'a>, u64),
     Staged(u64),
 }
@@ -76,10 +76,10 @@ impl EncodedReplacement {
 /// Rebuild a pack index while copying stored payloads directly from the source files.
 /// Only newly encoded entries need staging space.
 pub struct N40PackRewrite<'a> {
-    base: &'a N40PackReader<'a>,
-    manifest: N40PackManifest,
-    toc: Vec<TocEntry>,
-    payloads: Vec<Payload<'a>>,
+    pub(super) base: &'a N40PackReader<'a>,
+    pub(super) manifest: N40PackManifest,
+    pub(super) toc: Vec<TocEntry>,
+    pub(super) payloads: Vec<Payload<'a>>,
     payload_size: u64,
 }
 
@@ -124,7 +124,7 @@ impl<'a> N40PackRewrite<'a> {
         index
     }
 
-    fn copy_span(&mut self, pack: &'a N40PackReader<'a>, index: u32) -> Result<u32> {
+    pub(super) fn copy_span(&mut self, pack: &'a N40PackReader<'a>, index: u32) -> Result<u32> {
         let toc = pack
             .toc
             .get(index as usize)

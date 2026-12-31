@@ -69,6 +69,10 @@ impl SharedWeightPool {
         &self.data
     }
 
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.data
+    }
+
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }

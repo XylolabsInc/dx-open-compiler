@@ -11,6 +11,8 @@ pub mod hf_bundle;
 pub mod mma;
 pub mod n40pack;
 pub mod schema;
+#[path = "../../../../xylo-npu-runtime/runtime/crates/npu40-ext/src/xyloq_layout.rs"]
+pub mod xyloq_layout;
 
 pub use error::{ExtError, Result};
 pub use hf_bundle::{PackHfOptions, PackHfSummary, detect_arch_family, pack_hf_bundle_dir};
@@ -29,8 +31,9 @@ pub use n40pack::{
     N40PackHeader, N40PackManifest, N40PackReader, N40PackRewrite, N40PackValidator, PAYLOAD_ALIGN,
     StreamChunkDesc, StreamChunkSplitter, StreamChunkTable, TOC_ENTRY_SIZE, TocEntry,
     ValidationReport, align_up, compress_bytes, decompress_bytes, hex_encode, onnx_plan_feature,
-    sha256_bytes,
+    sha256_bytes, verify_xyloq_bundle, write_n40pack_bytes_to_xyloq, write_n40pack_reader_to_xyloq,
 };
+pub use xyloq_layout::is_xyloq_path;
 pub use schema::{
     NPU40_C0_DYN_PARAM_BASE, NPU40_C1_DYN_PARAM_BASE, NPU40_DEFAULT_CARD_DDR_BYTES,
     ArchComponentRef, ArchFamily, AudioMelHint, BitsMapMeta, BitsMapRuleMeta, CardMemoryBudget,
@@ -1036,5 +1039,264 @@ mod tests {
             ]
         );
         N40PackValidator::verify_all(&r_both).expect("verify both v2");
+    }
+
+    #[test]
+    fn xyloq_roundtrip_matches_native_bundle_and_refuses_corruption() {
+        let base = std::env::temp_dir().join(format!("n40c_ext_xyloq_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+
+        let n40_bytes = sample_v8().to_bytes();
+        let embed_bytes: Vec<u8> = (0..16_384usize)
+            .map(|i| ((i * 29 + 11) & 0xff) as u8)
+            .collect();
+        let clip_bounds: Vec<u8> = [f32::NEG_INFINITY, -1.5, f32::INFINITY, f32::NAN]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let tokenizer_bytes = br#"{"version":"1.0","vocab":{"hello":0}}"#;
+        let chat_template = "{% for m in messages %}\n\t{{ m.content }}\n{% endfor %}";
+        let config_bytes = br#"{"model_type":"llama","hidden_size":256}"#;
+        let expert0: Vec<u8> = (0..4096usize).map(|i| (i & 0xff) as u8).collect();
+        let expert1: Vec<u8> = (0..4096usize).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+
+        let make_builder = || {
+            let ext = XyloExt {
+                xylo_arch: Some(XyloArch::new(ArchFamily::Qwen3MoE)),
+                xylo_dyn_params: Some(XyloDynParams::npu40_pciecard_default()),
+                ..XyloExt::default()
+            };
+
+            let mut experts = ExpertTableBuilder::new(1, 2).with_hot_ddr_budget(16 * 1024);
+            experts
+                .add_expert(0, 0, 4096, &expert0, CompressionKind::None)
+                .expect("expert 0");
+            experts
+                .add_expert(0, 1, 4096, &expert1, CompressionKind::Lz4)
+                .expect("expert 1");
+
+            let mut builder = N40PackBuilder::new("xyloq-rt")
+                .with_chunk_bytes(4096)
+                .expect("chunk size")
+                .with_compression(CompressionKind::Lz4)
+                .with_xylo_ext(ext)
+                .with_expert_table(experts);
+            builder.require_hadamard_rotation();
+            builder.require_a16_activations();
+            builder
+                .add_n40_subgraph("decoder.n40", &n40_bytes)
+                .expect("n40");
+            builder
+                .add_host_tensor(
+                    "model.embed_tokens.weight",
+                    HostTensorDtype::Bf16,
+                    vec![256, 32],
+                    &embed_bytes,
+                )
+                .expect("embed");
+            builder
+                .add_host_tensor(
+                    "layer0/clip_bounds",
+                    HostTensorDtype::Fp32,
+                    vec![4],
+                    &clip_bounds,
+                )
+                .expect("clip");
+            builder
+                .add_tokenizer("tokenizer.json", tokenizer_bytes)
+                .expect("tok");
+            builder
+                .add_chat_template("chat_template.jinja", chat_template)
+                .expect("tpl");
+            builder
+                .add_config("config.json", config_bytes)
+                .expect("cfg");
+            builder
+                .add_entry(
+                    "empty.bin",
+                    EntryKind::Custom,
+                    &[],
+                    None,
+                    vec![],
+                    None,
+                    None,
+                )
+                .expect("empty");
+            builder
+        };
+
+        let native_path = base.join("bundle.n40pack");
+        let xyloq_path = base.join("bundle.xyloq");
+        let converted_path = base.join("converted.xyloq");
+
+        make_builder()
+            .write_to_file(&native_path)
+            .expect("write native");
+        make_builder()
+            .write_to_file(&xyloq_path)
+            .expect("write xyloq");
+
+        let native_raw = std::fs::read(&native_path).expect("read native");
+        write_n40pack_bytes_to_xyloq(&native_raw, &converted_path).expect("convert to xyloq");
+
+        let native_reader = N40PackReader::parse(&native_raw).expect("parse native");
+        N40PackValidator::verify_all(&native_reader).expect("verify native");
+
+        for path in [&xyloq_path, &converted_path] {
+            let raw = std::fs::read(path).expect("read xyloq");
+            assert!(raw.starts_with(&xyloq_layout::XYLOQ_MAGIC));
+
+            let xq_manifest = verify_xyloq_bundle(path).expect("verify xyloq bundle");
+            assert_eq!(xq_manifest.bundle_name, native_reader.manifest.bundle_name);
+            assert_eq!(
+                xq_manifest.format_version,
+                native_reader.manifest.format_version
+            );
+            assert_eq!(xq_manifest.xylo_ext, native_reader.manifest.xylo_ext);
+            assert_eq!(
+                xq_manifest.required_features,
+                native_reader.manifest.required_features
+            );
+            assert_eq!(
+                xq_manifest.entries.len(),
+                native_reader.manifest.entries.len()
+            );
+
+            let xq_reader = xyloq::Reader::open(path).expect("xyloq open");
+            xq_reader.verify().expect("xyloq verify");
+            for (idx, (nat_ent, xq_ent)) in native_reader
+                .manifest
+                .entries
+                .iter()
+                .zip(&xq_manifest.entries)
+                .enumerate()
+            {
+                assert_eq!(nat_ent.name, xq_ent.name);
+                assert_eq!(nat_ent.kind, xq_ent.kind);
+                assert_eq!(nat_ent.dtype, xq_ent.dtype);
+                assert_eq!(nat_ent.shape, xq_ent.shape);
+                assert_eq!(nat_ent.raw_len, xq_ent.raw_len);
+                assert_eq!(nat_ent.crc32, xq_ent.crc32);
+                assert_eq!(nat_ent.sha256, xq_ent.sha256);
+
+                let expected = native_reader.read_entry(&nat_ent.name).expect("read entry");
+                if nat_ent.raw_len == 0 {
+                    assert!(expected.is_empty());
+                } else {
+                    let row_name = xyloq_layout::entry_row_name(
+                        idx,
+                        nat_ent.kind.to_code(),
+                        &nat_ent.name,
+                    );
+                    let mut got = vec![0u8; nat_ent.raw_len as usize];
+                    xq_reader
+                        .read_range(&row_name, 0, &mut got)
+                        .expect("read xyloq row");
+                    assert_eq!(got, expected, "entry {} mismatch", nat_ent.name);
+                }
+            }
+
+            for (layer, expert) in [(0, 0), (0, 1)] {
+                let expected = native_reader
+                    .read_expert(layer, expert)
+                    .expect("read expert");
+                let row_name = xyloq_layout::expert_row_name(layer, expert);
+                let mut got = vec![0u8; expected.len()];
+                xq_reader
+                    .read_range(&row_name, 0, &mut got)
+                    .expect("read xyloq expert");
+                assert_eq!(got, expected);
+            }
+        }
+
+        // Corrupted payload byte must be refused.
+        let mut bad_payload = std::fs::read(&xyloq_path).expect("read xyloq");
+        let last = bad_payload.len() - 1;
+        bad_payload[last] ^= 0xff;
+        let bad_payload_path = base.join("bad_payload.xyloq");
+        std::fs::write(&bad_payload_path, &bad_payload).expect("write bad payload");
+        assert!(verify_xyloq_bundle(&bad_payload_path).is_err());
+
+        // Corrupted header/manifest byte must be refused.
+        let mut bad_header = std::fs::read(&xyloq_path).expect("read xyloq");
+        bad_header[48] ^= 0x01;
+        let bad_header_path = base.join("bad_header.xyloq");
+        std::fs::write(&bad_header_path, &bad_header).expect("write bad header");
+        assert!(verify_xyloq_bundle(&bad_header_path).is_err());
+
+        // Truncated file must be refused.
+        let mut truncated = std::fs::read(&xyloq_path).expect("read xyloq");
+        truncated.truncate(truncated.len() - 17);
+        let truncated_path = base.join("truncated.xyloq");
+        std::fs::write(&truncated_path, &truncated).expect("write truncated");
+        assert!(verify_xyloq_bundle(&truncated_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn xyloq_rewrite_roundtrip_updates_entry_and_preserves_rest() {
+        let base = std::env::temp_dir().join(format!("n40c_ext_xyloq_rw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+
+        let mut builder = N40PackBuilder::new("rewrite-xq")
+            .with_chunk_bytes(4096)
+            .expect("chunk")
+            .with_compression(CompressionKind::Lz4);
+        builder
+            .add_n40_subgraph("decoder.n40", &sample_v8().to_bytes())
+            .expect("n40");
+        builder
+            .add_config("config.json", br#"{"version":1}"#)
+            .expect("cfg");
+        let native_path = base.join("base.n40pack");
+        builder.write_to_file(&native_path).expect("write native");
+
+        let reader =
+            N40PackReader::from_file(std::fs::File::open(&native_path).expect("open")).expect("parse");
+        let mut staging = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(base.join("staging.tmp"))
+            .expect("staging");
+        let mut rewrite = N40PackRewrite::new(&reader, &[]);
+        let new_cfg = br#"{"version":2,"updated":true}"#;
+        for entry in &reader.manifest.entries {
+            if entry.name == "config.json" {
+                rewrite
+                    .replace_entry(entry, new_cfg, &mut staging)
+                    .expect("replace");
+            } else {
+                rewrite.copy_entry(entry, &reader).expect("copy");
+            }
+        }
+        let rewritten_path = base.join("rewritten.xyloq");
+        rewrite
+            .write_xyloq(&rewritten_path, Some(&mut staging))
+            .expect("write xyloq");
+
+        let manifest = verify_xyloq_bundle(&rewritten_path).expect("verify rewritten xyloq");
+        let xq_reader = xyloq::Reader::open(&rewritten_path).expect("open xyloq");
+        let cfg_idx = manifest
+            .entries
+            .iter()
+            .position(|e| e.name == "config.json")
+            .expect("cfg entry");
+        let cfg_row = xyloq_layout::entry_row_name(
+            cfg_idx,
+            EntryKind::Config.to_code(),
+            "config.json",
+        );
+        let mut got_cfg = vec![0u8; new_cfg.len()];
+        xq_reader
+            .read_range(&cfg_row, 0, &mut got_cfg)
+            .expect("read cfg");
+        assert_eq!(got_cfg.as_slice(), new_cfg);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

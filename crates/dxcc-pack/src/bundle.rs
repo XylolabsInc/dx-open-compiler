@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-//! `.dxpack` (`DXPK` v1) builder, reader, and integrity validator.
+//! `.dxpack` (`DXPK` v1) and XyloQ 1.0 bundle builder, reader, and integrity validator.
 
 use crate::format::{
     Compression, DXPK_VERSION, DxPackHeader, FLAG_HAS_COMPRESSION, FLAG_HAS_SHA256, FLAG_HAS_SHARED_WEIGHT_POOL, HEADER_SIZE, PAGE_ALIGN,
@@ -13,10 +13,13 @@ use crate::schema::{
 };
 use crate::xylo_ext::{attach_xylo_ext, read_xylo_ext, validate_exec_chain, validate_hybrid_dag, validate_xylo_ext};
 use crate::{Error, Result};
+use dx_pack::xyloq_layout;
 use dxcc_container::{Dxnn, Kind};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io::Read;
 use std::path::Path;
 
 /// Graph metadata stored inside each `SectionKind::GraphMeta` payload section.
@@ -383,18 +386,355 @@ impl DxPackBuilder {
         Ok((out, report))
     }
 
-    /// Build and write the `.dxpack` file to disk.
+    /// Build and write the bundle to disk.
+    ///
+    /// Writes a XyloQ 1.0 archive when `path` ends in `.xyloq` (ASCII case-insensitive), and a
+    /// native `.dxpack` (`DXPK` v1) archive otherwise.
     pub fn write_to_file(self, path: impl AsRef<Path>) -> Result<BuildReport> {
+        let path = path.as_ref();
+        if xyloq_layout::is_xyloq_path(path) {
+            return self.write_xyloq(path);
+        }
         let (bytes, report) = self.build()?;
-        std::fs::write(path.as_ref(), bytes)?;
+        std::fs::write(path, bytes)?;
         Ok(report)
+    }
+
+    /// Stream this bundle to disk as a lossless XyloQ 1.0 file.
+    ///
+    /// # Row naming and manifest layout
+    ///
+    /// All layout constants and row-naming helpers are shared with the runtime reader in
+    /// [`dx_pack::xyloq_layout`]:
+    ///
+    /// - **Bundle manifest row**: `"dxpack:manifest"` (`dtype = "blob"`, inline part `0`) stores
+    ///   the exact UTF-8 JSON bytes of [`DxPackManifest`] (preserving floating-point `ArchSpec`
+    ///   hyperparameters, `xylo_ext` metadata, `HybridDag`, `ExecChainSpec`, and raw metadata
+    ///   strings losslessly outside XyloQ's integer-only canonical JSON manifest). It is also
+    ///   indexed in XyloQ `assets["dxpack_manifest"] = ["data/json", 1, "dxpack:manifest"]`.
+    /// - **Section rows**: every non-empty payload section `section_id` is stored uncompressed as
+    ///   an inline (`part = 0`) XyloQ row named `<scope>:s<section_id:06>[_<sanitized_label>]`,
+    ///   sorted in strict ASCII order before streaming to [`xyloq::Writer`]:
+    ///   - `SectionKind::WeightPool` -> scope `"pool"`, `dtype = "blob"`
+    ///   - `SectionKind::GraphRmap` -> scope `"rmap"`, `dtype = "blob"`
+    ///   - `SectionKind::GraphMeta` -> scope `"meta"`, `dtype = "blob"`
+    ///   - `SectionKind::HostTensor` -> scope `"host"`, typed XyloQ tensor (`f32`/`f16`/`bf16`/
+    ///     `i8`/`u8`/`i16`/`u16`/`i32`/`i64`) when a single tensor owns the section with a valid
+    ///     XyloQ shape and finite float values, otherwise `dtype = "blob"`
+    ///   - `SectionKind::Tokenizer` -> scope `"asset"`, `dtype = "blob"`, also referenced by
+    ///     XyloQ `assets["tokenizer"] = ["data/json", 1, <row>]`
+    ///   - `SectionKind::ChatTemplate` -> scope `"asset"`, `dtype = "blob"`, also referenced by
+    ///     XyloQ `assets["template"] = ["text/utf8", 1, <row>]`
+    ///   - `SectionKind::XyloExt` -> scope `"ext"`, `dtype = "blob"`
+    ///   - `SectionKind::Custom` -> scope `"custom"`, `dtype = "blob"`
+    /// - **Empty (0-byte) sections**: XyloQ 1.0 forbids zero-length rows, so a 0-byte section has
+    ///   no row and is recorded with `null` in `extra["dxpack"]["sections"]`; readers return empty
+    ///   bytes directly.
+    /// - **XyloQ manifest `extra`**: holds canonical-JSON-safe metadata under `extra["dxpack"]`:
+    ///   `{"format": "dxpack-xyloq", "version": 1, "manifest_row": "dxpack:manifest", "sections":
+    ///   [[section_id, kind_u16, row_name_or_null, byte_len], ...]}`.
+    /// - **XyloQ manifest `graph`**: minimal valid identity `u8` entry (`"dxpack"` ->
+    ///   `"dxpack_noop"`) with empty `requires`, `optional`, and `programs`.
+    pub fn write_xyloq(mut self, path: impl AsRef<Path>) -> Result<BuildReport> {
+        let mut weight_pools = Vec::new();
+        if !self.pool.is_empty() {
+            let pool_section_id = self.sections.len() as u32;
+            let desc = self.pool.descriptor(pool_section_id);
+            let pool_bytes = self.pool.into_bytes();
+            self.sections.push(PendingSection {
+                kind: SectionKind::WeightPool,
+                compression: Compression::None,
+                data: pool_bytes,
+            });
+            weight_pools.push(desc);
+        }
+
+        let manifest = DxPackManifest {
+            format_version: DXPACK_MANIFEST_VERSION,
+            bundle_name: self.bundle_name,
+            created_by: format!("dxcc-pack {}", env!("CARGO_PKG_VERSION")),
+            arch: self.arch,
+            weight_pools: weight_pools.clone(),
+            graphs: self.graphs,
+            host_tensors: self.host_tensors,
+            tokenizer_section_id: self.tokenizer_section_id,
+            chat_template_section_id: self.chat_template_section_id,
+            hybrid_dag: self.hybrid_dag,
+            exec_chain: self.exec_chain,
+            metadata: self.metadata,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+
+        let mut labels: BTreeMap<u32, &str> = BTreeMap::new();
+        for p in &manifest.weight_pools {
+            labels.insert(p.section_id, p.name.as_str());
+        }
+        for g in &manifest.graphs {
+            labels.insert(g.rmap_section_id, g.name.as_str());
+            labels.insert(g.meta_section_id, g.name.as_str());
+        }
+        let mut host_by_section: BTreeMap<u32, Option<&HostTensorEntry>> = BTreeMap::new();
+        for t in &manifest.host_tensors {
+            labels.entry(t.section_id).or_insert(t.name.as_str());
+            host_by_section.entry(t.section_id).and_modify(|slot| *slot = None).or_insert(Some(t));
+        }
+        if let Some(id) = manifest.tokenizer_section_id {
+            labels.insert(id, "tokenizer");
+        }
+        if let Some(id) = manifest.chat_template_section_id {
+            labels.insert(id, "chat_template");
+        }
+
+        enum RowSource {
+            Manifest,
+            Section(usize),
+        }
+        struct PlannedRow {
+            name: String,
+            source: RowSource,
+        }
+
+        let mut section_records: Vec<(u32, u16, Option<String>, u64)> = Vec::with_capacity(self.sections.len());
+        let mut planned_rows: Vec<PlannedRow> = Vec::with_capacity(self.sections.len() + 1);
+        planned_rows.push(PlannedRow { name: xyloq_layout::MANIFEST_ROW.to_owned(), source: RowSource::Manifest });
+
+        for (idx, sec) in self.sections.iter().enumerate() {
+            let id = idx as u32;
+            let kind_u16 = sec.kind as u16;
+            let byte_len = sec.data.len() as u64;
+            let row_name = if byte_len == 0 {
+                None
+            } else {
+                let name = xyloq_layout::section_row_name(id, kind_u16, labels.get(&id).copied());
+                planned_rows.push(PlannedRow { name: name.clone(), source: RowSource::Section(idx) });
+                Some(name)
+            };
+            section_records.push((id, kind_u16, row_name, byte_len));
+        }
+        planned_rows.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut writer = xyloq::Writer::new(path.as_ref(), xyloq::DEFAULT_BUDGET)?;
+        for item in &planned_rows {
+            match item.source {
+                RowSource::Manifest => {
+                    writer.add_row(
+                        xyloq::RowSpec {
+                            name: &item.name,
+                            dtype: "blob",
+                            shape: &[],
+                            part: 0,
+                            length: manifest_bytes.len() as u64,
+                        },
+                        manifest_bytes.as_slice(),
+                    )?;
+                }
+                RowSource::Section(idx) => {
+                    let sec = &mut self.sections[idx];
+                    let data = std::mem::take(&mut sec.data);
+                    let (dtype, shape) = if sec.kind == SectionKind::HostTensor {
+                        let entry = host_by_section.get(&(idx as u32)).copied().flatten();
+                        host_tensor_xyloq_spec(entry, &data)
+                    } else {
+                        ("blob", Vec::new())
+                    };
+                    writer.add_row(
+                        xyloq::RowSpec {
+                            name: &item.name,
+                            dtype,
+                            shape: &shape,
+                            part: 0,
+                            length: data.len() as u64,
+                        },
+                        data.as_slice(),
+                    )?;
+                    drop(data);
+                }
+            }
+        }
+
+        let mut assets = serde_json::Map::new();
+        assets.insert(
+            xyloq_layout::MANIFEST_ASSET_ID.to_owned(),
+            serde_json::json!([
+                xyloq_layout::ASSET_FORMAT_JSON,
+                xyloq_layout::ASSET_FORMAT_VERSION,
+                xyloq_layout::MANIFEST_ROW
+            ]),
+        );
+        if let Some(id) = manifest.tokenizer_section_id
+            && let Some(row_name) = section_records.get(id as usize).and_then(|r| r.2.as_deref())
+        {
+            assets.insert(
+                xyloq_layout::TOKENIZER_ASSET_ID.to_owned(),
+                serde_json::json!([xyloq_layout::ASSET_FORMAT_JSON, xyloq_layout::ASSET_FORMAT_VERSION, row_name]),
+            );
+        }
+        if let Some(id) = manifest.chat_template_section_id
+            && let Some(row_name) = section_records.get(id as usize).and_then(|r| r.2.as_deref())
+        {
+            assets.insert(
+                xyloq_layout::CHAT_TEMPLATE_ASSET_ID.to_owned(),
+                serde_json::json!([xyloq_layout::ASSET_FORMAT_UTF8, xyloq_layout::ASSET_FORMAT_VERSION, row_name]),
+            );
+        }
+
+        let section_refs: Vec<(u32, u16, Option<&str>, u64)> =
+            section_records.iter().map(|(id, kind, name, len)| (*id, *kind, name.as_deref(), *len)).collect();
+        let xyloq_manifest = serde_json::json!({
+            "requires": {},
+            "optional": {},
+            "graph": xyloq_layout::placeholder_graph(),
+            "assets": serde_json::Value::Object(assets),
+            "programs": {},
+            "extra": xyloq_layout::extra_metadata(xyloq_layout::MANIFEST_ROW, &section_refs),
+        });
+        let reader = writer.finish(xyloq_manifest, None)?;
+
+        let pool_summary = weight_pools.first();
+        Ok(BuildReport {
+            total_bytes: reader.file_bytes(),
+            section_count: section_records.len(),
+            graph_count: manifest.graphs.len(),
+            host_tensor_count: manifest.host_tensors.len(),
+            logical_weight_bytes: pool_summary.map_or(0, |p| p.logical_bytes),
+            pooled_weight_bytes: pool_summary.map_or(0, |p| p.total_bytes),
+            dedup_saved_bytes: pool_summary.map_or(0, |p| p.dedup_saved_bytes),
+            direct_alias_saved_bytes: pool_summary.map_or(0, |p| p.direct_alias_saved_bytes),
+        })
     }
 }
 
-/// Reader for `.dxpack` (`DXPK` v1) archives.
+fn host_tensor_xyloq_spec(entry: Option<&HostTensorEntry>, data: &[u8]) -> (xyloq::Type, Vec<u32>) {
+    let Some(entry) = entry else {
+        return ("blob", Vec::new());
+    };
+    if entry.offset_in_section != 0 || entry.byte_len != data.len() as u64 || entry.shape.len() > 8 {
+        return ("blob", Vec::new());
+    }
+    let Some(dtype) = (match entry.dtype {
+        HostDType::F32 => Some("f32"),
+        HostDType::F16 => Some("f16"),
+        HostDType::Bf16 => Some("bf16"),
+        HostDType::I8 => Some("i8"),
+        HostDType::U8 => Some("u8"),
+        HostDType::I16 => Some("i16"),
+        HostDType::U16 => Some("u16"),
+        HostDType::I32 => Some("i32"),
+        HostDType::I64 => Some("i64"),
+        HostDType::Raw => None,
+    }) else {
+        return ("blob", Vec::new());
+    };
+    let mut shape = Vec::with_capacity(entry.shape.len());
+    let mut byte_product = entry.dtype.elem_size() as u64;
+    for &d in &entry.shape {
+        let Ok(dim) = u32::try_from(d) else {
+            return ("blob", Vec::new());
+        };
+        if dim == 0 || dim > 2_147_483_647 {
+            return ("blob", Vec::new());
+        }
+        let Some(next) = byte_product.checked_mul(u64::from(dim)) else {
+            return ("blob", Vec::new());
+        };
+        byte_product = next;
+        shape.push(dim);
+    }
+    if byte_product != data.len() as u64 {
+        return ("blob", Vec::new());
+    }
+    let values_ok = match dtype {
+        "f32" => data.as_chunks::<4>().0.iter().all(|&b| f32::from_le_bytes(b).is_finite()),
+        "f16" => data.as_chunks::<2>().0.iter().all(|&b| u16::from_le_bytes(b) & 0x7c00 != 0x7c00),
+        "bf16" => data.as_chunks::<2>().0.iter().all(|&b| u16::from_le_bytes(b) & 0x7f80 != 0x7f80),
+        _ => true,
+    };
+    if !values_ok {
+        return ("blob", Vec::new());
+    }
+    (dtype, shape)
+}
+
+fn file_has_xyloq_magic(path: &Path) -> Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; xyloq_layout::XYLOQ_MAGIC.len()];
+    let mut read = 0usize;
+    while read < magic.len() {
+        match file.read(&mut magic[read..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Ok(xyloq_layout::has_xyloq_magic(&magic))
+}
+
+#[derive(Clone, Debug)]
+struct XyloqSection {
+    row_name: Option<String>,
+    byte_len: u64,
+}
+
+struct XyloqReaderBacking {
+    reader: xyloq::Reader,
+    sections: Vec<XyloqSection>,
+}
+
+impl XyloqReaderBacking {
+    fn section(&self, section_id: u32) -> Result<&XyloqSection> {
+        self.sections.get(section_id as usize).ok_or_else(|| Error::Format(format!("unknown section_id {section_id}")))
+    }
+
+    fn read_section_range(&self, section_id: u32, offset: u64, dst: &mut [u8]) -> Result<()> {
+        let sec = self.section(section_id)?;
+        if offset.checked_add(dst.len() as u64).is_none_or(|e| e > sec.byte_len) {
+            return Err(Error::Format(format!("section {section_id} range exceeds section bounds")));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let row = sec.row_name.as_deref().ok_or_else(|| Error::Format(format!("section {section_id} missing backing XyloQ row")))?;
+        self.reader.read_range(row, offset, dst)?;
+        Ok(())
+    }
+
+    fn read_section_all(&self, section_id: u32) -> Result<Cow<'_, [u8]>> {
+        let sec = self.section(section_id)?;
+        if sec.byte_len == 0 {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        let len = usize::try_from(sec.byte_len).map_err(|_| Error::Format(format!("section {section_id} size overflow")))?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|e| Error::Format(format!("section {section_id} allocation failed: {e}")))?;
+        buf.resize(len, 0);
+        self.read_section_range(section_id, 0, &mut buf)?;
+        Ok(Cow::Owned(buf))
+    }
+}
+
+enum ReaderBacking {
+    Native(Vec<u8>),
+    Xyloq(Box<XyloqReaderBacking>),
+}
+
+impl fmt::Debug for ReaderBacking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Native(v) => f.debug_struct("Native").field("bytes", &v.len()).finish(),
+            Self::Xyloq(xq) => f
+                .debug_struct("Xyloq")
+                .field("file_bytes", &xq.reader.file_bytes())
+                .field("sections", &xq.sections.len())
+                .finish(),
+        }
+    }
+}
+
+/// Reader for `.dxpack` (`DXPK` v1) and XyloQ 1.0 archives.
 #[derive(Debug)]
 pub struct DxPackReader {
-    raw: Vec<u8>,
+    backing: ReaderBacking,
     header: DxPackHeader,
     toc: Vec<TocEntry>,
     manifest: DxPackManifest,
@@ -402,10 +742,91 @@ pub struct DxPackReader {
 
 impl DxPackReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_bytes(std::fs::read(path.as_ref())?)
+        let path = path.as_ref();
+        if file_has_xyloq_magic(path)? {
+            return Self::open_xyloq(path);
+        }
+        Self::from_bytes(std::fs::read(path)?)
+    }
+
+    fn open_xyloq(path: &Path) -> Result<Self> {
+        let reader = xyloq::Reader::open(path)?;
+        let meta = xyloq_layout::parse_extra_metadata(reader.manifest()).map_err(Error::Format)?;
+
+        let manifest_row = reader
+            .row(&meta.manifest_row)
+            .filter(|r| r.dtype == "blob")
+            .ok_or_else(|| Error::Format(format!("XyloQ archive missing blob row '{}'", meta.manifest_row)))?;
+        if manifest_row.len > xyloq_layout::MAX_MANIFEST_BYTES {
+            return Err(Error::Format(format!(
+                "XyloQ embedded manifest {} B exceeds limit {} B",
+                manifest_row.len,
+                xyloq_layout::MAX_MANIFEST_BYTES
+            )));
+        }
+        let manifest_len = usize::try_from(manifest_row.len).map_err(|_| Error::Format("XyloQ manifest size overflow".into()))?;
+        let mut manifest_bytes = vec![0u8; manifest_len];
+        reader.read_range(&meta.manifest_row, 0, &mut manifest_bytes)?;
+        let manifest: DxPackManifest = serde_json::from_slice(&manifest_bytes)?;
+        if manifest.format_version != DXPACK_MANIFEST_VERSION {
+            return Err(Error::Format(format!("unsupported manifest format_version {}", manifest.format_version)));
+        }
+
+        let mut sections = Vec::with_capacity(meta.sections.len());
+        let mut toc = Vec::with_capacity(meta.sections.len());
+        for sec in meta.sections {
+            let kind = SectionKind::from_u16(sec.kind_u16)?;
+            let row_offset = if let Some(ref row_name) = sec.row_name {
+                let row = reader
+                    .row(row_name)
+                    .ok_or_else(|| Error::Format(format!("XyloQ archive missing section row '{row_name}'")))?;
+                if row.len != sec.byte_len {
+                    return Err(Error::Format(format!("XyloQ row '{row_name}' length {} != declared {}", row.len, sec.byte_len)));
+                }
+                row.offset
+            } else {
+                0
+            };
+            toc.push(TocEntry {
+                section_id: sec.section_id,
+                kind,
+                compression: Compression::None,
+                flags: TOC_FLAG_PAGE_ALIGNED,
+                file_offset: row_offset,
+                stored_size: sec.byte_len,
+                uncompressed_size: sec.byte_len,
+                stored_crc32: 0,
+                uncompressed_crc32: 0,
+                sha256: [0u8; 32],
+            });
+            sections.push(XyloqSection { row_name: sec.row_name, byte_len: sec.byte_len });
+        }
+
+        let mut flags = FLAG_HAS_SHA256;
+        if !manifest.weight_pools.is_empty() {
+            flags |= FLAG_HAS_SHARED_WEIGHT_POOL;
+        }
+        let header = DxPackHeader {
+            version: DXPK_VERSION,
+            flags,
+            manifest_offset: manifest_row.offset,
+            manifest_size: manifest_row.len,
+            manifest_crc32: crc32fast::hash(&manifest_bytes),
+            toc_count: toc.len() as u32,
+            toc_offset: 0,
+            payload_offset: 0,
+            total_size: reader.file_bytes(),
+            header_crc32: 0,
+            toc_crc32: 0,
+        };
+
+        Ok(Self { backing: ReaderBacking::Xyloq(Box::new(XyloqReaderBacking { reader, sections })), header, toc, manifest })
     }
 
     pub fn from_bytes(raw: Vec<u8>) -> Result<Self> {
+        if xyloq_layout::has_xyloq_magic(&raw) {
+            return Err(Error::Invalid("XyloQ archives must be opened from a file path via DxPackReader::open".into()));
+        }
         let header = DxPackHeader::decode(&raw)?;
         if header.total_size != raw.len() as u64 {
             return Err(Error::Format(format!("DXPK total_size {} does not match file length {}", header.total_size, raw.len())));
@@ -449,7 +870,11 @@ impl DxPackReader {
             return Err(Error::Format(format!("unsupported manifest format_version {}", manifest.format_version)));
         }
 
-        Ok(Self { raw, header, toc, manifest })
+        Ok(Self { backing: ReaderBacking::Native(raw), header, toc, manifest })
+    }
+
+    pub fn is_xyloq(&self) -> bool {
+        matches!(self.backing, ReaderBacking::Xyloq(_))
     }
 
     pub fn header(&self) -> &DxPackHeader {
@@ -464,21 +889,27 @@ impl DxPackReader {
         &self.manifest
     }
 
-    /// Borrow stored bytes directly from the archive (zero-copy).
+    /// Borrow stored bytes directly from a native DXPK archive (zero-copy).
     pub fn raw_section_bytes(&self, section_id: u32) -> Result<&[u8]> {
+        let ReaderBacking::Native(raw) = &self.backing else {
+            return Err(Error::Invalid("raw_section_bytes is only available for native DXPK archives; use read_section".into()));
+        };
         let entry = self.toc.get(section_id as usize).ok_or_else(|| Error::Format(format!("unknown section_id {section_id}")))?;
         let start = usize::try_from(entry.file_offset).map_err(|_| Error::Format("section offset overflow".into()))?;
         let len = usize::try_from(entry.stored_size).map_err(|_| Error::Format("section size overflow".into()))?;
         let end = start
             .checked_add(len)
-            .filter(|&e| e <= self.raw.len())
+            .filter(|&e| e <= raw.len())
             .ok_or_else(|| Error::Format(format!("section {section_id} extends past end of file")))?;
-        Ok(&self.raw[start..end])
+        Ok(&raw[start..end])
     }
 
-    /// Read a logical section, zero-copy when uncompressed and transparently decompressed when
-    /// compressed. Always verifies CRC-32.
+    /// Read a logical section, zero-copy when uncompressed in native DXPK, decompressed when
+    /// compressed, or block-verified via `xyloq::Reader` when backed by XyloQ 1.0.
     pub fn read_section(&self, section_id: u32) -> Result<Cow<'_, [u8]>> {
+        if let ReaderBacking::Xyloq(xq) = &self.backing {
+            return xq.read_section_all(section_id);
+        }
         let entry = self.toc.get(section_id as usize).ok_or_else(|| Error::Format(format!("unknown section_id {section_id}")))?;
         let stored = self.raw_section_bytes(section_id)?;
         let stored_crc = crc32fast::hash(stored);
@@ -514,6 +945,19 @@ impl DxPackReader {
             .iter()
             .find(|t| t.name == name)
             .ok_or_else(|| Error::Invalid(format!("host tensor '{name}' not found")))?;
+        if let ReaderBacking::Xyloq(xq) = &self.backing {
+            let sec = xq.section(entry.section_id)?;
+            if entry.offset_in_section.checked_add(entry.byte_len).is_none_or(|end| end > sec.byte_len) {
+                return Err(Error::Format(format!("host tensor '{name}' exceeds section bounds")));
+            }
+            if entry.byte_len == 0 {
+                return Ok(Cow::Borrowed(&[]));
+            }
+            let len = usize::try_from(entry.byte_len).map_err(|_| Error::Format(format!("host tensor '{name}' size overflow")))?;
+            let mut buf = vec![0u8; len];
+            xq.read_section_range(entry.section_id, entry.offset_in_section, &mut buf)?;
+            return Ok(Cow::Owned(buf));
+        }
         let sec = self.read_section(entry.section_id)?;
         let range = usize::try_from(entry.offset_in_section)
             .ok()
@@ -550,6 +994,31 @@ impl DxPackReader {
         }
         if g.weight_refs.is_empty() {
             return Err(Error::Format(format!("graph '{graph_name}' has weight_bytes={} but no weight_refs", g.weight_bytes)));
+        }
+        if let ReaderBacking::Xyloq(xq) = &self.backing {
+            let expected_len = g.weight_bytes as usize;
+            let mut out = vec![0u8; expected_len];
+            let mut written = 0usize;
+            for r in &g.weight_refs {
+                let desc = self
+                    .manifest
+                    .weight_pools
+                    .iter()
+                    .find(|p| p.pool_id == r.pool_id)
+                    .ok_or_else(|| Error::Format(format!("missing weight pool {}", r.pool_id)))?;
+                let g_start = usize::try_from(r.graph_weight_offset).map_err(|_| Error::Format("graph offset overflow".into()))?;
+                let len = usize::try_from(r.byte_len).map_err(|_| Error::Format("slice length overflow".into()))?;
+                let g_end = g_start
+                    .checked_add(len)
+                    .filter(|&e| e <= out.len())
+                    .ok_or_else(|| Error::Format("weight slice out of pool or graph bounds".into()))?;
+                xq.read_section_range(desc.section_id, r.pool_offset, &mut out[g_start..g_end])?;
+                written += len;
+            }
+            if written != expected_len {
+                return Err(Error::Format(format!("reconstructed weight size {written} != expected {expected_len}")));
+            }
+            return Ok(out);
         }
         let mut pools = std::collections::BTreeMap::new();
         for r in &g.weight_refs {
@@ -607,38 +1076,49 @@ pub struct DxPackValidator;
 impl DxPackValidator {
     pub fn validate(reader: &DxPackReader, verify_sha256: bool) -> ValidationReport {
         let mut issues = Vec::new();
-        let h = reader.header();
-        if !h.manifest_offset.is_multiple_of(PAGE_ALIGN) {
-            issues.push(format!("manifest_offset {} is not 4 KiB aligned", h.manifest_offset));
-        }
-        if !h.payload_offset.is_multiple_of(PAGE_ALIGN) {
-            issues.push(format!("payload_offset {} is not 4 KiB aligned", h.payload_offset));
-        }
-        if h.payload_offset < h.manifest_offset + h.manifest_size {
-            issues.push("payload_offset overlaps manifest".into());
-        }
+        let sha256_verified = match &reader.backing {
+            ReaderBacking::Xyloq(xq) => {
+                if let Err(e) = xq.reader.verify() {
+                    issues.push(format!("xyloq verification failed: {e}"));
+                }
+                true
+            }
+            ReaderBacking::Native(_) => {
+                let h = reader.header();
+                if !h.manifest_offset.is_multiple_of(PAGE_ALIGN) {
+                    issues.push(format!("manifest_offset {} is not 4 KiB aligned", h.manifest_offset));
+                }
+                if !h.payload_offset.is_multiple_of(PAGE_ALIGN) {
+                    issues.push(format!("payload_offset {} is not 4 KiB aligned", h.payload_offset));
+                }
+                if h.payload_offset < h.manifest_offset + h.manifest_size {
+                    issues.push("payload_offset overlaps manifest".into());
+                }
 
-        let mut prev_end = h.payload_offset;
-        for entry in reader.toc() {
-            if !entry.file_offset.is_multiple_of(PAGE_ALIGN) {
-                issues.push(format!("section {} offset {} is not 4 KiB aligned", entry.section_id, entry.file_offset));
-            }
-            if entry.file_offset < prev_end {
-                issues.push(format!("section {} overlaps previous section", entry.section_id));
-            }
-            prev_end = entry.file_offset.saturating_add(entry.stored_size);
-            match reader.read_section(entry.section_id) {
-                Ok(data) => {
-                    if verify_sha256 {
-                        let actual = sha256_bytes(&data);
-                        if actual != entry.sha256 {
-                            issues.push(format!("section {} SHA-256 mismatch", entry.section_id));
+                let mut prev_end = h.payload_offset;
+                for entry in reader.toc() {
+                    if !entry.file_offset.is_multiple_of(PAGE_ALIGN) {
+                        issues.push(format!("section {} offset {} is not 4 KiB aligned", entry.section_id, entry.file_offset));
+                    }
+                    if entry.file_offset < prev_end {
+                        issues.push(format!("section {} overlaps previous section", entry.section_id));
+                    }
+                    prev_end = entry.file_offset.saturating_add(entry.stored_size);
+                    match reader.read_section(entry.section_id) {
+                        Ok(data) => {
+                            if verify_sha256 {
+                                let actual = sha256_bytes(&data);
+                                if actual != entry.sha256 {
+                                    issues.push(format!("section {} SHA-256 mismatch", entry.section_id));
+                                }
+                            }
                         }
+                        Err(e) => issues.push(format!("section {}: {e}", entry.section_id)),
                     }
                 }
-                Err(e) => issues.push(format!("section {}: {e}", entry.section_id)),
+                verify_sha256
             }
-        }
+        };
 
         let num_sections = reader.toc().len() as u32;
         let m = reader.manifest();
@@ -725,7 +1205,7 @@ impl DxPackValidator {
             issues.push(format!("manifest exec_chain invalid: {e}"));
         }
 
-        ValidationReport { ok: issues.is_empty(), sections_checked: reader.toc().len(), sha256_verified: verify_sha256, issues }
+        ValidationReport { ok: issues.is_empty(), sections_checked: reader.toc().len(), sha256_verified, issues }
     }
 }
 

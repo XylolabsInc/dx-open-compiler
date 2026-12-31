@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 
 use n40c_container::{NPU40_DRAM_BASE_ADDR, BlobKind, N40File, TailSection};
 use n40c_ext::{
-    ArchComponentRef, ArchFamily, BundleEntryMeta, EntryKind, FEATURE_BATCHED_GEMM_V1,
-    FEATURE_VARIANT_IO_V1, MAX_STREAM_CHUNK_BYTES, N40PackManifest, N40PackReader, N40PackRewrite,
-    N40PackValidator, n40pack::EncodedReplacement,
+    ArchComponentRef, ArchFamily, BundleEntryMeta, CompressionKind, EntryKind,
+    FEATURE_BATCHED_GEMM_V1, FEATURE_VARIANT_IO_V1, MAX_STREAM_CHUNK_BYTES, N40PackManifest,
+    N40PackReader, N40PackRewrite, N40PackValidator, is_xyloq_path, n40pack::EncodedReplacement,
+    verify_xyloq_bundle,
 };
 use n40c_sim::validate_container;
 use n40c_sim::vm::rule5::ReplayKey;
@@ -849,11 +850,19 @@ fn add_programs(
 
     if let Some(output) = output {
         let (temporary, mut file) = TemporaryFile::beside(output)?;
-        rewrite
-            .write(&mut file, staging.as_mut())
-            .map_err(message)?;
-        file.sync_all().map_err(message)?;
-        check_result(&pack, file, &changed, &pool)?;
+        if is_xyloq_path(output) {
+            drop(file);
+            rewrite
+                .write_xyloq(temporary.path(), staging.as_mut())
+                .map_err(message)?;
+            check_xyloq_result(&pack, temporary.path(), &changed)?;
+        } else {
+            rewrite
+                .write(&mut file, staging.as_mut())
+                .map_err(message)?;
+            file.sync_all().map_err(message)?;
+            check_result(&pack, file, &changed, &pool)?;
+        }
         if overwrite_output {
             temporary.replace(output)?;
         } else {
@@ -1156,6 +1165,78 @@ fn check_result(
     Ok(())
 }
 
+/// Verify a rewritten XyloQ bundle against the source pack's manifest and expected SHA-256s.
+fn check_xyloq_result(
+    old: &N40PackReader<'_>,
+    path: &Path,
+    changed: &BTreeMap<&str, String>,
+) -> Result<()> {
+    let new_manifest = verify_xyloq_bundle(path).map_err(message)?;
+    let rest = |manifest: &N40PackManifest| {
+        let mut manifest = manifest.clone();
+        manifest.format_version = 0;
+        manifest.entries.clear();
+        manifest.stream_chunks.chunks.clear();
+        manifest.stream_chunks.max_chunk_bytes = 0;
+        let features = &mut manifest.required_features;
+        features.retain(|f| f != FEATURE_BATCHED_GEMM_V1 && f != FEATURE_VARIANT_IO_V1);
+        features.sort_unstable();
+        features.dedup();
+        if let Some(table) = &mut manifest.expert_table {
+            for expert in &mut table.experts {
+                expert.toc_index = 0;
+                expert.file_offset = 0;
+                expert.compression = CompressionKind::None;
+                expert.comp_len = expert.raw_len;
+            }
+        }
+        manifest_json(&manifest)
+    };
+    ensure!(
+        rest(&old.manifest)? == rest(&new_manifest)?,
+        "the manifest changed"
+    );
+    let table = &new_manifest.stream_chunks;
+    ensure!(
+        (1..=MAX_STREAM_CHUNK_BYTES).contains(&table.max_chunk_bytes)
+            && table.chunks.iter().map(|chunk| chunk.raw_len).max() == Some(table.max_chunk_bytes),
+        "the largest chunk is recorded as {} bytes",
+        table.max_chunk_bytes
+    );
+    let entries = |manifest: &N40PackManifest| -> Vec<_> {
+        manifest
+            .entries
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                entry.toc_index = 0;
+                entry.chunk_range = None;
+                entry.compression = CompressionKind::None;
+                entry.stored_len = entry.raw_len;
+                if changed.contains_key(entry.name.as_str()) {
+                    (entry.raw_len, entry.stored_len, entry.crc32) = (0, 0, 0);
+                    entry.sha256.clear();
+                }
+                entry
+            })
+            .collect()
+    };
+    ensure!(
+        entries(&old.manifest) == entries(&new_manifest),
+        "the list of entries changed"
+    );
+    for entry in &new_manifest.entries {
+        if let Some(expected) = changed.get(entry.name.as_str()) {
+            ensure!(
+                entry.sha256 == *expected,
+                "{}: changed while the pack was written",
+                entry.name
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Sizes of the prompt programs in a container.
 pub fn row_programs(n40: &N40File) -> Result<Vec<RowPrograms>> {
     let TailSection::V8InbIvg { inb, .. } = &n40.bundles[0].tail else {
@@ -1226,6 +1307,10 @@ impl TemporaryFile {
             "no temporary filename available for {}",
             output.display()
         )))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
     }
 
     /// Give the file its final name. Fails if that name exists.
