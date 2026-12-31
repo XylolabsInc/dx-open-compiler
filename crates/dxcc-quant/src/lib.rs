@@ -317,13 +317,14 @@ impl ActivationCalibrator for PercentileCalibrator {
         self.seen.extend_from_slice(batch);
     }
     fn range(&self) -> Option<(f32, f32)> {
-        if self.seen.is_empty() {
+        if self.seen.is_empty() || !(0.0..=100.0).contains(&self.percentile) {
             return None;
         }
         let mut v = self.seen.clone();
         v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let at = |p: f64| v[((p / 100.0) * (v.len() - 1) as f64).round() as usize];
-        Some((at(100.0 - self.percentile), at(self.percentile)))
+        let (a, b) = (at(100.0 - self.percentile), at(self.percentile));
+        Some((a.min(b), a.max(b)))
     }
 }
 
@@ -401,5 +402,19 @@ mod tests {
         let mut p = PercentileCalibrator::new(100.0);
         p.observe(&[3.0, -1.0, 0.0]);
         assert_eq!(p.range(), Some((-1.0, 3.0)));
+    }
+
+    #[test]
+    fn percentile_outside_its_range_has_no_clip() {
+        for p in [150.0, -50.0, f64::INFINITY, f64::NAN] {
+            let mut cal = PercentileCalibrator::new(p);
+            cal.observe(&[-1.0, 0.0, 1.0]);
+            assert_eq!(cal.range(), None, "out-of-range percentile {p} must return None");
+        }
+        let mut cal = PercentileCalibrator::new(10.0);
+        cal.observe(&[-1.0, 0.0, 1.0]);
+        if let Some((lo, hi)) = cal.range() {
+            assert!(lo <= hi, "percentile 10.0 produced inverted range ({lo}, {hi})");
+        }
     }
 }
