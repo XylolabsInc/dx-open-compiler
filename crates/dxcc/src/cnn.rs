@@ -1447,11 +1447,14 @@ pub fn lower_with_inputs(
             Layer::Conv(c) => {
                 let last = if cut.outputs.is_empty() { li + 1 == n_layers } else { cut.outputs.contains(&c.out) };
                 // an identity addition reads one image and adds the other: the residual is the
-                // one whose channels fill its image from lane 0 (its lanes become the output's)
+                // one whose channels fill its image from lane 0 with a uniform quantization
+                // (its lanes become the output's)
                 let (mut xname, mut resname) = (c.x.clone(), c.residual.clone());
                 if c.identity {
                     let rs = get(&slot, resname.as_ref().unwrap())?;
-                    let plain = |s: &Slot| s.lanes.iter().enumerate().all(|(i, &l)| i == l) && s.lanes.len() == images[s.img].c;
+                    let uniform_lanes = |s: &Slot| s.lanes.first().is_some_and(|&f| s.lanes.iter().all(|&l| lq[s.img][l] == lq[s.img][f]));
+                    let plain =
+                        |s: &Slot| s.lanes.iter().enumerate().all(|(i, &l)| i == l) && s.lanes.len() == images[s.img].c && uniform_lanes(s);
                     if !plain(&rs) && plain(&get(&slot, &xname)?) {
                         (xname, resname) = (resname.unwrap(), Some(xname));
                     }
@@ -1459,6 +1462,7 @@ pub fn lower_with_inputs(
                 let xs = get(&slot, &xname)?;
                 let xi = xs.img;
                 let xin = images[xi].clone();
+                ensure!(!xin.fp32, "{}: cannot read FP32 output image {xname} as convolution input", c.out);
                 let ConvSpec { n, k, s, depthwise, .. } = c.spec;
                 let ho = (c.spec.h + 2 * (k / 2) - k) / s + 1;
                 let wo = (c.spec.w + 2 * (k / 2) - k) / s + 1;
@@ -1479,11 +1483,24 @@ pub fn lower_with_inputs(
                     bail!("{}: a depthwise convolution of part of an image", c.out);
                 }
                 let res = rs.as_ref().map(|r| r.img);
+                let res_q = match &rs {
+                    Some(rs) => {
+                        ensure!(
+                            !images[rs.img].fp32,
+                            "{}: cannot read FP32 output image {} as residual",
+                            c.out,
+                            resname.as_deref().unwrap_or("")
+                        );
+                        let qres: Vec<(f32, f32)> = rs.lanes.iter().map(|&l| lq[rs.img][l]).collect();
+                        if qres.is_empty() || !qres.iter().all(|&q| q == qres[0]) {
+                            bail!("{}: residual has lanes with different quantizations", c.out);
+                        }
+                        Some(qres[0])
+                    }
+                    None => None,
+                };
                 let constant = res.is_some_and(|ri| images[ri].constant.is_some());
-                let m = res.map(|ri| {
-                    let step = images[ri].scale;
-                    r15(if (last && constant) || (table && !c.post_add) { step } else { step / s_out })
-                });
+                let m = res_q.map(|(step, _)| r15(if (last && constant) || (table && !c.post_add) { step } else { step / s_out }));
                 ensure!(m.is_none_or(f32::is_finite), "{}: residual multiplier must be finite", c.out);
                 // the RGB normalization folds into the convolution that reads the image: with
                 // x' = code - pad, x_c = a_c x' + a_c (pad + 128) - mean_c / std_c, a_c = 1 / (255 std_c)
@@ -1560,15 +1577,15 @@ pub fn lower_with_inputs(
                         br = bl[o] as f64 - ws * zsum;
                     }
                     if real {
-                        if let (Some(ri), Some(mm), true, false) = (res, m, table, c.post_add) {
-                            br -= mm as f64 * images[ri].zp as f64;
+                        if let (Some((_, rz)), Some(mm), true, false) = (res_q, m, table, c.post_add) {
+                            br -= mm as f64 * rz as f64;
                         }
                         scale.push(r15(sr as f32));
                         bias.push(r15(br as f32));
                     } else {
                         let mut bb = br / s_out as f64 + zp_out as f64;
-                        if let (Some(ri), Some(mm), false) = (res, m, c.post_add) {
-                            bb -= mm as f64 * images[ri].zp as f64;
+                        if let (Some((_, rz)), Some(mm), false) = (res_q, m, c.post_add) {
+                            bb -= mm as f64 * rz as f64;
                         }
                         scale.push(r15((sr / s_out as f64) as f32));
                         bias.push(r15(bb as f32));
@@ -1591,10 +1608,10 @@ pub fn lower_with_inputs(
                         a => {
                             let (plo, phi) = *r.get(&c.pre).with_context(|| format!("no range for {}", c.pre))?;
                             let mut t = fit_table(|x| a.f(x), plo as f64, phi as f64, s_out as f64, zp_out as f64);
-                            if let (true, Some(ri), Some(mm)) = (c.post_add, res, m) {
+                            if let (true, Some((_, rz)), Some(mm)) = (c.post_add, res_q, m) {
                                 // the residual's zero point, as the table's output offset
                                 for v in t.icpt.iter_mut() {
-                                    *v = t15((*v as f64 - mm as f64 * images[ri].zp as f64) as f32);
+                                    *v = t15((*v as f64 - mm as f64 * rz as f64) as f32);
                                 }
                             }
                             ConvAct::Table(t)
@@ -1651,6 +1668,7 @@ pub fn lower_with_inputs(
             Layer::Pool { x, out, kind, k, s, p } => {
                 let xs = get(&slot, &x)?;
                 let xin = images[xs.img].clone();
+                ensure!(!xin.fp32, "{out}: cannot pool FP32 output image {x}");
                 let ho = (xin.h + 2 * p - k) / s + 1;
                 let wo = (xin.w + 2 * p - k) / s + 1;
                 let y = images.len();
@@ -1662,6 +1680,7 @@ pub fn lower_with_inputs(
             Layer::Resize { x, out } => {
                 let xs = get(&slot, &x)?;
                 let xin = images[xs.img].clone();
+                ensure!(!xin.fp32, "{out}: cannot resize FP32 output image {x}");
                 let y = images.len();
                 images.push(Image { h: 2 * xin.h, w: 2 * xin.w, parent: None, ..xin });
                 lq.push(lq[xs.img].clone());
@@ -1681,6 +1700,7 @@ pub fn lower_with_inputs(
                 let mut base = 0;
                 for pn in &parts {
                     let ps = get(&slot, pn)?;
+                    ensure!(!images[ps.img].fp32, "{out}: cannot concatenate FP32 output image {pn}");
                     if kids.last() != Some(&ps.img) {
                         if kids.contains(&ps.img) || images[ps.img].parent.is_some() || ps.img == 0 {
                             bail!("{out}: an image in two concatenations or twice in one ({pn})");
@@ -2584,6 +2604,128 @@ mod lowering_tests {
         assert!(
             layers(&gelu_sub(Node::new("sub", "Sub", &["g"], &["y"])), &Cut::default()).is_err(),
             "Gelu followed by 1-input Sub must return Err"
+        );
+    }
+
+    struct TempOnnx(std::path::PathBuf);
+
+    impl TempOnnx {
+        fn write(name: &str, g: &Graph) -> Self {
+            let path = std::env::temp_dir().join(format!("dxcc-{name}-{}.onnx", std::process::id()));
+            std::fs::write(&path, dxcc_onnx::to_bytes(g, "test")).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempOnnx {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn diag_conv_weights(c: usize, scale: f32) -> Tensor {
+        let mut w = vec![0.0f32; c * c];
+        for i in 0..c {
+            w[i * c + i] = scale;
+        }
+        Tensor::f32(vec![c, c, 1, 1], w)
+    }
+
+    #[test]
+    fn residual_quantization_is_taken_per_lane() {
+        // Part (a): Concat(a [0,10], b [0,1]) -> Split -> p1 -> Add(Conv(p1), p1) -> ConvOut.
+        // Residual p1 must use b's per-lane quantization rather than lane 0's (a's) quantization.
+        let mut g_split = Graph {
+            inputs: vec![Value { name: "x".into(), shape: vec![1, 64, 2, 2] }],
+            outputs: vec![Value { name: "y".into(), shape: vec![1, 64, 2, 2] }],
+            opset: 11,
+            ..Graph::default()
+        };
+        g_split.consts.insert("wa".into(), diag_conv_weights(64, 10.0));
+        g_split.consts.insert("wb".into(), diag_conv_weights(64, 1.0));
+        g_split.consts.insert("w1".into(), diag_conv_weights(64, 0.5));
+        g_split.consts.insert("wo".into(), diag_conv_weights(64, 1.0));
+        g_split.nodes = vec![
+            Node::new("ca", "Conv", &["x", "wa"], &["a"]),
+            Node::new("cb", "Conv", &["x", "wb"], &["b"]),
+            Node::new("cat", "Concat", &["a", "b"], &["cat"]).with("axis", Attr::Int(1)),
+            Node::new("sp", "Split", &["cat"], &["p0", "p1"]).with("axis", Attr::Int(1)).with("split", Attr::Ints(vec![64, 64])),
+            Node::new("c1", "Conv", &["p1", "w1"], &["c1"]),
+            Node::new("add", "Add", &["c1", "p1"], &["sum"]),
+            Node::new("co", "Conv", &["sum", "wo"], &["y"]),
+        ];
+        let tmp_a = TempOnnx::write("residual-split", &g_split);
+        let samples = vec![vec![vec![0.0f32; 64 * 4]], vec![vec![1.0f32; 64 * 4]]];
+        let mut opts = RangeOpts {
+            fixed: BTreeMap::from([
+                ("a".into(), (0.0, 10.0)),
+                ("b".into(), (0.0, 1.0)),
+                ("sum".into(), (0.0, 1.5)),
+                ("y".into(), (0.0, 1.5)),
+            ]),
+            table: None,
+        };
+        let compiled = lower_with_inputs(&tmp_a.0, &samples, None, Calib::MinMax, &mut opts, &Cut::default()).unwrap();
+        let out = dxcc_target::m1a_cnn::emulate(&compiled.graph, &vec![0.5f32; 64 * 4]).unwrap();
+        for (i, &v) in out.iter().enumerate() {
+            assert!((v - 0.75).abs() < 0.05, "split residual output[{i}] = {v}, expected ~0.75");
+        }
+
+        // Part (b): Using a mixed-scale Concat directly as a residual must be rejected.
+        let mut g_mixed = Graph {
+            inputs: vec![Value { name: "x".into(), shape: vec![1, 64, 2, 2] }],
+            outputs: vec![Value { name: "y".into(), shape: vec![1, 64, 2, 2] }],
+            opset: 11,
+            ..Graph::default()
+        };
+        g_mixed.consts.insert("wa".into(), diag_conv_weights(64, 10.0));
+        g_mixed.consts.insert("wb".into(), diag_conv_weights(64, 1.0));
+        g_mixed.consts.insert("w1".into(), diag_conv_weights(128, 0.5));
+        g_mixed.consts.insert("wo".into(), Tensor::f32(vec![64, 128, 1, 1], vec![0.01; 64 * 128]));
+        g_mixed.nodes = vec![
+            Node::new("ca", "Conv", &["x", "wa"], &["a"]),
+            Node::new("cb", "Conv", &["x", "wb"], &["b"]),
+            Node::new("cat", "Concat", &["a", "b"], &["cat"]).with("axis", Attr::Int(1)),
+            Node::new("c1", "Conv", &["cat", "w1"], &["c1"]),
+            Node::new("add", "Add", &["c1", "cat"], &["sum"]),
+            Node::new("co", "Conv", &["sum", "wo"], &["y"]),
+        ];
+        let tmp_b = TempOnnx::write("residual-mixed", &g_mixed);
+        let mut opts_b = RangeOpts {
+            fixed: BTreeMap::from([
+                ("a".into(), (0.0, 10.0)),
+                ("b".into(), (0.0, 1.0)),
+                ("sum".into(), (0.0, 15.0)),
+                ("y".into(), (0.0, 10.0)),
+            ]),
+            table: None,
+        };
+        assert!(
+            lower_with_inputs(&tmp_b.0, &samples, None, Calib::MinMax, &mut opts_b, &Cut::default()).is_err(),
+            "mixed-scale Concat used directly as residual must return Err"
+        );
+    }
+
+    #[test]
+    fn fp32_outputs_are_not_read_as_int8() {
+        // Two-conv graph x -> Conv1 -> mid -> Conv2 -> out with --outputs mid,out must fail cleanly
+        // rather than emitting an FP32 intermediate read by downstream INT8 ops.
+        let mut g = Graph {
+            inputs: vec![Value { name: "x".into(), shape: vec![1, 64, 2, 2] }],
+            outputs: vec![Value { name: "out".into(), shape: vec![1, 64, 2, 2] }],
+            opset: 11,
+            ..Graph::default()
+        };
+        g.consts.insert("w1".into(), diag_conv_weights(64, 1.0));
+        g.consts.insert("w2".into(), diag_conv_weights(64, 1.0));
+        g.nodes = vec![Node::new("c1", "Conv", &["x", "w1"], &["mid"]), Node::new("c2", "Conv", &["mid", "w2"], &["out"])];
+        let tmp = TempOnnx::write("fp32-cut", &g);
+        let samples = vec![vec![vec![0.0f32; 64 * 4]], vec![vec![1.0f32; 64 * 4]]];
+        let mut opts = RangeOpts { fixed: BTreeMap::from([("mid".into(), (0.0, 1.0)), ("out".into(), (0.0, 1.0))]), table: None };
+        let cut = Cut { outputs: vec!["mid".into(), "out".into()], ..Cut::default() };
+        assert!(
+            lower_with_inputs(&tmp.0, &samples, None, Calib::MinMax, &mut opts, &cut).is_err(),
+            "marking an intermediate tensor consumed by Conv2 in cut.outputs must return Err"
         );
     }
 }
