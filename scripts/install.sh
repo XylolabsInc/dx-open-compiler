@@ -12,7 +12,7 @@ else
 fi
 
 REPO_SLUG="XylolabsInc/dx-open-compiler"
-ARCHIVE="dx-open-compiler-linux-x86_64.tar.gz"
+ARCHIVE="dx-open-compiler-linux-$(uname -m).tar.gz"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 PREBUILT=0
@@ -24,7 +24,7 @@ usage() {
 Usage: install.sh [--prebuilt] [--version TAG] [--prefix DIR] [--check]
 
 Options:
-  --prebuilt     Download prebuilt Linux x86_64 release tarball (no Rust toolchain needed)
+  --prebuilt     Download prebuilt Linux x86_64 or aarch64 release tarball (no Rust toolchain needed)
   --version TAG  Release tag to download with --prebuilt (default: latest)
   --prefix DIR   Install prefix (default: \$HOME/.local)
   --check        Run cargo test --locked --workspace --release after install (source build)
@@ -68,8 +68,8 @@ if [[ $PREBUILT -eq 1 ]]; then
         echo "--check runs cargo workspace tests and requires a source checkout (omit --prebuilt)." >&2
         exit 2
     fi
-    if [[ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]]; then
-        echo "Prebuilt tarballs ship for Linux x86_64 only. Build from source on $(uname -s)-$(uname -m)." >&2
+    if [[ "$(uname -s)" != "Linux" || ! "$(uname -m)" =~ ^(x86_64|aarch64)$ ]]; then
+        echo "Prebuilt tarballs ship for Linux x86_64 and aarch64 only. Build from source on $(uname -s)-$(uname -m)." >&2
         exit 1
     fi
     for cmd in curl tar; do
@@ -99,10 +99,10 @@ if [[ $PREBUILT -eq 1 ]]; then
     fi
 else
     if [[ -z "$HERE" || ! -f "$HERE/Cargo.toml" ]]; then
-        echo "No local checkout detected. Pass --prebuilt for a zero-toolchain Linux x86_64 install, or clone https://github.com/$REPO_SLUG first." >&2
+        echo "No local checkout detected. Pass --prebuilt for a zero-toolchain Linux install (x86_64 or aarch64), or clone https://github.com/$REPO_SLUG first." >&2
         exit 1
     fi
-    command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64)." >&2; exit 1; }
+    command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64 or aarch64)." >&2; exit 1; }
 
     TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/target}"
     cargo build --locked --release --manifest-path "$HERE/Cargo.toml" --bin dxcc --bin dxcc-sim
