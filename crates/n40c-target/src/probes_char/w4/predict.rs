@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Alternate predictions use logical signed rows before compilation, constructed purely
 //! from the candidate arithmetic rules.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-# SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+# SPDX-License-Identifier: Apache-2.0
 """Calculated 28-layer decode counts from the two-layer simulator replays."""
 
 import json

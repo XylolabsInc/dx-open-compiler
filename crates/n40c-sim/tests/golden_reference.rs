@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Bit-exact (`max_err == 0`) simulator regression tests for `n40c-sim` against host reference
 //! implementations, multi-bank DDR relocations, `Global4`/`Global8` cluster barriers,

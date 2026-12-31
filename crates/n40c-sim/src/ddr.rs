@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Sparse 4 KiB-paged multi-bank DDR memory model (4 banks / 16 GiB default, up to 8 banks / 32 GiB)
 //! and `@RLC` / `@INB` instruction relocation engine.

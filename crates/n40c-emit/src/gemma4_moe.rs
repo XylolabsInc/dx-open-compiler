@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Calibrate, compile and evaluate Gemma 4 MoE (`gemma-4-26B-A4B-it` / `medgemma-2-26B-A4B-it`,
 //! `ArchFamily::Gemma4MoE`).

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Characterization carriers for VEC operations used by attention offload:
 //! a lanes-to-rows move that appends keys to a W8 Kᵀ tile (flags `0x10` and

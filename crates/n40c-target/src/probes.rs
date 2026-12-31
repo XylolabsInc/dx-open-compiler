@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! PCIe NPU card micro-probe suite generator (`< 64 KiB` self-verifying `.n40`
 //! test containers covering pure halt, DMA loopback, single-tile INT8/W4 GEMM, and multi-tile

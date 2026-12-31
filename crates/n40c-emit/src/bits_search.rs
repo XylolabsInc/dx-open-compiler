@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Budgeted mixed-precision search (`n40c compile-llm --bits-search-budget`): one weight width
 //! per projection that minimizes the summed sensitivity under a budget of NPU weight bytes,

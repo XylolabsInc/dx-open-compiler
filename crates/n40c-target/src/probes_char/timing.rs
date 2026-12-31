@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 use n40c_container::{
     NPU40_IMEM_C0_GLOBAL, NPU40_IMEM_C1_GLOBAL, BinBlob, BlobKind, N40File, RlcGroup, RlcPatch,

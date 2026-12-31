@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Unified `.n40pack` (`N40P` v1) single-file bundle builder, reader, streaming chunker,
 //! MoE expert offload table builder, and deep integrity validator.

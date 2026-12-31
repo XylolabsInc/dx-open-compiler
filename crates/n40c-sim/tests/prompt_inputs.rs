@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Compare the emitted Global8 prompt programs in the functional VM. Count
 //! the DDR side of actual transfers, including repeated reads of one range.

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 use faer::linalg::{matmul::matmul, solvers::Llt, triangular_inverse::invert_lower_triangular};
 use faer::{Accum, Mat, MatRef, Par, Side};

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 # Hardware-free end-to-end smoke: generate ONNX -> compile .n40 -> validate -> check vs FP32.
 set -euo pipefail

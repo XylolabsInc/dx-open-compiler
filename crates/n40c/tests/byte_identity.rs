@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Byte identity of every build without W6 planes. The synthetic Llama packs and real-shaped
 //! W8/W4/W2 projections must keep their hashes, and a

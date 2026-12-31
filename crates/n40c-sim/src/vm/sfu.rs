@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! One 64-lane FF48 SFU operation: lane-wise linear/product scaling, optional 128-segment
 //! piecewise-linear evaluation, and split-plane VEC 0x30 selection.

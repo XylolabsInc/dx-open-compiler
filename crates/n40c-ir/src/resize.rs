@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! ONNX `Resize` coordinates. They are worked out at compile time, in FP32 and in the order
 //! onnxruntime uses, so that ties between two source pixels fall the same way.

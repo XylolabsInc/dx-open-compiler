@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! PCIe NPU card 6-register 2D strided DMA engine (`opcode 0x0c`), sync ops, doorbells, and MMIO kickoffs.
 

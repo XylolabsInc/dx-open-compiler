@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Backward-compatible `@MMA` `"xylo_ext"` metadata and `.n40pack` (`N40P` v1) unified
 //! streaming & MoE bundle format for PCIe NPU card (`npu40-rb`) NPUs.

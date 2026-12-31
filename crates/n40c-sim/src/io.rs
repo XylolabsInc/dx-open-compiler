@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Tensor I/O helpers supporting `.npy` (`f32`, `i8`, `u8`, `i16`), raw `.bin`/`.i8`/`.i16`/`.f32`,
 //! and stdin, using shape and quantization metadata from `.n40` `@IPT` / `@OPT` descriptors.

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Phase G2.0 micro-probe generator for batched (`M > 1`) PCIe NPU card GEMM,
 //! multi-row `A16/O16` (`S8_PLANES_HI_LO`) stride & layout discrimination, multi-pass accumulator

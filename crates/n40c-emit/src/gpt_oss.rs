@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! `gpt-oss` (`GptOssForCausalLM`) compiler (`n40c compile-llm`): `.n40pack` with
 //! `ArchFamily::GptOss`.

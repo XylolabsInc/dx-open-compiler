@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Llama / Qwen2.5 / Qwen3 / Qwen3.5 (hybrid Gated DeltaNet) LLM compiler (`n40c compile-llm`)
 //! emitting native PCIe NPU card W2xA8 (`0x8000`) / W4xA8 (`OC_pair_B32`) / W8xA8 GEMM `.n40`

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! `compile-llm --bits-search-budget` on the synthetic Llama: proxy, external table and imatrix
 //! probe sensitivity, the written `--bits-map`, and flag checks.

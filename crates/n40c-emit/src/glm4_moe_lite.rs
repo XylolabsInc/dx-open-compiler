@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Calibrate, compile and evaluate `GLM-4.7-Flash` (`Glm4MoeLiteForCausalLM`,
 //! `model_type: "glm4_moe_lite"`).

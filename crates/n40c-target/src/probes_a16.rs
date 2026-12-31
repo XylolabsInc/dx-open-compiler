@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Single-mode PCIe NPU card A16/O16 (`W4A16`, `W8A16`, selective A16) behaviour-and-timing
 //! micro-probe suite generator and static contract validator.

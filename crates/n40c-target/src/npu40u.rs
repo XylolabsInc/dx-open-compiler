@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Simulation-only single-tile USB NPU stick experiment. No shared-memory or weightGrid path.
 //! The wire ID comes from USB NPU stick container headers.

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! NPU offload of the per-token LLM host ops: SFU `0xF3` tables and the
 //! op inventory that `compile-llm --npu-offload` checks.

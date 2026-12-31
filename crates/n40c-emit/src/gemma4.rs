@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Gemma 4 text-decoder compiler (`n40c compile-llm`) emitting native PCIe NPU card
 //! W4xA8 (`OC_pair_B32`) / W8xA8 GEMM `.n40` subgraphs packaged into a `.n40pack` (`N40P` v1)

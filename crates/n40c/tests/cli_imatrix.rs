@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! `compile-llm --imatrix`, `--imatrix-weight`, `--imatrix-lambda`, `--imatrix-out` and the W4
 //! GPTQ range on the synthetic Llama, with pinned hashes for one `--imatrix` build and the default

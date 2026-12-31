@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Gemma 4 multimodal encoder compiler (`n40c compile-gemma4-mm`) emitting modular PCIe NPU card
 //! W8xA8 `.n40pack` sidecar bundles for all three Gemma 4 variants:

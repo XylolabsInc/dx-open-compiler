@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! KRAFTON `Raon-1-nano` text-decoder compiler (`n40c compile-llm`) emitting native PCIe NPU card
 //! `.n40` subgraphs packaged into a `.n40pack` (`N40P` v2) bundle with `ArchFamily::Raon1Nano`.

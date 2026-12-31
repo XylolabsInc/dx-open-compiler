@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Numerics discriminator carriers (N8-N12). Each row broadcasts one input so the scalar model
 //! can use the original signed weight rows, independently of packing, DMA and VM execution.

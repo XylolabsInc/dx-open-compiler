@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! W6 planes on `Npu40Vm`: the W4 plane `h` and the W2 plane `l` of codes `c = 4h + l` are
 //! concatenated along `K`, so the MAC sees `[H | L]` against the A16 input `[4q ; q]` and adds
