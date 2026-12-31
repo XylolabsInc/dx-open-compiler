@@ -495,17 +495,13 @@ pub fn pool_command(pp: &PoolPlan, p: &Pool, layer: u32, in_at: u32, pad_code: i
         x.set(98 + o, ((pp.w as u32) << 16) | cp);
         x.set(99 + o, (1 << 16) | ((p.k as u32) << 11) | ((p.k as u32) << 6));
         let pd = p.p as u32;
-        let top = a * p.s < p.p;
+        let top = p.p.saturating_sub(a * p.s) as u32;
         let bottom = (b - 1) * p.s + p.k > pp.h + p.p;
         let right = (pp.wo - 1) * p.s + p.k > pp.w + p.p;
         x.set(
             100 + o,
             if p.p > 0 || right || bottom || p.kind == PoolKind::Max {
-                ((pad_code as u8 as u32) << 24)
-                    | if right { pd << 18 } else { 0 }
-                    | (pd << 12)
-                    | if top { pd } else { 0 }
-                    | if bottom { pd << 6 } else { 0 }
+                ((pad_code as u8 as u32) << 24) | if right { pd << 18 } else { 0 } | (pd << 12) | top | if bottom { pd << 6 } else { 0 }
             } else {
                 0
             },
@@ -905,11 +901,11 @@ pub fn im2col_stem(g: &mut CnnGraph) -> bool {
     if c.x != 0 || sp.depthwise || sp.c != 3 || !matches!(sp.k, 3 | 7) || !matches!(sp.s, 1 | 2) || c.residual.is_some() || c.gap {
         return false;
     }
-    if x0.w < 96 || !x0.h.is_multiple_of(2) || g.ops.iter().skip(1).any(|o| o.inputs().contains(&0)) {
+    if x0.w < 96 || !x0.w.is_multiple_of(4) || !x0.h.is_multiple_of(2) || g.ops.iter().skip(1).any(|o| o.inputs().contains(&0)) {
         return false;
     }
     let ic = Im2col { h: x0.h, w: x0.w, k: sp.k, s: sp.s, pad: sp.k / 2 };
-    if !ic.ho().is_multiple_of(2) || formatter_rows(&ic).is_err() {
+    if !ic.ho().is_multiple_of(2) || ic.pitch() / LANES >= 512 || formatter_rows(&ic).is_err() {
         return false;
     }
     let k2 = 3 * sp.k * sp.k;
@@ -1193,9 +1189,13 @@ fn im2col_commands(
     stream: Option<[u32; 4]>,
     rows_in: Option<[(usize, usize); 2]>,
 ) -> Result<(), TargetError> {
+    let pu = ic.pitch() / LANES;
+    if ic.w == 0 || !(3 * ic.w).is_multiple_of(4) || pu >= 512 {
+        return unsupported(format!("im2col RGB width {} (row pitch {pu} units)", ic.w));
+    }
     let runs = formatter_rows(ic)?;
     let (ho, wo, k, s, pad) = (ic.ho(), ic.wo(), ic.k, ic.s, ic.pad);
-    let (pu, lanes) = ((ic.pitch() / LANES) as u32, ic.lanes() as u32);
+    let (pu, lanes) = (pu as u32, ic.lanes() as u32);
     let segs = lanes / LANES as u32;
     let half = ho / 2;
     let in_rows = |a: usize, b: usize| {
@@ -1861,7 +1861,14 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
     }
     let g = &padded;
     let x0 = &g.images[0];
-    if !g.bytes_in {
+    if g.bytes_in {
+        if x0.c != LANES || x0.h != 1 || x0.fp32 || x0.w == 0 || !x0.w.is_multiple_of(3) {
+            return unsupported(format!(
+                "bytes_in input must be 64-channel INT8 with height 1 and width a positive multiple of 3 units, got {}x{}x{}",
+                x0.c, x0.h, x0.w
+            ));
+        }
+    } else {
         let first = match &g.ops[0] {
             Op::Conv(c) => c.spec,
             _ => return unsupported("graphs that start with pooling"),
@@ -2085,9 +2092,23 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
     } else if g.rgb {
         rgb_input(&mut cmds, &mut arena, x0, at[0], g.inv, g.off)?;
     } else if passes.len() == 1 {
+        let inb = crate::m1a::banks(4 * in_plan.spec.h * in_plan.spec.w * in_plan.cp);
+        let outb = crate::m1a::banks(in_plan.spec.h * in_plan.spec.w * in_plan.cp);
+        if inb + outb > SRAM_BANKS {
+            return unsupported(format!("input conversion needs {} SRAM banks ({inb} FP32 + {outb} INT8, limit {SRAM_BANKS})", inb + outb));
+        }
         cmds.push(input_convert(&in_plan, g.inv, g.off));
         cmds.push(store_input_at(&in_plan, at[0]));
     } else {
+        let max_rows = passes.iter().map(|(a, b)| b - a).max().unwrap_or(0);
+        let inb = crate::m1a::banks(4 * max_rows * in_plan.spec.w * in_plan.cp);
+        let outb = crate::m1a::banks(max_rows * in_plan.spec.w * in_plan.cp);
+        if 2 * (inb + outb) > SRAM_BANKS {
+            return unsupported(format!(
+                "multi-pass input conversion needs {} SRAM banks (2 x ({inb} FP32 + {outb} INT8), limit {SRAM_BANKS})",
+                2 * (inb + outb)
+            ));
+        }
         // passes of rows, double-buffered: each conversion stores the previous one's rows [R]
         let row_at = |r: (usize, usize)| at[0] + (r.0 * in_plan.spec.w) as u32;
         for (i, &r) in passes.iter().enumerate() {
@@ -3352,5 +3373,103 @@ mod tests {
         let mut gp = g.clone();
         gp.resident = false;
         assert_eq!(emulate(&g, &x).unwrap(), emulate(&gp, &x).unwrap());
+    }
+
+    #[test]
+    fn the_second_half_pads_only_the_rows_above_the_image() {
+        let im2 = Image { c: 64, h: 2, w: 2, scale: 1.0, zp: 0.0, ..Default::default() };
+        let p1 = Pool { x: 0, y: 1, kind: PoolKind::Max, k: 5, s: 1, p: 2 };
+        let pp1 = pool_plan(&im2, &p1).unwrap();
+        let cmd1 = pool_command(&pp1, &p1, 3, 0, -128);
+        assert_eq!(cmd1.get(185) & 0x3F, 1, "PE1 top pad for 2x2 k=5 s=1 p=2");
+    }
+
+    #[test]
+    fn im2col_refuses_widths_the_word_cannot_hold() {
+        let im = |c: usize, h: usize, w: usize| Image { c, h, w, scale: 1.0, zp: 0.0, ..Default::default() };
+        let mut stem = conv_of(0, 1, ConvSpec { c: 3, n: 64, h: 96, w: 98, k: 3, s: 2, depthwise: false }, None);
+        if let Op::Conv(c) = &mut stem {
+            c.int8_out = false;
+        }
+        let mut g = CnnGraph {
+            images: vec![im(3, 96, 98), Image { fp32: true, ..im(64, 48, 49) }],
+            inv: 1.0,
+            off: -128.0,
+            ops: vec![stem],
+            rgb: true,
+            bytes_in: false,
+            im2col: None,
+            resident: false,
+            outputs: Vec::new(),
+        };
+        assert!(!im2col_stem(&mut g), "im2col_stem must reject width 98 whose RGB row bytes are not a multiple of 4");
+
+        let mut patch_conv = conv_of(0, 1, ConvSpec { c: 27, n: 64, h: 48, w: 49, k: 1, s: 1, depthwise: false }, None);
+        if let Op::Conv(c) = &mut patch_conv {
+            c.int8_out = false;
+        }
+        let direct = CnnGraph {
+            images: vec![im(27, 48, 49), Image { fp32: true, ..im(64, 48, 49) }],
+            inv: 1.0,
+            off: -128.0,
+            ops: vec![patch_conv],
+            rgb: true,
+            bytes_in: false,
+            im2col: Some(Im2col { h: 96, w: 98, k: 3, s: 2, pad: 1 }),
+            resident: false,
+            outputs: Vec::new(),
+        };
+        assert!(compile(&direct).is_err(), "compile must reject Im2col width 98 instead of truncating word 77");
+    }
+
+    #[test]
+    fn byte_input_shapes_are_checked() {
+        let im = |c: usize, h: usize, w: usize| Image { c, h, w, scale: 1.0, zp: 0.0, ..Default::default() };
+        let mut conv = conv_of(1, 2, ConvSpec { c: 64, n: 64, h: 2, w: 2, k: 1, s: 1, depthwise: false }, None);
+        if let Op::Conv(c) = &mut conv {
+            c.int8_out = false;
+        }
+        let g = CnnGraph {
+            images: vec![im(64, 1, 4), Image { parent: Some((0, 0)), ..im(64, 2, 2) }, Image { fp32: true, ..im(64, 2, 2) }],
+            inv: 1.0,
+            off: -128.0,
+            ops: vec![conv],
+            rgb: false,
+            bytes_in: true,
+            im2col: None,
+            resident: false,
+            outputs: Vec::new(),
+        };
+        if let Ok(out) = compile(&g) {
+            let encoded_bytes: usize = out.input.shape_encoded.iter().product();
+            assert_eq!(encoded_bytes, out.input.size, "bytes_in input.shape_encoded disagrees with input.size");
+            let mut stored_units = 0u32;
+            for c in words(&out).iter().filter(|c| c.high(2) == 0) {
+                for w in [139, 224] {
+                    if c.get(w) != 0 {
+                        stored_units += (c.high(w) & 0x3FFF) * c.low(w);
+                    }
+                }
+            }
+            assert_eq!(stored_units, 4, "bytes_in must convert all 4 input units");
+        }
+    }
+
+    #[test]
+    fn input_conversion_stays_in_sram() {
+        let im = |c: usize, h: usize, w: usize| Image { c, h, w, scale: 1.0, zp: 0.0, ..Default::default() };
+        let mut tail = conv_of(1, 2, ConvSpec { c: 64, n: 64, h: 1, w: 2048, k: 1, s: 1, depthwise: false }, None);
+        if let Op::Conv(c) = &mut tail {
+            c.int8_out = false;
+        }
+        let g = graph(
+            vec![im(64, 2, 4096), im(64, 1, 2048), Image { fp32: true, ..im(64, 1, 2048) }],
+            vec![conv_of(0, 1, ConvSpec { c: 64, n: 64, h: 2, w: 4096, k: 1, s: 2, depthwise: false }, None), tail],
+        );
+        match compile(&g) {
+            Ok(out) => assert_eq!(check(&out), Vec::<String>::new()),
+            Err(TargetError::Unsupported { .. }) => {}
+            Err(e) => panic!("unexpected error: {e}"),
+        }
     }
 }
