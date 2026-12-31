@@ -339,7 +339,9 @@ fn relayout(
     });
     let tiles_movable =
         tiles.iter().zip(data).all(|(t, d)| t.ok || (compact_prefetch && is_movable_raw(&cmds[t.cmd], t) && d.len() == t.len));
-    let moved_together = compact && movable && tiles_movable;
+    // only the word of a one-segment fetch follows its block; a strided one keeps everything in place
+    let strided = cmds.iter().any(|c| SLOTS.iter().any(|s| c.get(s.fetch) & !0xfff == FETCH & !0xfff && c.get(s.fetch) != FETCH));
+    let moved_together = compact && movable && tiles_movable && !strided;
     let mut out;
     let mut moved: Vec<(usize, usize, usize)> = Vec::new();
     if moved_together {
@@ -472,7 +474,8 @@ pub fn pack_with_prefetch(
         if b == 8 {
             continue;
         }
-        for w in WIDTH_WORDS {
+        // the control words of the fetches that were rewritten, not of others on the same command
+        for w in ts.iter().filter(|t| t.cmd == c).map(|t| SLOTS[t.pe].ctrl) {
             if width(cmds[c].get(w)) == Some(8) {
                 let v = with_width(cmds[c].get(w), b);
                 cmds[c].set(w, v);
@@ -848,5 +851,63 @@ mod tests {
         // m1a_check also catches out-of-bounds PE1 prefix loads.
         let pe1_issues = m1a_check::check(&bad_span, &regions(out_span.len()));
         assert!(pe1_issues.iter().any(|s| s.contains("PE1 bias load")), "{pe1_issues:?}");
+    }
+
+    #[test]
+    fn packing_leaves_strided_fetches_in_place() {
+        let (cmds0, w0, _) = graph(128, 128, 6, 1);
+        let t0_end = tiles(&cmds0).iter().map(|t| t.src + t.len).max().unwrap();
+        let mut cmds = cmds0.clone();
+        let mut weight = w0[..t0_end].to_vec();
+        let block_start = weight.len();
+        let u0 = (block_start / UNIT) as u32;
+        // Layer 1 prefix: 4 units of scales, 4 units of biases.
+        weight.extend_from_slice(&[0x11u8; 4 * UNIT]);
+        weight.extend_from_slice(&[0x22u8; 4 * UNIT]);
+        // Layer 1 strided weight fetch: 2 segments of 0x10 units, stride 0x20 (span 0x30 units).
+        let u_strided = (weight.len() / UNIT) as u32;
+        weight.extend_from_slice(&[0x5Au8; 0x10 * UNIT]);
+        weight.extend_from_slice(&[0x00u8; 0x10 * UNIT]);
+        weight.extend_from_slice(&[0xA5u8; 0x10 * UNIT]);
+
+        let mut c1 = Command::default();
+        let last_layer = cmds0.last().unwrap().high(2);
+        c1.set(0, crate::m1a::CLS_LINEAR);
+        c1.set(1, 0x2000_0200);
+        c1.set_halves(2, last_layer + 1, cmds0.len() as u32);
+        c1.set(13, 0x1_0280);
+        c1.set(83, 0x4000);
+        c1.set(94, 0x40_0040);
+        c1.set(95, 0x8_0020);
+        c1.set(96, 0x100);
+        c1.set(97, (64 << 16) | 9);
+        c1.set(98, (0x20 << 16) | 0x40);
+        c1.set(99, (64 << 16) | 0x18C0);
+        c1.set(113, 0x2000_0004);
+        c1.set(120, 0x3F02_0001);
+        c1.set(125, 0x41);
+        c1.set(130, 0x4002);
+        c1.set(131, 0x0010_0020);
+        c1.set(132, u_strided);
+        c1.set(133, 0x400_0000);
+        c1.set(144, 0x2002_4004);
+        c1.set(145, 0x1100_4004);
+        c1.set(146, u0);
+        c1.set(147, crate::m1a::SCALE_BASES[0]);
+        c1.set(148, u0 + 4);
+        c1.set(149, crate::m1a::SCALE_BASES[0] + crate::m1a::BIAS_OFFSET);
+        c1.set(177, 0x8001_0000);
+        c1.set(205, 0x3F3F_3F3F);
+        c1.seal();
+        cmds.push(c1);
+
+        assert!(m1a_check::check(&cmds, &regions(weight.len())).is_empty());
+
+        let (out, _rep) = pack(&mut cmds, &weight, &Widths::all(Width::Auto), true).unwrap();
+        let issues = m1a_check::check(&cmds, &regions(out.len()));
+        assert!(issues.is_empty(), "packed stream with strided weight fetch failed check: {issues:?}");
+        let at = cmds.last().unwrap().get(132) as usize * UNIT;
+        assert_eq!(&out[at..at + 0x10 * UNIT], &[0x5Au8; 0x10 * UNIT]);
+        assert_eq!(&out[at + 0x20 * UNIT..at + 0x30 * UNIT], &[0xA5u8; 0x10 * UNIT]);
     }
 }
