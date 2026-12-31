@@ -1079,9 +1079,14 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                 continue;
             }
             let (count, seg) = (u64::from(h & 0x3FFF), u64::from(c.low(base)));
-            let extent = if count > 1 { (count - 1) * u64::from(c.get(base + 1)) + seg } else { seg };
-            k.dram(&format!("PE{pe} store"), Region::Output, c.get(base + 2), extent);
-            k.sram(&format!("PE{pe} store"), c.get(base + 4), count * seg);
+            // segments `stride` apart, in DRAM (word base + 1) and in SRAM (word base + 3)
+            let (dram_stride, sram_stride) = (u64::from(c.get(base + 1)), u64::from(c.get(base + 3)));
+            if count == 0 || seg == 0 || count > 1 && (dram_stride < seg || sram_stride < seg) {
+                k.fail(format!("PE{pe} store has an invalid descriptor"));
+                continue;
+            }
+            k.dram(&format!("PE{pe} store"), Region::Output, c.get(base + 2), (count - 1) * dram_stride + seg);
+            k.sram(&format!("PE{pe} store"), c.get(base + 4), (count - 1) * sram_stride + seg);
         }
         if let Some(issue) = groups.check(c) {
             k.fail(issue);
@@ -2401,5 +2406,32 @@ mod tests {
                 (138, 0x400_8400, "overlap"),
             ],
         );
+    }
+
+    #[test]
+    fn store_strides_are_checked() {
+        let r = Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+        let base = [
+            (0, CLS_STORE),
+            (120, NONE4),
+            (125, 2),
+            (139, 0x4002_0010),
+            (140, 0x10),
+            (141, 0),
+            (142, 0x10),
+            (143, 0x400_8800),
+            (205, NONE4),
+        ];
+        assert!(check(&[command(&base)], &r).is_empty());
+
+        let mut oob_sram = command(&base);
+        oob_sram.set(142, 0x1000);
+        oob_sram.seal();
+        assert!(!check(&[oob_sram], &r).is_empty(), "multi-segment store with out-of-bounds SRAM stride should be rejected");
+
+        let mut zero_segments = command(&base);
+        zero_segments.set(139, 0x4000_0010);
+        zero_segments.seal();
+        assert!(!check(&[zero_segments], &r).is_empty(), "0-segment store should be rejected");
     }
 }
