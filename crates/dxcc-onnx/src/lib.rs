@@ -201,6 +201,8 @@ pub fn to_bytes(g: &Graph, producer: &str) -> Vec<u8> {
 pub fn to_model(g: &Graph, producer: &str) -> ModelProto {
     let mut g = g.clone();
     let mut nodes = Vec::new();
+    // every value name of the graph, so that the names made below stay distinct
+    let mut used: std::collections::BTreeSet<String> = g.nodes.iter().flat_map(|n| n.outputs.iter().cloned()).collect();
     for n in std::mem::take(&mut g.nodes) {
         let Op::Linear { n: out, k, weight, bias } = &n.op else {
             nodes.push(n);
@@ -227,7 +229,8 @@ pub fn to_model(g: &Graph, producer: &str) -> ModelProto {
             match bias {
                 None => nodes.push(mm),
                 Some(b) => {
-                    let mid = g.fresh(&format!("{base}_mm"));
+                    let mid = (1..).map(|i| format!("{base}_mm{i}")).find(|c| !used.contains(c) && g.shape_of(c).is_none()).unwrap();
+                    used.insert(mid.clone());
                     let b = g.add_const(&format!("{base}_bias"), Tensor::f32(vec![*out], b.clone()));
                     nodes.push(Node { outputs: vec![mid.clone()], ..mm });
                     nodes.push(Node::new(format!("{base}_add"), "Add", &[&mid, &b], &[&n.outputs[0]]));
@@ -471,5 +474,26 @@ mod tests {
         assert!(b.starts_with(b"\x08\n\x12\x16onnx_frontend_compiler:"));
         assert!(b.ends_with(b"B\x04\n\x00\x10\x15"));
         assert_eq!(b.len(), 178);
+    }
+
+    #[test]
+    fn export_keeps_value_names_distinct() {
+        let mut g = Graph::default();
+        g.inputs.push(Value { name: "x".into(), shape: vec![1, 2] });
+        g.outputs.push(Value { name: "y".into(), shape: vec![1, 2] });
+        g.consts.insert("w1".into(), Tensor::f32(vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]));
+        g.consts.insert("b1".into(), Tensor::f32(vec![2], vec![0.5, -0.5]));
+        g.consts.insert("w2".into(), Tensor::f32(vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]));
+        g.consts.insert("b2".into(), Tensor::f32(vec![2], vec![0.25, -0.25]));
+        g.nodes.push(Node::new("", "Gemm", &["x", "w1", "b1"], &["h"]));
+        g.nodes.push(Node::new("", "Gemm", &["h", "w2", "b2"], &["y"]));
+        dxcc_ir::run_passes(&mut g, &[&dxcc_ir::LowerLinear]).unwrap();
+        let model = to_model(&g, "test");
+        let mut seen = std::collections::BTreeSet::new();
+        for node in &model.graph.unwrap().node {
+            for out in &node.output {
+                assert!(seen.insert(out.clone()), "duplicate SSA output name: {out}");
+            }
+        }
     }
 }
