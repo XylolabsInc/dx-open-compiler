@@ -34,9 +34,9 @@ authors = ["Jiyong Youn (hletrd), Xylolabs Inc."]
 repository = "https://github.com/XylolabsInc/xylo-npu-compiler"
 
 [workspace.dependencies]
-xyloq = { path = "../xylo-npu-runtime/xyloq/rust" }
-dx-pack = { path = "../xylo-npu-runtime/runtime/crates/dx-pack" }
-npu40-n40 = { path = "../xylo-npu-runtime/runtime/crates/npu40-n40" }
+xyloq = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4" }
+dx-pack = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4" }
+npu40-n40 = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4" }
 dxcc-container = { path = "crates/dxcc-container" }
 dxcc-command = { path = "crates/dxcc-command" }
 dxcc-ir = { path = "crates/dxcc-ir" }

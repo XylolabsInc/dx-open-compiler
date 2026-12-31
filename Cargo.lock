@@ -469,10 +469,12 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 [[package]]
 name = "dx-math"
 version = "3.1.0"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
 
 [[package]]
 name = "dx-pack"
 version = "3.1.0"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -490,6 +492,7 @@ dependencies = [
 [[package]]
 name = "dx-rt"
 version = "3.1.0"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
 dependencies = [
  "bytemuck",
  "dx-uapi",
@@ -500,6 +503,7 @@ dependencies = [
 [[package]]
 name = "dx-uapi"
 version = "3.1.0"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
 dependencies = [
  "dx-math",
  "libc",
@@ -636,6 +640,7 @@ dependencies = [
 [[package]]
 name = "dxnn"
 version = "3.1.0"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
 dependencies = [
  "bytemuck",
 ]
@@ -1521,6 +1526,7 @@ dependencies = [
 [[package]]
 name = "npu40-n40"
 version = "0.14.0"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
 dependencies = [
  "memmap2",
  "serde",
@@ -2849,6 +2855,7 @@ dependencies = [
 [[package]]
 name = "xyloq"
 version = "0.1.0"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
 dependencies = [
  "ed25519-dalek",
  "rustix",

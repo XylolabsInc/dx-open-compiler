@@ -10,7 +10,7 @@
 Requires `curl`, `tar`, and `sha256sum` (or `shasum`). The script downloads `npu40-open-compiler-linux-x86_64.tar.gz` and `SHA256SUMS.txt`, verifies the SHA-256 checksum, and installs `n40c` into `$HOME/.local/bin`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/XylolabsInc/npu40-open-compiler/main/scripts/install.sh | bash -s -- --prebuilt
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/xylo-npu-compiler/main/scripts/npu40/install.sh | bash -s -- --prebuilt
 export PATH="$HOME/.local/bin:$PATH"
 n40c --version
 ```
@@ -23,16 +23,16 @@ Prerequisites:
 - `git`
 - A C compiler (`cc`) for the bundled `zstd` dependency
 
-Clone and install using `scripts/install.sh`:
+Clone and install using `scripts/npu40/install.sh`:
 
 ```sh
-git clone https://github.com/XylolabsInc/npu40-open-compiler.git
-cd npu40-open-compiler
-./scripts/install.sh
+git clone https://github.com/XylolabsInc/xylo-npu-compiler.git
+cd xylo-npu-compiler
+./scripts/npu40/install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### `scripts/install.sh` options
+### `scripts/npu40/install.sh` options
 
 | Option | Description |
 | --- | --- |
@@ -53,11 +53,11 @@ Set `CARGO_TARGET_DIR` to place build outputs in another directory. On shared fi
 
 ## Smoke test
 
-`scripts/quickstart.sh` generates a synthetic ONNX model, compiles it to an 8-bit `.n40` file, runs `n40c validate`, and checks simulated output against FP32 with `--samples 4 --min-cosine 0.99`:
+`scripts/npu40/quickstart.sh` generates a synthetic ONNX model, compiles it to an 8-bit `.n40` file, runs `n40c validate`, and checks simulated output against FP32 with `--samples 4 --min-cosine 0.99`:
 
 ```sh
-./scripts/quickstart.sh           # defaults to "linear"
-./scripts/quickstart.sh conv
+./scripts/npu40/quickstart.sh           # defaults to "linear"
+./scripts/npu40/quickstart.sh conv
 ```
 
 The script looks for `n40c` in `$N40C`, `PATH`, `${PREFIX:-$HOME/.local}/bin/n40c`, `target/release/n40c`, or `$CARGO_TARGET_DIR/release/n40c`. It writes temporary files under `$TMPDIR` (or `/tmp`) and removes them on exit.

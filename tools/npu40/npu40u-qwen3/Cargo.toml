@@ -5,15 +5,15 @@ name = "npu40u-qwen3"
 version = "0.1.0"
 edition = "2024"
 publish = false
-license-file = "../../LICENSE"
+license-file = "../../../LICENSE"
 
 [dependencies]
-npu40-ioctl = { path = "../../../npu40-open-runtime/crates/npu40-ioctl" }
-npu40-rt = { path = "../../../npu40-open-runtime/crates/npu40-rt" }
-n40c-container = { path = "../../crates/n40c-container" }
-n40c-isa = { path = "../../crates/n40c-isa" }
-n40c-sim = { path = "../../crates/n40c-sim" }
-n40c-target = { path = "../../crates/n40c-target" }
+npu40-ioctl = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4" }
+npu40-rt = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4" }
+n40c-container = { path = "../../../crates/n40c-container" }
+n40c-isa = { path = "../../../crates/n40c-isa" }
+n40c-sim = { path = "../../../crates/n40c-sim" }
+n40c-target = { path = "../../../crates/n40c-target" }
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
