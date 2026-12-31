@@ -1,8 +1,8 @@
-# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 # SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-# The compiler must write the same files on every platform.
-name: byte identity
+# The PCIe NPU card compiler must write the same files on every platform.
+name: n40c byte identity
 on:
   push:
   pull_request:
@@ -17,7 +17,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --locked -p n40c-quant --lib math
       - run: cargo test --locked -p n40c --test byte_identity --test cli_imatrix

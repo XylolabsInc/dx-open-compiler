@@ -26,7 +26,7 @@ struct Artifact {
     alternatives: Vec<Vec<u8>>,
 }
 
-const SKIPPED: &str = include_str!("../../../docs/char-suite/SKIPPED.md");
+const SKIPPED: &str = include_str!("../../../docs/npu40/char-suite/SKIPPED.md");
 
 struct LatencyCap {
     first_id: String,

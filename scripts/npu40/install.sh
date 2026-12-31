@@ -6,12 +6,12 @@ set -euo pipefail
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
-    HERE=$(cd -- "$(dirname -- "$SCRIPT_SOURCE")/.." && pwd)
+    HERE=$(cd -- "$(dirname -- "$SCRIPT_SOURCE")/../.." && pwd)
 else
     HERE=""
 fi
 
-REPO_SLUG="XylolabsInc/npu40-open-compiler"
+REPO_SLUG="XylolabsInc/xylo-npu-compiler"
 ARCHIVE="npu40-open-compiler-linux-x86_64.tar.gz"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"

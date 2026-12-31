@@ -1,12 +1,12 @@
 [package]
 name = "n40c-ir"
-version.workspace = true
+version = "0.10.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-repository.workspace = true
-homepage.workspace = true
+repository = "https://github.com/XylolabsInc/xylo-npu-compiler"
+homepage = "https://github.com/XylolabsInc/xylo-npu-compiler"
 description = "SSA graph IR, shape inference, and fusion passes for PCIe NPU card"
 
 [dependencies]

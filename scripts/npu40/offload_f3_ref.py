@@ -7,7 +7,7 @@ Writes crates/n40c/tests/data/offload_f3_torch.json. The input codes and
 scales mirror n40c-target offload::F3Function and the offload suite's
 domain_codes(); the Rust test checks that they agree.
 
-Usage: python3 scripts/offload_f3_ref.py [OUT.json]
+Usage: python3 scripts/npu40/offload_f3_ref.py [OUT.json]
 """
 import json
 import math
@@ -38,7 +38,7 @@ def codes_for(in_scale, lo, hi):
 
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "crates/n40c/tests/data/offload_f3_torch.json"
-    result = {"generator": f"scripts/offload_f3_ref.py, torch {torch.__version__}, float32", "functions": {}}
+    result = {"generator": f"scripts/npu40/offload_f3_ref.py, torch {torch.__version__}, float32", "functions": {}}
     for name, (in_scale, out_scale, (lo, hi), fn) in FUNCS.items():
         codes = codes_for(in_scale, lo, hi)
         x = [min(max(c * in_scale, lo), hi) for c in codes]

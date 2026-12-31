@@ -1,12 +1,12 @@
 [package]
 name = "n40c-container"
-version.workspace = true
+version = "0.10.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-repository.workspace = true
-homepage.workspace = true
+repository = "https://github.com/XylolabsInc/xylo-npu-compiler"
+homepage = "https://github.com/XylolabsInc/xylo-npu-compiler"
 description = "PCIe NPU card .n40 v7/v8 binary container codec"
 
 [dependencies]

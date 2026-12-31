@@ -4,7 +4,7 @@
 # Hardware-free end-to-end smoke: generate ONNX -> compile .n40 -> validate -> check vs FP32.
 set -euo pipefail
 
-HERE=$(cd -- "$(dirname -- "$0")/.." && pwd)
+HERE=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 KIND="${1:-linear}"
 N40C="${N40C:-}"
 
@@ -18,7 +18,7 @@ if [[ -z $N40C ]]; then
     elif [[ -n ${CARGO_TARGET_DIR:-} && -x "$CARGO_TARGET_DIR/release/n40c" ]]; then
         N40C="${CARGO_TARGET_DIR}/release/n40c"
     else
-        echo "n40c not found. Run ./scripts/install.sh first." >&2
+        echo "n40c not found. Run ./scripts/npu40/install.sh first." >&2
         exit 1
     fi
 fi

@@ -1,12 +1,12 @@
 [package]
 name = "n40c-target"
-version.workspace = true
+version = "0.10.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-repository.workspace = true
-homepage.workspace = true
+repository = "https://github.com/XylolabsInc/xylo-npu-compiler"
+homepage = "https://github.com/XylolabsInc/xylo-npu-compiler"
 description = "Target trait and PCIe NPU card (npu40-rb) memory planner, partitioner, and ISA lowering"
 
 [dependencies]
