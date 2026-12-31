@@ -6,7 +6,7 @@ use crate::format::{
     Compression, DXPK_VERSION, DxPackHeader, FLAG_HAS_COMPRESSION, FLAG_HAS_SHA256, FLAG_HAS_SHARED_WEIGHT_POOL, HEADER_SIZE, PAGE_ALIGN,
     SectionKind, TOC_ENTRY_SIZE, TOC_FLAG_PAGE_ALIGNED, TocEntry, align_up, compress_bytes, decompress_bytes, sha256_bytes,
 };
-use crate::pool::{SharedWeightPool, reconstruct_weight_blob};
+use crate::pool::{SharedWeightPool, reconstruct_weight_blob_from};
 use crate::schema::{
     ArchSpec, BundledGraphDesc, DXPACK_MANIFEST_VERSION, DxPackManifest, ExecChainSpec, GraphRole, GraphTensorDesc, HostDType,
     HostTensorEntry, HostTensorRole, HybridDag, XyloExt,
@@ -545,19 +545,22 @@ impl DxPackReader {
         if g.weight_bytes == 0 {
             return Ok(Vec::new());
         }
-        let pool_id = g
-            .weight_refs
-            .first()
-            .map(|r| r.pool_id)
-            .ok_or_else(|| Error::Format(format!("graph '{graph_name}' has weight_bytes={} but no weight_refs", g.weight_bytes)))?;
-        let pool_desc = self
-            .manifest
-            .weight_pools
-            .iter()
-            .find(|p| p.pool_id == pool_id)
-            .ok_or_else(|| Error::Format(format!("missing weight pool {pool_id}")))?;
-        let pool_bytes = self.read_section(pool_desc.section_id)?;
-        reconstruct_weight_blob(&pool_bytes, &g.weight_refs, g.weight_bytes as usize)
+        if g.weight_refs.is_empty() {
+            return Err(Error::Format(format!("graph '{graph_name}' has weight_bytes={} but no weight_refs", g.weight_bytes)));
+        }
+        let mut pools = std::collections::BTreeMap::new();
+        for r in &g.weight_refs {
+            if let std::collections::btree_map::Entry::Vacant(slot) = pools.entry(r.pool_id) {
+                let desc = self
+                    .manifest
+                    .weight_pools
+                    .iter()
+                    .find(|p| p.pool_id == r.pool_id)
+                    .ok_or_else(|| Error::Format(format!("missing weight pool {}", r.pool_id)))?;
+                slot.insert(self.read_section(desc.section_id)?);
+            }
+        }
+        reconstruct_weight_blob_from(|id| pools.get(&id).map(|p| p.as_ref()), &g.weight_refs, g.weight_bytes as usize)
     }
 
     /// Reconstruct a standalone valid `.dxnn` v9 container for any bundled graph.

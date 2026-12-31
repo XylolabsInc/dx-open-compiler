@@ -196,12 +196,22 @@ impl SharedWeightPool {
 
 /// Reassemble one graph's packed weight blob from its [`WeightSliceRef`]s and pool bytes.
 pub fn reconstruct_weight_blob(pool_bytes: &[u8], refs: &[WeightSliceRef], expected_len: usize) -> crate::Result<Vec<u8>> {
+    reconstruct_weight_blob_from(|_| Some(pool_bytes), refs, expected_len)
+}
+
+/// [`reconstruct_weight_blob`] for slices from several pools: `pool` gives the bytes of a pool id.
+pub(crate) fn reconstruct_weight_blob_from<'a>(
+    pool: impl Fn(u32) -> Option<&'a [u8]>,
+    refs: &[WeightSliceRef],
+    expected_len: usize,
+) -> crate::Result<Vec<u8>> {
     if expected_len == 0 && refs.is_empty() {
         return Ok(Vec::new());
     }
     let mut out = vec![0u8; expected_len];
     let mut written = 0usize;
     for r in refs {
+        let pool_bytes = pool(r.pool_id).ok_or_else(|| crate::Error::Format(format!("missing weight pool {}", r.pool_id)))?;
         let p_start = usize::try_from(r.pool_offset).map_err(|_| crate::Error::Format("pool offset overflow".into()))?;
         let g_start = usize::try_from(r.graph_weight_offset).map_err(|_| crate::Error::Format("graph offset overflow".into()))?;
         let len = usize::try_from(r.byte_len).map_err(|_| crate::Error::Format("slice length overflow".into()))?;

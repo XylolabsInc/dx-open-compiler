@@ -613,3 +613,71 @@ fn minimal_graph_desc(name: &str, weight_bytes: u32, weight_refs: Vec<WeightSlic
         xylo_ext: None,
     }
 }
+
+#[test]
+fn weight_slices_come_from_their_own_pools() {
+    let pool0 = vec![0xAAu8; 64];
+    let pool1 = vec![0xBBu8; 64];
+    let mut expected = pool0.clone();
+    expected.extend_from_slice(&pool1);
+
+    let manifest = DxPackManifest {
+        format_version: DXPACK_MANIFEST_VERSION,
+        bundle_name: "two-pool-weights".into(),
+        created_by: "test".into(),
+        arch: ArchSpec::minimal(ArchFamily::Llama, "tiny"),
+        weight_pools: vec![
+            WeightPoolDesc {
+                pool_id: 0,
+                name: "pool0".into(),
+                section_id: 2,
+                total_bytes: 64,
+                logical_bytes: 64,
+                dedup_saved_bytes: 0,
+                direct_alias_saved_bytes: 0,
+                unique_chunks: 1,
+                reused_chunks: 0,
+                bitwidths: vec![8],
+            },
+            WeightPoolDesc {
+                pool_id: 1,
+                name: "pool1".into(),
+                section_id: 3,
+                total_bytes: 64,
+                logical_bytes: 64,
+                dedup_saved_bytes: 0,
+                direct_alias_saved_bytes: 0,
+                unique_chunks: 1,
+                reused_chunks: 0,
+                bitwidths: vec![8],
+            },
+        ],
+        graphs: vec![minimal_graph_desc(
+            "multi_pool",
+            128,
+            vec![
+                WeightSliceRef { pool_id: 0, pool_offset: 0, graph_weight_offset: 0, byte_len: 64, direct_alias: false },
+                WeightSliceRef { pool_id: 1, pool_offset: 0, graph_weight_offset: 64, byte_len: 64, direct_alias: false },
+            ],
+        )],
+        host_tensors: Vec::new(),
+        tokenizer_section_id: None,
+        chat_template_section_id: None,
+        hybrid_dag: None,
+        exec_chain: None,
+        metadata: Default::default(),
+    };
+    let sections = [
+        (SectionKind::GraphRmap, vec![0u8; 64]),
+        (SectionKind::GraphMeta, b"{}".to_vec()),
+        (SectionKind::WeightPool, pool0),
+        (SectionKind::WeightPool, pool1),
+    ];
+    let bytes = pack_custom_archive(&manifest, &sections);
+    let reader = DxPackReader::from_bytes(bytes).unwrap();
+    let val = DxPackValidator::validate(&reader, true);
+    assert!(val.ok, "two-pool archive should validate cleanly: {:?}", val.issues);
+
+    let actual = reader.reconstruct_graph_weight("multi_pool").unwrap();
+    assert_eq!(actual, expected);
+}
