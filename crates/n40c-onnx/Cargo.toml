@@ -1,0 +1,14 @@
+[package]
+name = "n40c-onnx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "ONNX protobuf importer and synthetic model generator"
+
+[dependencies]
+prost.workspace = true
+thiserror.workspace = true

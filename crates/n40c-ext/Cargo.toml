@@ -1,0 +1,20 @@
+[package]
+name = "n40c-ext"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Backward-compatible @MMA xylo_ext metadata and .n40pack streaming/MoE bundle codec for PCIe NPU card"
+
+[dependencies]
+n40c-container.workspace = true
+crc32fast.workspace = true
+lz4_flex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zstd.workspace = true

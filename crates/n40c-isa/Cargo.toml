@@ -1,0 +1,15 @@
+[package]
+name = "n40c-isa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "PCIe NPU card 64-bit instruction decoder, encoder, static validator, and differ"
+
+[dependencies]
+n40c-container.workspace = true
+thiserror.workspace = true
+serde.workspace = true

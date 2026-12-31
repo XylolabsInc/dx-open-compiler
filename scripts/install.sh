@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+# Install the n40c CLI (from prebuilt Linux x86_64 release tarball or from source) into PREFIX/bin.
+set -euo pipefail
+
+SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
+if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
+    HERE=$(cd -- "$(dirname -- "$SCRIPT_SOURCE")/.." && pwd)
+else
+    HERE=""
+fi
+
+REPO_SLUG="XylolabsInc/npu40-open-compiler"
+ARCHIVE="npu40-open-compiler-linux-x86_64.tar.gz"
+PREFIX="${PREFIX:-$HOME/.local}"
+BIN_DIR="$PREFIX/bin"
+PREBUILT=0
+VERSION=""
+RUN_CHECK=0
+
+usage() {
+    cat <<EOF
+Usage: install.sh [--prebuilt] [--version TAG] [--prefix DIR] [--check]
+
+Options:
+  --prebuilt     Download prebuilt Linux x86_64 release tarball (no Rust toolchain needed)
+  --version TAG  Release tag to download with --prebuilt (default: latest)
+  --prefix DIR   Install prefix (default: \$HOME/.local)
+  --check        Run cargo test --locked --workspace --release after install (source build)
+  -h, --help     Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --prebuilt) PREBUILT=1; shift ;;
+        --version) VERSION="${2:?Missing release tag}"; shift 2 ;;
+        --prefix)
+            PREFIX="${2:?Missing prefix directory}"
+            BIN_DIR="$PREFIX/bin"
+            shift 2
+            ;;
+        --check) RUN_CHECK=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+verify_sha256() {
+    local sums="$1"
+    local file="$2"
+    local line
+    line=$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${file}\$" "$sums" || true)
+    [[ -n "$line" ]] || { echo "Missing checksum entry for $file in $sums" >&2; exit 1; }
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s\n' "$line" | sha256sum -c - >/dev/null
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s\n' "$line" | shasum -a 256 -c - >/dev/null
+    else
+        echo "Missing sha256sum (or shasum) to verify release archive." >&2
+        exit 1
+    fi
+}
+
+if [[ $PREBUILT -eq 1 ]]; then
+    if [[ $RUN_CHECK -eq 1 ]]; then
+        echo "--check runs cargo workspace tests and requires a source checkout (omit --prebuilt)." >&2
+        exit 2
+    fi
+    if [[ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]]; then
+        echo "Prebuilt tarballs ship for Linux x86_64 only. Build from source on $(uname -s)-$(uname -m)." >&2
+        exit 1
+    fi
+    for cmd in curl tar; do
+        command -v "$cmd" >/dev/null 2>&1 || { echo "Missing $cmd." >&2; exit 1; }
+    done
+    if [[ -n "$VERSION" ]]; then
+        BASE_URL="https://github.com/$REPO_SLUG/releases/download/$VERSION"
+    else
+        BASE_URL="https://github.com/$REPO_SLUG/releases/latest/download"
+    fi
+    TMP_DL=$(mktemp -d "${TMPDIR:-/tmp}/n40c-install.XXXXXX")
+    trap 'rm -rf "$TMP_DL"' EXIT
+    echo "Downloading $BASE_URL/$ARCHIVE..."
+    curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMP_DL/$ARCHIVE"
+    curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMP_DL/SHA256SUMS.txt"
+    (cd "$TMP_DL" && verify_sha256 SHA256SUMS.txt "$ARCHIVE")
+    tar -xzf "$TMP_DL/$ARCHIVE" -C "$TMP_DL"
+    mkdir -p "$BIN_DIR"
+    install -m 0755 "$TMP_DL/n40c" "$BIN_DIR/n40c"
+    echo "Installed prebuilt: $BIN_DIR/n40c"
+    "$BIN_DIR/n40c" --help >/dev/null
+else
+    if [[ -z "$HERE" || ! -f "$HERE/Cargo.toml" ]]; then
+        echo "No local checkout detected. Pass --prebuilt for a zero-toolchain Linux x86_64 install, or clone https://github.com/$REPO_SLUG first." >&2
+        exit 1
+    fi
+    command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64)." >&2; exit 1; }
+
+    TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/target}"
+    cargo build --locked --release --manifest-path "$HERE/Cargo.toml" -p n40c
+
+    mkdir -p "$BIN_DIR"
+    install -m 0755 "$TARGET_DIR/release/n40c" "$BIN_DIR/n40c"
+    echo "Installed: $BIN_DIR/n40c"
+    "$BIN_DIR/n40c" --help >/dev/null
+
+    if [[ $RUN_CHECK -eq 1 ]]; then
+        cargo test --locked --workspace --release --manifest-path "$HERE/Cargo.toml"
+    fi
+fi
+
+case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) echo "Add to PATH: export PATH=\"$BIN_DIR:\$PATH\"" ;;
+esac

@@ -1,0 +1,29 @@
+[package]
+name = "n40c-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Open bit-exact functional simulator for PCIe NPU card (npu40-rb) NPUs"
+
+[features]
+test-numerics = []
+
+[dependencies]
+n40c-container.workspace = true
+n40c-isa.workspace = true
+n40c-ir.workspace = true
+n40c-quant.workspace = true
+n40c-calib.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+n40c-ext.workspace = true
+n40c-sim = { path = ".", features = ["test-numerics"] }
+n40c-target.workspace = true

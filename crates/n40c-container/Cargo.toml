@@ -1,0 +1,15 @@
+[package]
+name = "n40c-container"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "PCIe NPU card .n40 v7/v8 binary container codec"
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true

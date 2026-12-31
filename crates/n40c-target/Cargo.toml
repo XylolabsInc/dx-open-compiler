@@ -1,0 +1,21 @@
+[package]
+name = "n40c-target"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Target trait and PCIe NPU card (npu40-rb) memory planner, partitioner, and ISA lowering"
+
+[dependencies]
+n40c-container.workspace = true
+n40c-isa.workspace = true
+n40c-ir.workspace = true
+n40c-quant.workspace = true
+n40c-calib.workspace = true
+n40c-sim.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

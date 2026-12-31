@@ -1,0 +1,31 @@
+[package]
+name = "n40c"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Rust compiler CLI for the NPU40 PCIe accelerator"
+
+[[bin]]
+name = "n40c"
+path = "src/main.rs"
+
+[dependencies]
+n40c-container.workspace = true
+n40c-ext.workspace = true
+n40c-isa.workspace = true
+n40c-onnx.workspace = true
+n40c-ir.workspace = true
+n40c-quant.workspace = true
+n40c-calib.workspace = true
+n40c-target.workspace = true
+n40c-sim.workspace = true
+n40c-emit.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+crc32fast.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
