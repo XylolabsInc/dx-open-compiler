@@ -1130,6 +1130,9 @@ pub(crate) fn gelu_table(lo: f32, hi: f32, output: &dxcc_quant::numerics::InputQ
 /// A 16-segment table of f over [lo, hi] (minimax lines, breakpoints where the error is equal),
 /// mapped to output codes: y = f(x) / s_out + zp_out.
 pub fn fit_table(f: impl Fn(f64) -> f64, lo: f64, hi: f64, s_out: f64, zp_out: f64) -> Pwl {
+    // a calibration that saw one value, or bounds given in reverse, still needs a table
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    let hi = if hi - lo < 1e-6 { lo + 1e-3 } else { hi };
     let line = |a: f64, b: f64| -> (f64, f64, f64) {
         // minimax line on [a, b] by the chord shifted half the largest deviation
         let n = 64;
@@ -1169,6 +1172,10 @@ pub fn fit_table(f: impl Fn(f64) -> f64, lo: f64, hi: f64, s_out: f64, zp_out: f
         (ends, lines)
     };
     let (mut elo, mut ehi) = (1e-7 * (hi - lo).max(1e-6), (hi - lo).max(1e-6) * 10.0);
+    // a steep function needs a larger deviation than its range suggests to fit 16 lines
+    while greedy(ehi).1.len() > 16 && ehi < f64::MAX / 10.0 {
+        ehi *= 10.0;
+    }
     for _ in 0..40 {
         let mid = (elo * ehi).sqrt();
         if greedy(mid).1.len() <= 16 { ehi = mid } else { elo = mid }
@@ -2336,6 +2343,27 @@ mod gelu_tests {
 mod lowering_tests {
     use super::*;
     use dxcc_ir::{Node, Tensor, Value};
+
+    #[test]
+    fn tables_fit_flat_reversed_and_steep_ranges() {
+        let check_pwl = |t: &Pwl| {
+            assert!(t.breaks.iter().chain(&t.slope).chain(&t.icpt).all(|v| v.is_finite()), "table coefficients must be finite: {t:?}");
+            assert!(t.breaks.windows(2).all(|w| w[0] <= w[1]), "table breakpoints must be ascending: {:?}", t.breaks);
+        };
+
+        let gelu = |x: f64| Act::Gelu { tanh: false }.f(x);
+        let t_const = fit_table(gelu, 0.0, 0.0, 1.0, 0.0);
+        check_pwl(&t_const);
+        let k = t_const.breaks.iter().filter(|&&b| 0.0 >= f64::from(b)).count();
+        let y = f64::from(t_const.slope[k]) * 0.0 + f64::from(t_const.icpt[k]);
+        assert!((y - gelu(0.0)).abs() < 1e-2, "constant-range table value at 0.0 was {y}");
+
+        let t_rev = fit_table(gelu, 1.0, -1.0, 1.0, 0.0);
+        check_pwl(&t_rev);
+
+        let t_steep = fit_table(|x: f64| 1000.0_f64 * (20.0 * x).sin(), 0.0, 1.0, 1.0, 0.0);
+        check_pwl(&t_steep);
+    }
 
     #[test]
     fn cut_values_are_not_fused_away() {
