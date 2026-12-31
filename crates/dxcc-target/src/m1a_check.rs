@@ -1134,9 +1134,12 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
         for (pe, base) in [144usize, 150].into_iter().enumerate() {
             if c.get(base) != 0 {
                 let seg = u64::from(c.low(base) & 0x3FFF);
-                let count = u64::from(c.get(base + 1) >> 24) / 0x11;
-                let stride = u64::from(c.get(base + 1) & 0xFFF);
-                let extent = count.saturating_sub(1) * stride + seg;
+                // word base + 1: scale and bias segment counts, then the scale and the bias stride
+                let w = c.get(base + 1);
+                let (count, bias_count) = (u64::from(w >> 28), u64::from(w >> 24 & 0xF));
+                let (scale_stride, stride) = (u64::from(w >> 12 & 0xFFF), u64::from(w & 0xFFF));
+                let extent = count.saturating_sub(1) * scale_stride + seg;
+                let bias_extent = bias_count.saturating_sub(1) * stride + seg;
                 // A layer with a scale per channel (flag 0x200 of word 13) but without biases (0x1_0000)
                 // loads its scales alone. The upper half of each word describes them, as in a load of both.
                 // With 0xC in the low digit of word 13, PE0's load brings the biases of both PEs, and PE1's
@@ -1156,6 +1159,9 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                     k.dram(what, Region::Weight, c.get(base + 2), (count - 1) * stride + seg);
                     continue;
                 }
+                if count != bias_count {
+                    k.fail(format!("PE{pe} scale and bias loads have {count} and {bias_count} segments"));
+                }
                 if seg == 0 || count == 0 {
                     k.fail(format!("PE{pe} scale and bias load is empty"));
                 }
@@ -1163,7 +1169,7 @@ pub fn check(cmds: &[Command], r: &Regions) -> Vec<String> {
                     k.fail(format!("PE{pe} scale and bias load exceeds scale memory"));
                 }
                 k.dram(if pe == 0 { "scale load" } else { "PE1 scale load" }, Region::Weight, c.get(base + 2), extent);
-                k.dram(if pe == 0 { "bias load" } else { "PE1 bias load" }, Region::Weight, c.get(base + 4), extent);
+                k.dram(if pe == 0 { "bias load" } else { "PE1 bias load" }, Region::Weight, c.get(base + 4), bias_extent);
                 // The biases follow the scales, so their distance is the number of scale units. The
                 // first load of a layer starts at its first scale. Not covered: layers stored the
                 // other way round (some DX-COM graphs), and loads into the middle of scale memory
@@ -2433,5 +2439,36 @@ mod tests {
         zero_segments.set(139, 0x4000_0010);
         zero_segments.seal();
         assert!(!check(&[zero_segments], &r).is_empty(), "0-segment store should be rejected");
+    }
+
+    #[test]
+    fn combined_loads_check_both_counts_and_strides() {
+        use crate::ConvSpec;
+        use crate::m1a::scale_load_at;
+        use crate::m1a_conv::{ConvIo, conv_command, conv_plan};
+
+        let p = conv_plan(ConvSpec { c: 64, n: 64, h: 2, w: 2, k: 1, s: 1, depthwise: false }).unwrap();
+        let base = conv_command(&p, &ConvIo::single(&p), None);
+
+        let r_small = Regions { weight: 0x100 * UNIT as u64, input: 1 << 20, output: 1 << 20 };
+        let mut bad_stride = base.clone();
+        scale_load_at(&mut bad_stride, (0, 0x10), 2, 4, 4, 0, 0);
+        bad_stride.seal();
+        assert!(check(std::slice::from_ref(&bad_stride), &r_small).is_empty());
+        bad_stride.set(145, 0x22FF_F004);
+        bad_stride.seal();
+        assert!(!check(&[bad_stride], &r_small).is_empty(), "combined scale/bias load with out-of-bounds scale stride should be rejected");
+
+        let r_big = Regions { weight: 1 << 20, input: 1 << 20, output: 1 << 20 };
+        let mut bad_count = base;
+        scale_load_at(&mut bad_count, (0, 1024), 1, 256, 256, 0, 0);
+        bad_count.seal();
+        assert!(check(std::slice::from_ref(&bad_count), &r_big).is_empty());
+        bad_count.set(145, 0x2110_0100);
+        bad_count.seal();
+        assert!(
+            !check(&[bad_count], &r_big).is_empty(),
+            "combined scale/bias load with mismatched count nibbles exceeding SCALE_UNITS should be rejected"
+        );
     }
 }
