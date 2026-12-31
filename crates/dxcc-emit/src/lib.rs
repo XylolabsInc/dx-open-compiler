@@ -578,6 +578,12 @@ pub fn compile_graph_plus_opts(
         }
         None => r.prefix(k, iq.inv, iq.off),
     };
+    // a Conv keeps channels on axis 1, a MatMul or Gemm on the last axis
+    let rank = g.outputs[0].shape.len();
+    if rank < 2 || input.shape.len() < 2 {
+        return Err(EmitError::Graph(format!("a linear graph needs inputs and outputs of rank 2 or more, not {:?}", g.outputs[0].shape)));
+    }
+    let channel_axis = if node.op_type == "Conv" { 1 } else { rank - 1 };
     let flat = input.shape.len() == 2;
     let method_name = format!("{method:?}").to_lowercase();
     let size = shard.unwrap_or(n).max(1);
@@ -585,8 +591,7 @@ pub fn compile_graph_plus_opts(
     for start in (0..n).step_by(size) {
         let end = (start + size).min(n);
         let mut out_shape = g.outputs[0].shape.clone();
-        let axis = if flat { out_shape.len() - 1 } else { 1 };
-        out_shape[axis] = end - start;
+        out_shape[channel_axis] = end - start;
         let spec = LinearSpec { k, n: end - start, flat_input: flat };
         let layer = LinearLayer {
             spec,
@@ -720,5 +725,52 @@ mod tests {
             assert_eq!(direct.weight, cached.weight);
         }
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn sliced_outputs_keep_their_rank() {
+        use dxcc_quant::plus::Method;
+        let t = dxcc_target::by_name("M1A").unwrap();
+        let samples_mat = Matrix::new(4, 64, samples(64).concat());
+        let mk = |in_shape: Vec<usize>, out_shape: Vec<usize>| {
+            let mut g = Graph::default();
+            g.inputs.push(Value { name: "x".into(), shape: in_shape });
+            g.outputs.push(Value { name: "y".into(), shape: out_shape });
+            let w: Vec<f32> = (0..64 * 128).map(|i| ((i * 7919 % 2003) as f32 / 1001.0 - 1.0) / 8.0).collect();
+            g.consts.insert("w".into(), Tensor::f32(vec![64, 128], w));
+            g.nodes.push(Node::new("fc", "MatMul", &["x", "w"], &["y"]));
+            g
+        };
+
+        // 1D MatMul: [64] -> [128] must not panic on out_shape[1].
+        match compile_graph_plus(t.as_ref(), &mk(vec![64], vec![128]), &samples_mat, Method::Rtn, &Profile::default(), Some(64)) {
+            Err(EmitError::Graph(_)) => {}
+            Ok(pc) => {
+                assert_eq!(pc.graphs.len(), 2);
+                for d in &pc.graphs {
+                    let info = d.section_json(&["compiled_data", "M1A_4K", GRAPH, "rmap_info"]).unwrap();
+                    assert_eq!(info["outputs"][0]["shape"], json!([64]));
+                }
+            }
+            Err(e) => panic!("unexpected error on 1D MatMul: {e}"),
+        }
+
+        // 3D MatMul: [1, 1, 64] -> [1, 1, 128] must update axis 2 (not axis 1) or reject the shape.
+        match compile_graph_plus(t.as_ref(), &mk(vec![1, 1, 64], vec![1, 1, 128]), &samples_mat, Method::Rtn, &Profile::default(), Some(64))
+        {
+            Err(EmitError::Graph(_)) => {}
+            Ok(pc) => {
+                assert_eq!(pc.graphs.len(), 2);
+                for d in &pc.graphs {
+                    let info = d.section_json(&["compiled_data", "M1A_4K", GRAPH, "rmap_info"]).unwrap();
+                    assert_eq!(info["outputs"][0]["shape"], json!([1, 1, 64]));
+                }
+            }
+            Err(e) => panic!("unexpected error on 3D MatMul: {e}"),
+        }
+
+        // Scalar output [] with 2D input [1, 64] must return Err(EmitError::Graph(_)) instead of panicking on underflow.
+        let res = compile_graph_plus(t.as_ref(), &mk(vec![1, 64], vec![]), &samples_mat, Method::Rtn, &Profile::default(), Some(64));
+        assert!(matches!(res, Err(EmitError::Graph(_))), "expected Graph error for scalar output, got {res:?}");
     }
 }
