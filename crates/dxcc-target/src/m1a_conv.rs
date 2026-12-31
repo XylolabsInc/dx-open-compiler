@@ -416,7 +416,7 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
     };
     p.check_scale_capacity(residual, int8_out)?;
     p.check_residual_load(residual)?;
-    if !chan_split && !depthwise && n16 > LANES && !n16.is_multiple_of(LANES) {
+    if p.prefetch_needed(chan_split) {
         p.prefetch = true;
     }
     let insz = (0..2).map(|i| p.in_bytes(i)).max().unwrap();
@@ -758,8 +758,7 @@ impl ConvPlan {
 
     /// The layer's last 64-channel group is partial and shares a tile with full groups.
     fn prefetch_needed(&self, chan_split: bool) -> bool {
-        let n16 = self.n16();
-        !chan_split && !self.spec.depthwise && n16 > LANES && !n16.is_multiple_of(LANES)
+        !chan_split && self.n16() > LANES && partial(self) != 0
     }
 }
 
@@ -1108,7 +1107,12 @@ fn fetched(p: &ConvPlan, ch: usize) -> usize {
 
 /// The partial 64-channel group of a dense layer (its lanes in the weight section), or 0.
 fn partial(p: &ConvPlan) -> usize {
-    if p.spec.depthwise { 0 } else { fetched(p, p.n16() % LANES) }
+    if p.spec.depthwise {
+        0
+    } else {
+        let lanes = fetched(p, p.n16() % LANES);
+        if lanes < LANES { lanes } else { 0 }
+    }
 }
 
 /// Whether fetching `ch` channels would combine full 64-lane groups with a partial last group.
@@ -1992,10 +1996,7 @@ mod tests {
         let single = ConvSpec { c: 64, n: 208, h: 3, w: 4, k: 1, s: 1, depthwise: false };
         assert!(matches!(conv_plan_with(single, false, true), Err(TargetError::Unsupported { .. })));
 
-        for (spec, expected_tiles) in [
-            (single, 2),
-            (ConvSpec { c: 256, n: 464, h: 7, w: 7, k: 3, s: 1, depthwise: false }, 3),
-        ] {
+        for (spec, expected_tiles) in [(single, 2), (ConvSpec { c: 256, n: 464, h: 7, w: 7, k: 3, s: 1, depthwise: false }, 3)] {
             let steps = conv_steps(spec, false, true).unwrap();
             assert_eq!(steps.len(), expected_tiles, "{spec:?}");
             for p in &steps {
@@ -2023,5 +2024,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn full_padded_last_group_does_not_prefetch_or_set_bit_13() {
+        for (spec, int8_out) in [
+            (ConvSpec { c: 3, n: 80, h: 8, w: 8, k: 3, s: 1, depthwise: false }, true),
+            (ConvSpec { c: 3, n: 96, h: 8, w: 8, k: 3, s: 1, depthwise: false }, false),
+            (ConvSpec { c: 27, n: 80, h: 8, w: 8, k: 1, s: 1, depthwise: false }, true),
+            (ConvSpec { c: 3, n: 80, h: 128, w: 128, k: 3, s: 1, depthwise: false }, true),
+        ] {
+            let steps = conv_steps(spec, false, int8_out).unwrap();
+            assert!(!steps.is_empty(), "{spec:?}");
+            for p in &steps {
+                assert!(!p.prefetch, "{spec:?}: full-padded last group must not prefetch");
+                let io = ConvIo { int8_out, ..ConvIo::single(p) };
+                let cmd = conv_command(p, &io, None);
+                if cmd.get(130) != 0 {
+                    let w125 = cmd.get(125);
+                    assert_eq!(w125, 0x41, "{spec:?}: expected 0x41 in word 125, got {w125:#x}");
+                    assert_eq!(
+                        cmd.high(131) as usize * 64,
+                        p.k_bytes() * p.pe_lanes(0),
+                        "{spec:?}: fetch length must cover whole 64-lane groups"
+                    );
+                }
+            }
+        }
+        let partial_spec = ConvSpec { c: 16, n: 80, h: 8, w: 8, k: 3, s: 1, depthwise: false };
+        let steps = conv_steps(partial_spec, false, true).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].prefetch);
+        let io = ConvIo { int8_out: true, ..ConvIo::single(&steps[0]) };
+        let cmd = conv_command(&steps[0], &io, None);
+        assert_eq!(cmd.get(125), 0x841);
+        assert_eq!(cmd.high(131) as usize * 64, steps[0].k_bytes() * 16);
     }
 }
