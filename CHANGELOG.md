@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.2
+
+The release also has a prebuilt archive for Linux aarch64, and `install.sh --prebuilt` picks the one for your machine. The compiler itself is unchanged.
+
 ## 0.6.1
 
 Wrong results that are fixed. In these cases 0.6.0 finished without an error and wrote a file, or a result, that was wrong:
