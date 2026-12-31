@@ -435,7 +435,11 @@ fn replace_weight(d: &mut Dxnn, rmap_path: &[String], rmap: Vec<u8>, weight: Vec
     }
     entry["size"] = Value::from(weight.len());
     let total = info["size"].as_u64().context("rmap_info: size")?;
-    info["size"] = Value::from(total + weight.len() as u64 - old as u64);
+    let total = total
+        .checked_sub(old as u64)
+        .and_then(|rest| rest.checked_add(weight.len() as u64))
+        .context("rmap_info: size does not fit its weight section")?;
+    info["size"] = Value::from(total);
     d.set_section(&ip, Kind::Str, pyjson::to_string(&info, style).into_bytes());
     d.set_section(&wp, Kind::Bytes, weight);
     d.set_section(&sibling(rmap_path, "rmap"), Kind::Bytes, rmap);
@@ -796,6 +800,29 @@ mod tests {
             bad.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut commands, true));
             assert!(decode_linear_rows(&M1a, &bad).is_err(), "word {word}, mask {mask:#x}");
         }
+    }
+
+    #[test]
+    fn bad_rmap_totals_are_errors() {
+        let spec = LinearSpec { k: 64, n: 64, flat_input: false };
+        let data = LinearData { q: &[1; 64 * 64], scale: &[0.5; 64], bias: &[2.0; 64], inv: 16.0, off: 2.0 };
+        let graph = M1a.compile_linear(spec, &data).unwrap();
+        let base = container(&graph, 64, 64, 1, false);
+
+        // Underflow: rmap_info["size"] = 0 < old weight size while compact 4-bit shrinks weights.
+        let mut underflow = base.clone();
+        let mut info = underflow.section_json(INFO).unwrap();
+        info["size"] = json!(0u64);
+        underflow.set_section(INFO, Kind::Str, pyjson::to_string(&info, pyjson::Style::Indent2).into_bytes());
+        assert!(pack_file(&mut underflow, &Widths::all(Width::Bits(4)), true).is_err());
+
+        // Overflow: compact 4-bit file with rmap_info["size"] = u64::MAX unpacked back to larger INT8 weights.
+        let mut overflow = base;
+        pack_file(&mut overflow, &Widths::all(Width::Bits(4)), true).unwrap();
+        let mut info = overflow.section_json(INFO).unwrap();
+        info["size"] = json!(u64::MAX);
+        overflow.set_section(INFO, Kind::Str, pyjson::to_string(&info, pyjson::Style::Indent2).into_bytes());
+        assert!(unpack_file(&mut overflow).is_err());
     }
 
     #[test]
