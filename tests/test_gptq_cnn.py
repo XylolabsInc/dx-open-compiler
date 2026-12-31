@@ -102,6 +102,49 @@ class TestGptqCnn(unittest.TestCase):
             self.assertAlmostEqual(float(out_inits["b3"][0]), 0.4, places=3)
             self.assertAlmostEqual(float(out_inits["b3"][1]), 0.4, places=3)
 
+    def test_unnamed_layers_keep_their_own_statistics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rng = np.random.default_rng(1)
+            w0 = rng.standard_normal((4, 2, 1, 1)).astype(np.float32)
+            b0 = np.zeros(4, dtype=np.float32)
+            # Include a half-step entry (0.004 vs step 1/127 ~= 0.00787) so quantization visibly modifies w1.
+            w1 = np.array(
+                [
+                    [1.0, 0.004, -0.25, 0.5],
+                    [0.5, 1.0, 0.004, -0.25],
+                    [-0.25, 0.5, 1.0, 0.004],
+                    [0.004, -0.25, 0.5, 1.0],
+                ],
+                dtype=np.float32,
+            ).reshape(4, 4, 1, 1)
+            b1 = np.zeros(4, dtype=np.float32)
+            # Both Conv nodes are unnamed (NodeProto.name == "") with different input channel counts (2 vs 4).
+            nodes = [
+                helper.make_node("Relu", ["x"], ["h0"], name="relu0"),
+                helper.make_node("Conv", ["h0", "w0", "b0"], ["h1"], kernel_shape=[1, 1], strides=[1, 1]),
+                helper.make_node("Conv", ["h1", "w1", "b1"], ["y"], kernel_shape=[1, 1], strides=[1, 1]),
+            ]
+            inits = [
+                numpy_helper.from_array(w0, "w0"),
+                numpy_helper.from_array(b0, "b0"),
+                numpy_helper.from_array(w1, "w1"),
+                numpy_helper.from_array(b1, "b1"),
+            ]
+            model_path = d / "unnamed.onnx"
+            calib_path = d / "cal.npy"
+            out_path = d / "out.onnx"
+            _save_model(nodes, inits, [1, 2, 4, 4], model_path)
+            np.save(calib_path, rng.uniform(0.1, 1.0, (2, 2, 4, 4)).astype(np.float32))
+
+            res = _run_gptq(model_path, calib_path, out_path, 2, "--skip-first")
+            self.assertEqual(res.returncode, 0, f"unnamed Conv layers failed:\n{res.stderr}")
+            out_model = onnx.load(str(out_path))
+            out_inits = {i.name: numpy_helper.to_array(i) for i in out_model.graph.initializer}
+            # --skip-first skips only layer 0, not the second unnamed layer.
+            np.testing.assert_array_equal(out_inits["w0"], w0)
+            self.assertFalse(np.allclose(out_inits["w1"], w1, atol=1e-4))
+
 
 if __name__ == "__main__":
     unittest.main()

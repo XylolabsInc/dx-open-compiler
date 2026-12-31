@@ -35,7 +35,6 @@ for nd in m.graph.node:
         layers.append((nd, kind, att))
     elif nd.op_type == "Gemm" and nd.input[1] in inits:
         layers.append((nd, "gemm", {a.name: helper.get_attribute_value(a) for a in nd.attribute}))
-first = layers[0][0].name
 mm = onnx.load(model)
 need = sorted({nd.input[0] for nd, kind, _ in layers if kind != "other"})
 for v in need:
@@ -54,20 +53,20 @@ def patches_dw(x, att):
     return np.stack([xp[:, ky:ky + s * ho:s, kx:kx + s * wo:s].reshape(C, -1) for ky in range(kh) for kx in range(kw)], 1)
 for i in range(n_img):
     outs = dict(zip(need, sess.run(need, {iname: np.ascontiguousarray(cal[i:i + 1]).astype(np.float32)})))
-    for nd, kind, att in layers:
+    for li, (nd, kind, att) in enumerate(layers):
         if kind == "other":
             continue
         x = outs[nd.input[0]][0]
         if kind in ("dense", "gemm"):
             X = x.reshape(x.shape[0], -1).astype(np.float64)
-            H[nd.name] = H.get(nd.name, 0) + X @ X.T
-            MEAN[nd.name] = MEAN.get(nd.name, 0) + X.sum(1)
-            CNT[nd.name] = CNT.get(nd.name, 0) + X.shape[1]
+            H[li] = H.get(li, 0) + X @ X.T
+            MEAN[li] = MEAN.get(li, 0) + X.sum(1)
+            CNT[li] = CNT.get(li, 0) + X.shape[1]
         else:
             P = patches_dw(x, att).astype(np.float64)
-            H[nd.name] = H.get(nd.name, 0) + np.einsum("ckp,clp->ckl", P, P)
-            MEAN[nd.name] = MEAN.get(nd.name, 0) + P.sum(2)
-            CNT[nd.name] = CNT.get(nd.name, 0) + P.shape[2]
+            H[li] = H.get(li, 0) + np.einsum("ckp,clp->ckl", P, P)
+            MEAN[li] = MEAN.get(li, 0) + P.sum(2)
+            CNT[li] = CNT.get(li, 0) + P.shape[2]
     if i % 32 == 0:
         print("calib", i, flush=True)
 
@@ -103,8 +102,8 @@ def gptq_rows(W, Hm, damp=0.01):
     return Q, step
 
 changed = 0
-for nd, kind, att in layers:
-    if kind == "other" or (skip_first and nd.name == first):
+for li, (nd, kind, att) in enumerate(layers):
+    if kind == "other" or (skip_first and li == 0):
         continue
     wi = inits[nd.input[1]]
     W0 = numpy_helper.to_array(wi).astype(np.float64)
@@ -114,20 +113,20 @@ for nd, kind, att in layers:
         W = W0 if trans else W0.T
     else:
         W = W0.reshape(shape[0], -1)
-    Q, step = gptq_rows(W, H[nd.name])
+    Q, step = gptq_rows(W, H[li])
     Wq = Q * step[:, None]
     rtn = np.clip(np.round(W / step[:, None]), -127, 127) * step[:, None]
     if bc and len(nd.input) > 2 and nd.input[2] in inits:
-        mu = MEAN[nd.name] / CNT[nd.name]
+        mu = MEAN[li] / CNT[li]
         shift = ((Wq - W) * mu).sum(1) if kind == "dw" else (Wq - W) @ mu
         bi = inits[nd.input[2]]
         b = numpy_helper.to_array(bi).astype(np.float64) - shift
         bi.CopyFrom(numpy_helper.from_array(b.astype(np.float32), bi.name))
-    hm = H[nd.name]
+    hm = H[li]
     def loss(Wx):
         D = Wx - W
         return float(np.einsum("rk,rkl,rl->", D, hm, D) if hm.ndim == 3 else np.einsum("rk,kl,rl->", D, hm, D))
-    print(f"{nd.name:40s} {kind:5s} {shape} loss rtn {loss(rtn):.4e} gptq {loss(Wq):.4e}", flush=True)
+    print(f"{nd.name or nd.output[0]:40s} {kind:5s} {shape} loss rtn {loss(rtn):.4e} gptq {loss(Wq):.4e}", flush=True)
     Wn = Wq if kind != "gemm" else (Wq if att.get("transB", 0) else Wq.T)
     wi.CopyFrom(numpy_helper.from_array(Wn.reshape(shape).astype(np.float32), wi.name))
     changed += 1
