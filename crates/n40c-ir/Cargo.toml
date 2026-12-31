@@ -1,0 +1,16 @@
+[package]
+name = "n40c-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "SSA graph IR, shape inference, and fusion passes for PCIe NPU card"
+
+[dependencies]
+libm.workspace = true
+n40c-onnx.workspace = true
+serde.workspace = true
+thiserror.workspace = true

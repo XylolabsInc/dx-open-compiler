@@ -4,3 +4,7 @@
 __pycache__/
 *.pyc
 /refs/
+/target
+**/*.n40
+**/*.onnx
+**/*.npy

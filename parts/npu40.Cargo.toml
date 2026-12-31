@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/n40c-container",
+    "crates/n40c-ext",
+    "crates/n40c-isa",
+    "crates/n40c-onnx",
+    "crates/n40c-ir",
+    "crates/n40c-quant",
+    "crates/n40c-calib",
+    "crates/n40c-target",
+    "crates/n40c-sim",
+    "crates/n40c-emit",
+    "crates/n40c",
+]
+
+[workspace.package]
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.98"
+license-file = "LICENSE"
+authors = ["Jiyong Youn (hletrd), Xylolabs Inc."]
+repository = "https://github.com/XylolabsInc/npu40-open-compiler"
+homepage = "https://github.com/XylolabsInc/npu40-open-compiler/blob/main/docs/README.md"
+
+[workspace.dependencies]
+n40c-container = { path = "crates/n40c-container" }
+n40c-ext = { path = "crates/n40c-ext" }
+n40c-isa = { path = "crates/n40c-isa" }
+n40c-onnx = { path = "crates/n40c-onnx" }
+n40c-ir = { path = "crates/n40c-ir" }
+n40c-quant = { path = "crates/n40c-quant" }
+n40c-calib = { path = "crates/n40c-calib" }
+n40c-target = { path = "crates/n40c-target" }
+n40c-sim = { path = "crates/n40c-sim" }
+n40c-emit = { path = "crates/n40c-emit" }
+
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+prost = "0.14"
+rayon = "1.12"
+clap = { version = "4.6", features = ["derive"] }
+crc32fast = "1.5"
+lz4_flex = "0.14"
+sha2 = "0.11"
+zstd = "0.14"
+libm = "0.2"
+
+[profile.release]
+debug = 1
+
+[profile.test]
+opt-level = 2

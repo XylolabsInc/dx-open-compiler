@@ -1,0 +1,19 @@
+[package]
+name = "n40c-calib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Float32 reference evaluator, NPY I/O, and activation/Hessian calibrator"
+
+[dependencies]
+n40c-ir.workspace = true
+n40c-quant.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+n40c-onnx.workspace = true

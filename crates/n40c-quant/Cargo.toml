@@ -1,0 +1,18 @@
+[package]
+name = "n40c-quant"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Per-channel INT8/INT4 quantizers (MinMax, MSE, SmoothQuant, GPTQ) and PCIe NPU card native packers"
+
+[dependencies]
+libm.workspace = true
+n40c-ir.workspace = true
+faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "linalg"] }
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
