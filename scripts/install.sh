@@ -11,7 +11,7 @@ else
     HERE=""
 fi
 
-REPO_SLUG="XylolabsInc/dx-open-compiler"
+REPO_SLUG="XylolabsInc/xylo-npu-compiler"
 ARCHIVE="dx-open-compiler-linux-$(uname -m).tar.gz"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
