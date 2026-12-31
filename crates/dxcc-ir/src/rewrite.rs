@@ -308,9 +308,13 @@ fn match_rotate_half(g: &Graph, c: usize) -> Option<(Vec<usize>, String, usize, 
     if s1.len() != 4 || s1[0] != 1 || s1[3] != 1 || s2.len() != 4 || s2[0] != 1 || s2[2] != 1 || s2[3] != 1 {
         return None;
     }
-    let (h, hd) = (s1[1] as usize, s1[2] as usize);
-    let ch = h * hd;
-    if hd % 2 != 0 || s2[1] as usize != ch {
+    // the head count may be left to -1; the other sizes must be given
+    let (Ok(hd), Ok(ch)) = (usize::try_from(s1[2]), usize::try_from(s2[1])) else { return None };
+    if hd == 0 || ch == 0 {
+        return None;
+    }
+    let h = if s1[1] == -1 { ch / hd } else { usize::try_from(s1[1]).ok()? };
+    if hd % 2 != 0 || h.checked_mul(hd) != Some(ch) {
         return None;
     }
     let half = (hd / 2) as i64;
@@ -378,5 +382,16 @@ mod tests {
         g.nodes.push(Node::new("cat", "Concat", &["neg", "sa"], &["cat"]).with("axis", Attr::Int(2)));
         g.nodes.push(Node::new("r2", "Reshape", &["cat", "s2"], &["y"]));
         g
+    }
+
+    #[test]
+    fn rotate_half_takes_an_inferred_head_count() {
+        // Valid ONNX Reshape with inferred -1 head dimension must not overflow/panic.
+        let mut g1 = rotate_half_graph(512, [1, -1, 64, 1], [1, 512, 1, 1], 32, 64);
+        assert!(RotateHalfToConv.run(&mut g1).is_ok());
+
+        // Degenerate Reshape with -1 and 0 must not match or loop over usize::MAX.
+        let mut g2 = rotate_half_graph(0, [1, -1, 0, 1], [1, 0, 1, 1], 0, 0);
+        assert!(!RotateHalfToConv.run(&mut g2).unwrap());
     }
 }
