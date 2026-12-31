@@ -449,7 +449,11 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
             p.res_bank = [2, 3 + rb + wb0];
         }
         let top = p.weight_bank1 + p.w_banks(p.chans[1]);
-        if insz > BANK_BYTES || p.out_bytes(0, int8_out) > BANK_BYTES || top > SRAM_BANKS || p.w_bytes(p.chans[0]) > SPLIT_TILE_WEIGHT_BYTES
+        if insz > BANK_BYTES
+            || p.out_bytes(0, int8_out) > BANK_BYTES
+            || (residual && p.res_bytes(0) > BANK_BYTES)
+            || top > SRAM_BANKS
+            || p.w_bytes(p.chans[0]) > SPLIT_TILE_WEIGHT_BYTES
         {
             return unsupported("a channel split whose buffers do not fit (output-channel tiles)");
         }
@@ -656,7 +660,17 @@ fn tiles(b: ConvPlan, residual: bool, int8_out: bool, by_size: bool) -> Result<V
         }
         let wbanks = |v: &[(usize, usize)]| v.iter().map(|&(_, c)| p.w_banks(c)).max().unwrap_or(0);
         let (wb0, wb1) = (wbanks(&pe0), if chan_split { wbanks(&pe1) } else { 0 });
-        let rb = if residual { [ob0, ob1] } else { [0, 0] };
+        let rmax = |v: &[(usize, usize)], pe: usize| {
+            let mut q = p.clone();
+            v.iter()
+                .map(|&(_, c)| {
+                    q.chans[pe] = c;
+                    q.res_bytes(pe)
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let rb = if residual { if p.gap { [banks(rmax(&pe0, 0)), banks(rmax(&pe1, 1))] } else { [ob0, ob1] } } else { [0, 0] };
         let ib = banks((0..2).map(|i| p.in_bytes(i)).max().unwrap());
         if ib > 2 || ob0 > 2 {
             return unsupported("output-channel tiles of an image larger than two banks");
@@ -1631,9 +1645,15 @@ pub fn unpack_conv_weights(p: &ConvPlan, blob: &[u8]) -> Result<Unpacked, Target
 
 pub fn compile_conv(spec: ConvSpec, d: &ConvData) -> Result<NpuGraph, TargetError> {
     let p = conv_plan(spec)?;
+    if p.compact() && p.ho * p.wo * 4 > BANK_UNITS as usize {
+        return unsupported(format!("compacting {}x{} output with {} channels exceeds one SRAM bank", p.ho, p.wo, p.spec.n));
+    }
     let mac = convolution(&p);
     if let Some(reason) = crate::m1a_check::unsupported_row_linear(&mac) {
         return unsupported(reason);
+    }
+    if input_passes(p.spec.c, p.spec.h, p.spec.w).len() > 1 {
+        return unsupported(format!("a {}x{}x{} input needs more than one conversion pass", p.spec.c, p.spec.h, p.spec.w));
     }
     let mut cmds = vec![input_convert(&p, d.inv, d.off), store_input(&p), mac, store_output(&p)];
     if p.compact() {
@@ -1844,5 +1864,116 @@ mod tests {
         assert!(conv_plan(ConvSpec { c: 3, n: 64, h: 8, w: 8, k: 5, s: 3, depthwise: false }).is_err());
         assert!(conv_plan(ConvSpec { c: 64, n: 24, h: 8, w: 8, k: 1, s: 1, depthwise: false }).is_err());
         assert!(conv_plan(ConvSpec { c: 64, n: 64, h: 56, w: 56, k: 3, s: 1, depthwise: false }).is_err());
+    }
+
+    #[test]
+    fn a_large_input_is_refused_or_converted_in_bounds() {
+        for (c, w) in [(64, 64), (256, 32)] {
+            let spec = ConvSpec { c, n: 64, h: 64, w, k: 3, s: 2, depthwise: false };
+            let q = vec![1i8; spec.n * spec.c * spec.k * spec.k];
+            let scale = vec![1.0f32; spec.n];
+            let bias = vec![0.0f32; spec.n];
+            let data = ConvData { q: &q, scale: &scale, bias: &bias, inv: 1.0, off: 0.0 };
+            let graph = match compile_conv(spec, &data) {
+                Ok(g) => g,
+                Err(TargetError::Unsupported { .. }) => continue,
+                Err(e) => panic!("{spec:?}: unexpected error {e}"),
+            };
+            let cmds = dxcc_command::decode(&graph.rmap).unwrap();
+            let size = |name: &str| graph.memory.iter().find(|m| m.name == name).unwrap().size as u64;
+            let regions = crate::m1a_check::Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
+            assert_eq!(crate::m1a_check::check(&cmds, &regions), Vec::<String>::new(), "{spec:?}");
+            let converts: Vec<&Command> = cmds.iter().filter(|cmd| cmd.get(0) == CLS_INPUT_CONVERT).collect();
+            assert!(!converts.is_empty(), "{spec:?}");
+            let limit = SRAM_BANKS as u32 * BANK_UNITS;
+            for cmd in converts {
+                let in_bank = cmd.get(120) & 0xFF;
+                let out_bank = (cmd.get(120) >> 16) & 0xFF;
+                let in_start = in_bank * BANK_UNITS;
+                let in_end = in_start + cmd.low(134);
+                let out_start = out_bank * BANK_UNITS;
+                let out_end = out_start + cmd.get(116);
+                assert!(in_end <= limit && out_end <= limit, "{spec:?}: input conversion exceeds SRAM");
+                assert!(
+                    in_end <= out_start || out_end <= in_start,
+                    "{spec:?}: input conversion SRAM overlaps ({in_start:#x}..{in_end:#x} vs {out_start:#x}..{out_end:#x})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compaction_scratch_stays_in_its_bank() {
+        let spec = ConvSpec { c: 16, n: 16, h: 32, w: 32, k: 1, s: 1, depthwise: false };
+        let q = vec![1i8; spec.n * spec.c * spec.k * spec.k];
+        let scale = vec![1.0f32; spec.n];
+        let bias = vec![0.0f32; spec.n];
+        let data = ConvData { q: &q, scale: &scale, bias: &bias, inv: 1.0, off: 0.0 };
+        let graph = match compile_conv(spec, &data) {
+            Ok(g) => g,
+            Err(TargetError::Unsupported { .. }) => return,
+            Err(e) => panic!("unexpected error {e}"),
+        };
+        let cmds = dxcc_command::decode(&graph.rmap).unwrap();
+        let size = |name: &str| graph.memory.iter().find(|m| m.name == name).unwrap().size as u64;
+        let regions = crate::m1a_check::Regions { weight: size("WEIGHT"), input: size("INPUT"), output: size("OUTPUT") };
+        assert_eq!(crate::m1a_check::check(&cmds, &regions), Vec::<String>::new());
+        let elems: Vec<&Command> = cmds.iter().filter(|cmd| cmd.get(0) == crate::m1a::CLS_ELEMENTWISE).collect();
+        assert!(!elems.is_empty());
+        let limit = SRAM_BANKS as u32 * BANK_UNITS;
+        for cmd in elems {
+            let in_bank = cmd.get(120) & 0xFF;
+            let out_bank = (cmd.get(120) >> 16) & 0xFF;
+            let in_units = if cmd.get(134) != 0 { cmd.low(134) } else { cmd.high(86) * cmd.low(86) };
+            let out_units = cmd.low(116);
+            assert!((1..=BANK_UNITS).contains(&out_units), "compact_copy output units {out_units} exceed bank");
+            let in_start = in_bank * BANK_UNITS;
+            let in_end = in_start + in_units;
+            let out_start = out_bank * BANK_UNITS;
+            let out_end = out_start + out_units;
+            assert!(in_end <= limit && out_end <= limit, "compact_copy exceeds SRAM");
+            assert!(
+                in_end <= out_start || out_end <= in_start,
+                "compact_copy SRAM overlaps ({in_start:#x}..{in_end:#x} vs {out_start:#x}..{out_end:#x})"
+            );
+        }
+    }
+
+    #[test]
+    fn residual_banks_hold_the_residual() {
+        for spec in [
+            ConvSpec { c: 64, n: 256, h: 32, w: 64, k: 1, s: 1, depthwise: false },
+            ConvSpec { c: 64, n: 2048, h: 32, w: 64, k: 3, s: 1, depthwise: false },
+        ] {
+            let steps = match conv_steps_gap(spec, true, true, true) {
+                Ok(s) => s,
+                Err(TargetError::Unsupported { .. }) => continue,
+                Err(e) => panic!("{spec:?}: unexpected error {e}"),
+            };
+            for p in &steps {
+                let mut spans = vec![
+                    ("in0", p.in_bank[0], banks(p.in_bytes(0))),
+                    ("out0", p.out_bank[0], banks(p.out_bytes(0, true))),
+                    ("res0", p.res_bank[0], banks(p.res_bytes(0))),
+                    ("w0", p.weight_bank, p.w_banks(p.chans[0])),
+                ];
+                if !p.single() {
+                    if !p.chan_split || p.spec.depthwise {
+                        spans.push(("in1", p.in_bank[1], banks(p.in_bytes(1))));
+                    }
+                    spans.push(("out1", p.out_bank[1], banks(p.out_bytes(1, true))));
+                    spans.push(("res1", p.res_bank[1], banks(p.res_bytes(1))));
+                    if p.chan_split || p.own_weights {
+                        spans.push(("w1", p.weight_bank1, p.w_banks(p.chans[1])));
+                    }
+                }
+                for (i, &(na, a0, al)) in spans.iter().enumerate() {
+                    assert!(a0 + al <= SRAM_BANKS, "{spec:?}: {na} banks {a0}..{} exceed {SRAM_BANKS}", a0 + al);
+                    for &(nb, b0, bl) in &spans[i + 1..] {
+                        assert!(a0 + al <= b0 || b0 + bl <= a0, "{spec:?}: {na} ({a0}..{}) overlaps {nb} ({b0}..{})", a0 + al, b0 + bl);
+                    }
+                }
+            }
+        }
     }
 }
