@@ -150,6 +150,10 @@ impl Plan {
     /// layout, so `plan` itself accepts it.
     fn check_supported(&self) -> Result<(), TargetError> {
         let (k, n, last) = (self.k, self.n, self.tiles() - 1);
+        if !(self.nq() * self.kw).is_multiple_of(UNIT) {
+            // a fetch moves whole 64-byte units; a partial group of this size would lose its last rows
+            return unsupported(format!("K={k}, N={n}: the partial output group is not a whole number of {UNIT}-byte units"));
+        }
         if n > LANES && self.partial() > 0 && self.pe1[last] == 0 {
             // the partial group is fetched on PE1 in the last tile
             return unsupported(format!("K={k}, N={n}: the last tile has no outputs for PE1, where a partial group belongs"));
@@ -1255,5 +1259,40 @@ mod tests {
         assert_eq!(blob.len(), 8 * 128 + 128 * 128);
         let (q2, s2, b2) = unpack_weights(&p, &blob).unwrap();
         assert_eq!((q2, s2, b2), (q, s, b));
+    }
+
+    #[test]
+    fn partial_weight_groups_are_fetched_whole() {
+        for (k, n) in [(10, 16), (10, 80)] {
+            let spec = LinearSpec { k, n, flat_input: false };
+            let data = LinearData { q: &vec![1; k * n], scale: &vec![1.0; n], bias: &vec![0.0; n], inv: 1.0, off: 0.0 };
+            let ng = match M1a.compile_linear(spec, &data) {
+                Ok(ng) => ng,
+                Err(TargetError::Unsupported { .. }) => continue,
+                Err(e) => panic!("K={k}, N={n}: unexpected error: {e}"),
+            };
+            let cmds = decode(&ng.rmap).unwrap();
+            let linear_cmds: Vec<_> = cmds.iter().filter(|c| c.get(0) == CLS_LINEAR).collect();
+            assert!(!linear_cmds.is_empty(), "K={k}, N={n}: expected a linear command");
+            for c in linear_cmds {
+                for (ctrl_w, fetch_w, len_w, src_w, n_w, k_w) in [(125, 130, 131, 132, 94, 99), (210, 215, 216, 217, 179, 184)] {
+                    if c.get(fetch_w) == 0 {
+                        continue;
+                    }
+                    let partial = ((c.get(ctrl_w) >> 11) & 7) as usize * 16;
+                    let pe_outputs = c.low(n_w) as usize;
+                    let rows = c.high(k_w) as usize;
+                    let fetched_bytes = c.high(len_w) as usize * UNIT;
+                    let expected_lanes = if partial == 0 { pe_outputs } else { pe_outputs - LANES + partial };
+                    assert_eq!(
+                        fetched_bytes,
+                        rows * expected_lanes,
+                        "K={k}, N={n}: fetched {fetched_bytes} bytes for {rows}x{expected_lanes} weight group"
+                    );
+                    let src_bytes = c.get(src_w) as usize * UNIT;
+                    assert!(src_bytes + fetched_bytes <= ng.weight.len(), "K={k}, N={n}: fetch exceeds weight section");
+                }
+            }
+        }
     }
 }
