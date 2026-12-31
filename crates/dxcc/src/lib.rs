@@ -283,7 +283,11 @@ fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool, allow_pub
 
 impl DecodedLinear {
     /// Host model of the device for one input vector.
+    ///
+    /// # Panics
+    /// If `x` does not have the K values of the layer.
     pub fn simulate(&self, x: &[f32]) -> Vec<f32> {
+        assert_eq!(x.len(), self.spec.k, "simulate takes one input vector of K values");
         let iq = InputQuant::from_constants(self.inv, self.off);
         let qx: Vec<i8> = x.iter().map(|&v| iq.quantize(v)).collect();
         linear_int8(&qx, &self.q, self.spec.n, &self.scale, &self.bias)
@@ -809,5 +813,16 @@ mod tests {
             assert!(decode_linear(&M1a, &bad).is_err(), "decode_linear accepted {bad_shape}");
             assert!(decode_linear_rows(&M1a, &bad).is_err(), "decode_linear_rows accepted {bad_shape}");
         }
+    }
+
+    #[test]
+    fn simulate_refuses_a_short_input() {
+        let spec = LinearSpec { k: 64, n: 64, flat_input: true };
+        let data = LinearData { q: &[1; 64 * 64], scale: &[0.5; 64], bias: &[0.0; 64], inv: 16.0, off: 0.0 };
+        let graph = M1a.compile_linear(spec, &data).unwrap();
+        let lin = decode_linear(&M1a, &container(&graph, 64, 64, 1, true)).unwrap();
+
+        let short = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lin.simulate(&[1.0; 32])));
+        assert!(short.is_err(), "simulate must reject input shorter than spec.k (32 != 64) instead of misaligning weight rows");
     }
 }
