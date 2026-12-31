@@ -454,6 +454,7 @@ fn conv_plan_rows(spec: ConvSpec, residual: bool, int8_out: bool, gap: bool, all
             || (residual && p.res_bytes(0) > BANK_BYTES)
             || top > SRAM_BANKS
             || p.w_bytes(p.chans[0]) > SPLIT_TILE_WEIGHT_BYTES
+            || mixed_partial(&p, p.chans[1])
         {
             return unsupported("a channel split whose buffers do not fit (output-channel tiles)");
         }
@@ -634,6 +635,9 @@ fn tiles(b: ConvPlan, residual: bool, int8_out: bool, by_size: bool) -> Result<V
         let pe0 = split(0);
         let pe1 = if chan_split { split(1) } else { pe0.clone() };
         if pe0.len() != t || pe1.len() != t {
+            continue;
+        }
+        if pe0.iter().chain(&pe1).any(|&(_, c)| mixed_partial(&p, c)) {
             continue;
         }
         if by_size && pe0.iter().chain(&pe1).any(|&(_, c)| c < 2 * LANES) {
@@ -1105,6 +1109,12 @@ fn fetched(p: &ConvPlan, ch: usize) -> usize {
 /// The partial 64-channel group of a dense layer (its lanes in the weight section), or 0.
 fn partial(p: &ConvPlan) -> usize {
     if p.spec.depthwise { 0 } else { fetched(p, p.n16() % LANES) }
+}
+
+/// Whether fetching `ch` channels would combine full 64-lane groups with a partial last group.
+fn mixed_partial(p: &ConvPlan, ch: usize) -> bool {
+    let lanes = fetched(p, ch);
+    lanes > LANES && !lanes.is_multiple_of(LANES)
 }
 
 /// Scale and bias loads of one scale memory (words `at`..`at + 5`).
@@ -1971,6 +1981,44 @@ mod tests {
                     assert!(a0 + al <= SRAM_BANKS, "{spec:?}: {na} banks {a0}..{} exceed {SRAM_BANKS}", a0 + al);
                     for &(nb, b0, bl) in &spans[i + 1..] {
                         assert!(a0 + al <= b0 || b0 + bl <= a0, "{spec:?}: {na} ({a0}..{}) overlaps {nb} ({b0}..{})", a0 + al, b0 + bl);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channel_split_fetches_partial_weight_groups_alone() {
+        let single = ConvSpec { c: 64, n: 208, h: 3, w: 4, k: 1, s: 1, depthwise: false };
+        assert!(matches!(conv_plan_with(single, false, true), Err(TargetError::Unsupported { .. })));
+
+        for (spec, expected_tiles) in [
+            (single, 2),
+            (ConvSpec { c: 256, n: 464, h: 7, w: 7, k: 3, s: 1, depthwise: false }, 3),
+        ] {
+            let steps = conv_steps(spec, false, true).unwrap();
+            assert_eq!(steps.len(), expected_tiles, "{spec:?}");
+            for p in &steps {
+                let io = ConvIo { int8_out: true, ..ConvIo::single(p) };
+                let cmd = conv_command(p, &io, None);
+                for (desc_w, len_w, ctrl_w) in [(130, 131, 125), (215, 216, 210)] {
+                    if cmd.get(desc_w) != 0 {
+                        let ctrl = cmd.get(ctrl_w);
+                        assert_eq!(ctrl & !0x18fd, 0, "{spec:?}: invalid bits in word {ctrl_w} ({ctrl:#x})");
+                        let part_lanes = ((ctrl >> 11) & 3) as usize * 16;
+                        let fetched_bytes = cmd.high(len_w) as usize * 64;
+                        if part_lanes != 0 {
+                            assert_eq!(
+                                fetched_bytes,
+                                p.k_bytes() * part_lanes,
+                                "{spec:?}: word {ctrl_w} partial {part_lanes} lanes disagrees with {fetched_bytes} fetched bytes"
+                            );
+                        } else {
+                            assert!(
+                                fetched_bytes.is_multiple_of(p.k_bytes() * LANES),
+                                "{spec:?}: full fetch of {fetched_bytes} bytes is not whole 64-lane groups"
+                            );
+                        }
                     }
                 }
             }
