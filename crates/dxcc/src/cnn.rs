@@ -212,6 +212,8 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
         bail!("input {} of shape {:?}: one NCHW image expected", input.name, input.shape);
     }
     let users = |v: &str| g.users(v);
+    // a value the cut names stays a value: nothing that follows it is fused into its producer
+    let at_cut = |v: &str| cut.outputs.iter().chain(&cut.host_in).any(|c| c == v);
     let single_user = |v: &str| -> Option<usize> {
         let u = users(v);
         if u.len() == 1 && !g.is_output(v) { Some(u[0]) } else { None }
@@ -249,6 +251,9 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
     // an activation that follows value v (single user), and the value after it
     let act_after = |v: &str, done: &mut Vec<bool>| -> Result<(Act, String)> {
         let Some(i) = single_user(v) else { return Ok((Act::None, v.to_string())) };
+        if done[i] || at_cut(v) {
+            return Ok((Act::None, v.to_string()));
+        }
         let n = &g.nodes[i];
         let a = match n.op_type.as_str() {
             "Relu" => Some(Act::Relu),
@@ -396,10 +401,16 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 // SiLU pattern: Sigmoid and Mul both reading the conv output
                 if act == Act::None {
                     let u = users(&pre);
-                    if u.len() == 2 && !g.is_output(&pre) {
+                    if u.len() == 2 && !g.is_output(&pre) && !at_cut(&pre) && !done[u[0]] && !done[u[1]] {
                         let (a, b2) = (&g.nodes[u[0]], &g.nodes[u[1]]);
                         let (sig, mul, si, mi) = if a.is("Sigmoid") { (a, b2, u[0], u[1]) } else { (b2, a, u[1], u[0]) };
-                        if sig.is("Sigmoid") && mul.is("Mul") && mul.inputs.contains(&sig.outputs[0]) && mul.inputs.contains(&pre) {
+                        if sig.is("Sigmoid")
+                            && mul.is("Mul")
+                            && single_user(&sig.outputs[0]) == Some(mi)
+                            && !at_cut(&sig.outputs[0])
+                            && mul.inputs.contains(&sig.outputs[0])
+                            && mul.inputs.contains(&pre)
+                        {
                             done[si] = true;
                             done[mi] = true;
                             act = Act::Silu;
@@ -457,6 +468,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     && let Some(si) = single_user(&v)
                     && g.nodes[si].is("Split")
                     && !done[si]
+                    && !at_cut(&v)
                     && g.nodes[si].int("axis").unwrap_or(0) == 1
                 {
                     let sn = &g.nodes[si];
@@ -600,6 +612,8 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let mut gap = None;
                 if let Some(gi) = single_user(&v)
                     && g.nodes[gi].is("GlobalAveragePool")
+                    && !done[gi]
+                    && !at_cut(&v)
                 {
                     done[gi] = true;
                     let go = g.nodes[gi].outputs[0].clone();
@@ -2322,4 +2336,85 @@ mod gelu_tests {
 mod lowering_tests {
     use super::*;
     use dxcc_ir::{Node, Tensor, Value};
+
+    #[test]
+    fn cut_values_are_not_fused_away() {
+        fn base_conv(extra_nodes: Vec<Node>, outputs: Vec<Value>) -> Graph {
+            let mut g = Graph { inputs: vec![Value { name: "x".into(), shape: vec![1, 1, 8, 8] }], outputs, ..Graph::default() };
+            g.consts.insert("w".into(), Tensor::f32(vec![64, 1, 3, 3], vec![0.1; 64 * 9]));
+            g.nodes.push(
+                Node::new("conv", "Conv", &["x", "w"], &["c"]).with("strides", Attr::Ints(vec![2, 2])).with("pads", Attr::Ints(vec![1; 4])),
+            );
+            g.nodes.extend(extra_nodes);
+            g
+        }
+        let cut_c = Cut { outputs: vec!["c".into()], ..Cut::default() };
+
+        // Cut at Conv output before Relu must not fuse excluded Relu.
+        let g_relu = base_conv(vec![Node::new("relu", "Relu", &["c"], &["y"])], vec![Value { name: "y".into(), shape: vec![1, 64, 4, 4] }]);
+        let (_, _, ls) = layers(&g_relu, &cut_c).unwrap();
+        match &ls[..] {
+            [Layer::Conv(c)] => {
+                assert_eq!(c.act, Act::None);
+                assert_eq!(c.out.as_str(), "c");
+            }
+            _ => panic!("expected one Conv layer for cut before Relu"),
+        }
+
+        // Cut at Conv output before GlobalAveragePool must not fuse excluded GAP.
+        let g_gap = base_conv(
+            vec![Node::new("gap", "GlobalAveragePool", &["c"], &["y"])],
+            vec![Value { name: "y".into(), shape: vec![1, 64, 1, 1] }],
+        );
+        let (_, _, ls) = layers(&g_gap, &cut_c).unwrap();
+        match &ls[..] {
+            [Layer::Conv(c)] => {
+                assert_eq!(c.gap, None);
+                assert_eq!(c.out.as_str(), "c");
+            }
+            _ => panic!("expected one Conv layer for cut before GlobalAveragePool"),
+        }
+
+        // Cut at Conv output before Sigmoid + Mul (SiLU) must not fuse excluded SiLU.
+        let g_silu_cut = base_conv(
+            vec![Node::new("sig", "Sigmoid", &["c"], &["s"]), Node::new("mul", "Mul", &["c", "s"], &["y"])],
+            vec![Value { name: "y".into(), shape: vec![1, 64, 4, 4] }],
+        );
+        let (_, _, ls) = layers(&g_silu_cut, &cut_c).unwrap();
+        match &ls[..] {
+            [Layer::Conv(c)] => {
+                assert_eq!(c.act, Act::None);
+                assert_eq!(c.out.as_str(), "c");
+            }
+            _ => panic!("expected one Conv layer for cut before SiLU"),
+        }
+
+        // Sigmoid whose output is also a graph output must not be swallowed into SiLU.
+        let g_silu_extra = base_conv(
+            vec![Node::new("sig", "Sigmoid", &["c"], &["s"]), Node::new("mul", "Mul", &["c", "s"], &["y"])],
+            vec![Value { name: "y".into(), shape: vec![1, 64, 4, 4] }, Value { name: "s".into(), shape: vec![1, 64, 4, 4] }],
+        );
+        if let Ok((_, _, ls)) = layers(&g_silu_extra, &Cut::default()) {
+            assert!(
+                !matches!(&ls[..], [Layer::Conv(c)] if c.act == Act::Silu),
+                "Sigmoid with an extra output consumer must not be swallowed into SiLU"
+            );
+        }
+
+        // Conv -> Split with Conv output in cut.host_in must not absorb Split.
+        let g_split = base_conv(
+            vec![Node::new("split", "Split", &["c"], &["p0", "p1"]).with("axis", Attr::Int(1)).with("split", Attr::Ints(vec![32, 32]))],
+            vec![Value { name: "p0".into(), shape: vec![1, 32, 4, 4] }, Value { name: "p1".into(), shape: vec![1, 32, 4, 4] }],
+        );
+        let cut_host = Cut { host_in: vec!["c".into()], ..Cut::default() };
+        let (_, _, ls) = layers(&g_split, &cut_host).unwrap();
+        match &ls[..] {
+            [Layer::Conv(c), Layer::Split { x, outs }] => {
+                assert_eq!(c.out.as_str(), "c");
+                assert_eq!(x.as_str(), "c");
+                assert_eq!(outs.len(), 2);
+            }
+            _ => panic!("expected separate Conv and Split layers when c is in cut.host_in"),
+        }
+    }
 }
