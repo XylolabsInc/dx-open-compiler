@@ -607,6 +607,11 @@ pub fn quantize_group_with(
     {
         return Err(QuantError::Shape { got: imp.len(), want: w.cols });
     }
+    if let Some(imp) = &opts.importance
+        && !imp.iter().any(|&v| v > 0.0)
+    {
+        return Err(QuantError::Invalid("the importance vector has no positive value".into()));
+    }
     let grid = Grid::bits(opts.bits)?;
     let mut ph = Phases::new();
     let (alpha, clip, sm) = match method {
@@ -689,6 +694,12 @@ pub fn quantize_group_with(
                 *v *= r[i] * r[j];
             }
         });
+        // a channel the calibration never drove has an empty Hessian row: its diagonal is the importance alone
+        for (i, &di) in d.iter().enumerate() {
+            if h[i * k + i] <= 0.0 {
+                h[i * k + i] = di as f64;
+            }
+        }
         hdiag = (0..k).map(|i| h[i * k + i] as f32).collect();
     }
     let s = mse_scale_grid(&wp, &hdiag, &grid);
@@ -727,4 +738,41 @@ pub fn quantize_group_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_statistics_do_not_wipe_weights() {
+        let w = Matrix::new(4, 4, vec![1.0, 0.5, -0.3, 0.8, -0.7, 1.0, 0.4, -0.2, 0.6, -0.9, 1.0, 0.3, -0.5, 0.2, -0.8, 1.0]);
+        let x_live = Matrix::new(
+            8,
+            4,
+            vec![
+                0.8, 1.0, 0.2, -0.5, -0.5, -0.8, 1.0, 0.3, 0.3, 0.4, -0.7, 1.0, -0.9, 0.9, 0.6, 0.1, 0.6, -0.3, -0.9, 0.7, -0.2, 0.5, 0.1,
+                -0.9, 0.7, -1.0, 0.4, 0.6, -0.4, 0.2, -0.5, -0.4,
+            ],
+        );
+
+        // Case A: all-zero importance vector must either return Err(QuantError::Invalid)
+        // or preserve nonzero weights instead of wiping q to all zeros.
+        let opts_zero = GroupOptions { bits: 8, importance: Some(vec![0.0; 4]) };
+        match quantize_group_with(&x_live, &w, Method::Gptq, INV_UNIT, OFF_UNIT, &opts_zero) {
+            Err(QuantError::Invalid(_)) => {}
+            Ok(res) => assert!(res.q.iter().any(|&v| v != 0), "all-zero importance silently wiped all quantized weights to zero"),
+            Err(e) => panic!("unexpected error for all-zero importance: {e:?}"),
+        }
+
+        // Case B: dead calibration channel (column 0 all zero on a zero-exact input grid)
+        // with strictly positive importance must not wipe column 0 of q to all zeros.
+        let x_dead = Matrix::new(
+            8,
+            4,
+            vec![
+                0.0, 1.0, 0.2, -0.5, 0.0, -0.8, 1.0, 0.3, 0.0, 0.4, -0.7, 1.0, 0.0, 0.9, 0.6, 0.1, 0.0, -0.3, -0.9, 0.7, 0.0, 0.5, 0.1,
+                -0.9, 0.0, -1.0, 0.4, 0.6, 0.0, 0.2, -0.5, -0.4,
+            ],
+        );
+        let opts_pos = GroupOptions { bits: 8, importance: Some(vec![1.0; 4]) };
+        let res = quantize_group_with(&x_dead, &w, Method::Gptq, 127.0, 0.0, &opts_pos).unwrap();
+        let col0_nonzero = (0..w.rows).any(|r| res.q[r * w.cols] != 0);
+        assert!(col0_nonzero, "positive importance on dead calibration channel 0 still wiped column 0 to zeros");
+    }
 }
