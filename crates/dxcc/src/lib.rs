@@ -35,8 +35,14 @@ pub struct DecodedLinear {
     pub output_shape: Vec<usize>,
 }
 
-fn shape(v: &serde_json::Value) -> Vec<usize> {
-    v["shape"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default()
+/// The dimensions of a tensor entry of rmap_info; every one must be a size.
+fn shape(v: &serde_json::Value) -> Result<Vec<usize>> {
+    v["shape"]
+        .as_array()
+        .context("expected a tensor shape")?
+        .iter()
+        .map(|dim| dim.as_u64().and_then(|n| usize::try_from(n).ok()).context("invalid tensor dimension"))
+        .collect()
 }
 
 pub fn decode_linear(target: &dyn Target, d: &Dxnn) -> Result<DecodedLinear> {
@@ -191,18 +197,7 @@ fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool, allow_pub
     let g = graphs.keys().next().unwrap().clone();
     let info = d.section_json(&["compiled_data", npu, &g, "rmap_info"]).context("rmap_info")?;
     let (inp, out) = (&info["inputs"][0], &info["outputs"][0]);
-    let tensor_shape = |tensor: &Value| -> Result<Vec<usize>> {
-        if !allow_rows {
-            return Ok(shape(tensor));
-        }
-        tensor["shape"]
-            .as_array()
-            .context("expected a tensor shape")?
-            .iter()
-            .map(|dim| dim.as_u64().and_then(|n| usize::try_from(n).ok()).context("invalid tensor dimension"))
-            .collect()
-    };
-    let (ishape, oshape) = (tensor_shape(inp)?, tensor_shape(out)?);
+    let (ishape, oshape) = (shape(inp)?, shape(out)?);
     let (k, n, rows) = if allow_rows {
         for kind in ["inputs", "outputs"] {
             ensure!(info[kind].as_array().is_some_and(|tensors| tensors.len() == 1), "expected one tensor in {kind}");
@@ -213,7 +208,8 @@ fn decode_linear_impl(target: &dyn Target, d: &Dxnn, allow_rows: bool, allow_pub
             _ => bail!("expected matching serial or row-batched linear shapes, got {ishape:?} -> {oshape:?}"),
         }
     } else {
-        (ishape.iter().product(), oshape.iter().product(), 1)
+        let size = |shape: &[usize]| shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).context("tensor shape overflows");
+        (size(&ishape)?, size(&oshape)?, 1)
     };
     ensure!(rows > 0 && k > 0 && n > 0, "empty linear shape");
     let spec = LinearSpec { k, n, flat_input: ishape.len() == 2 };
@@ -795,6 +791,23 @@ mod tests {
             c.set(word, c.get(word) ^ mask);
             bad.set_section(RMAP, Kind::Bytes, dxcc_command::encode(&mut commands, true));
             assert!(decode_linear_rows(&M1a, &bad).is_err(), "word {word}, mask {mask:#x}");
+        }
+    }
+
+    #[test]
+    fn bad_tensor_shapes_are_errors() {
+        let spec = LinearSpec { k: 64, n: 64, flat_input: true };
+        let data = LinearData { q: &[1; 64 * 64], scale: &[0.5; 64], bias: &[2.0; 64], inv: 16.0, off: 2.0 };
+        let graph = M1a.compile_linear(spec, &data).unwrap();
+        let base = container(&graph, 64, 64, 1, true);
+
+        for bad_shape in [json!([64u64, 288_230_376_151_711_745u64]), json!([1u64, u64::MAX]), json!([1, "bad", 64])] {
+            let mut bad = base.clone();
+            let mut info = bad.section_json(INFO).unwrap();
+            info["inputs"][0]["shape"] = bad_shape.clone();
+            bad.set_section(INFO, Kind::Str, serde_json::to_vec(&info).unwrap());
+            assert!(decode_linear(&M1a, &bad).is_err(), "decode_linear accepted {bad_shape}");
+            assert!(decode_linear_rows(&M1a, &bad).is_err(), "decode_linear_rows accepted {bad_shape}");
         }
     }
 }

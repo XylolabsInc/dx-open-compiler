@@ -344,6 +344,10 @@ fn plan_inner(spec: LinearSpec, schedule: Schedule) -> Result<Plan, TargetError>
     if k == 0 || n == 0 {
         return Err(TargetError::Invalid("empty layer".into()));
     }
+    // far above anything the DRAM holds; it keeps the size arithmetic below in range
+    if k > 1 << 24 || n > 1 << 24 {
+        return Err(TargetError::Invalid(format!("layer {k} x {n} is too large")));
+    }
     let kc = ceil_div(k, LANES);
     let kq = if k < LANES { k } else { kc * LANES };
     // Narrow inputs are not padded to 64 rows; the narrowest we compiled (K = 8) became 9 rows.
