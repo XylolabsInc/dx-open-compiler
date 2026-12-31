@@ -293,6 +293,10 @@ pub fn decompress_bytes(stored: &[u8], codec: Compression, uncompressed_size: us
             Ok(stored.to_vec())
         }
         Compression::Lz4 => {
+            // An LZ4 block expands at most 255 times; a larger declared size is not allocated.
+            if uncompressed_size > stored.len().saturating_mul(255) {
+                return Err(Error::Compression(format!("lz4 size {uncompressed_size} is impossible for {} B", stored.len())));
+            }
             let out =
                 lz4_flex::block::decompress(stored, uncompressed_size).map_err(|e| Error::Compression(format!("lz4 decompress: {e}")))?;
             if out.len() != uncompressed_size {
@@ -301,7 +305,13 @@ pub fn decompress_bytes(stored: &[u8], codec: Compression, uncompressed_size: us
             Ok(out)
         }
         Compression::Zstd => {
-            let out = zstd::stream::decode_all(stored).map_err(|e| Error::Compression(format!("zstd decompress: {e}")))?;
+            // Stop one byte past the declared size.
+            let mut out = Vec::new();
+            zstd::stream::Decoder::new(stored)
+                .and_then(|d| {
+                    std::io::Read::read_to_end(&mut std::io::Read::take(d, (uncompressed_size as u64).saturating_add(1)), &mut out)
+                })
+                .map_err(|e| Error::Compression(format!("zstd decompress: {e}")))?;
             if out.len() != uncompressed_size {
                 return Err(Error::Compression(format!("zstd size mismatch: {} vs {uncompressed_size}", out.len())));
             }

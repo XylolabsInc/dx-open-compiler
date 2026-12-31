@@ -615,6 +615,18 @@ fn minimal_graph_desc(name: &str, weight_bytes: u32, weight_refs: Vec<WeightSlic
 }
 
 #[test]
+fn decompression_stops_at_the_declared_size() {
+    let lz4_res = dxcc_pack::format::decompress_bytes(&[0x00], Compression::Lz4, usize::MAX);
+    assert!(lz4_res.is_err(), "expected Err on untrusted LZ4 uncompressed_size=usize::MAX, got {lz4_res:?}");
+
+    let zeros = vec![0u8; 1 << 20];
+    let (codec, zstd_payload) = dxcc_pack::format::compress_bytes(&zeros, Compression::Zstd).unwrap();
+    assert_eq!(codec, Compression::Zstd);
+    let zstd_res = dxcc_pack::format::decompress_bytes(&zstd_payload, Compression::Zstd, 16);
+    assert!(zstd_res.is_err(), "expected Err when zstd output exceeds declared uncompressed_size, got {zstd_res:?}");
+}
+
+#[test]
 fn weight_slices_come_from_their_own_pools() {
     let pool0 = vec![0xAAu8; 64];
     let pool1 = vec![0xBBu8; 64];
