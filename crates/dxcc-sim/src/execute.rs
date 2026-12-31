@@ -991,7 +991,8 @@ impl<'a> Machine<'a> {
                     };
                     (slot.scale, b, slot.layer)
                 });
-                let padded_depthwise = pe.filter_channels == 1 && channel >= pe.channels;
+                // one filter channel for one input channel is a dense layer
+                let padded_depthwise = pe.filter_channels != pe.channels && channel >= pe.channels;
                 let weighted = l < *lanes && weights.chunks_exact(*lanes).any(|row| row[l] != 0);
                 // A full weight group can also be padded with zeros. Then this layer loaded no scale for the lane.
                 let past = l >= *lanes || (!weighted && loaded.is_some_and(|(_, _, layer)| layer != op.layer));
@@ -3603,5 +3604,52 @@ mod tests {
         m.tiles.insert(TILE, &partial);
         d.pes[0].weights += UNIT;
         assert!(matches!(m.tile_groups(&d, &d.pes[0]), Err(Error::Command { word: 131, .. })));
+    }
+
+    #[test]
+    fn one_input_channel_keeps_all_lanes_of_a_dense_layer() {
+        let mut conv = command(&[
+            (0, 0x808),
+            (1, 0x2000_0000),
+            (13, 0x1_0288),
+            (14, 127),
+            (15, 0xffff_ff80),
+            (83, 64),
+            (92, 0x8101_0100),
+            (93, 0x0400_0000),
+            (94, 0x40_0040),
+            (95, 0x1_0001),
+            (96, 1),
+            (97, 0x1_0001),
+            (98, 0x1_0040),
+            (99, 0x1_0840),
+            (101, 0x21),
+            (102, 0x41_0000),
+            (113, 0x2000_0000),
+            (116, 1),
+            (118, 0x1e00),
+            (119, 0x4000_0001),
+            (120, 0x3f01_0200),
+            (125, 0x41),
+            (130, 0x4001),
+            (131, 0x1_0001),
+            (133, BASE + 0x1000),
+            (177, 0x8001_0000),
+            (179, 0x40_0000),
+            (187, 0x41_0000),
+        ]);
+        let step = decoded(&mut conv).unwrap();
+        let weights = [2u8; UNIT];
+        let mut m = machine();
+        m.weights = &weights;
+        m.write_sram(0, &[3u8; UNIT], Kind::I8);
+        for (ch, slot) in m.prefix[0][..LANES].iter_mut().enumerate() {
+            *slot = Some(Coefficient::loaded(1.0, ch as f32, 0));
+        }
+        m.run(&step).unwrap();
+        let (out, lanes) = m.sram_lanes(OUT, UNIT, Kind::I8, 120).unwrap();
+        assert_eq!(lanes, [KNOWN]);
+        let expected: Vec<u8> = (0..LANES).map(|ch| (6 + ch) as u8).collect();
+        assert_eq!(out, expected.as_slice());
     }
 }
