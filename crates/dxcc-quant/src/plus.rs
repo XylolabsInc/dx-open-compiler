@@ -723,3 +723,8 @@ pub fn quantize_group_with(
     ph.mark("bias");
     Ok(GroupResult { q: q.iter().map(|&v| v as i8).collect(), s_w: s, bias, in_scale, clip: clip as f32, alpha: alpha as f32 })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+}

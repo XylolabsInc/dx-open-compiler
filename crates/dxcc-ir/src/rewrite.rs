@@ -355,3 +355,28 @@ impl Pass for RotateHalfToConv {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Value;
+
+    fn rotate_half_graph(ch: usize, s1: [i64; 4], s2: [i64; 4], half: i64, hd: i64) -> Graph {
+        let mut g = Graph::default();
+        g.inputs.push(Value { name: "x".into(), shape: vec![1, ch, 1, 1] });
+        g.outputs.push(Value { name: "y".into(), shape: vec![1, ch, 1, 1] });
+        g.consts.insert("s1".into(), Tensor::i64(vec![4], s1.to_vec()));
+        g.consts.insert("s2".into(), Tensor::i64(vec![4], s2.to_vec()));
+        g.consts.insert("zero".into(), Tensor::i64(vec![1], vec![0]));
+        g.consts.insert("half".into(), Tensor::i64(vec![1], vec![half]));
+        g.consts.insert("hd".into(), Tensor::i64(vec![1], vec![hd]));
+        g.consts.insert("ax".into(), Tensor::i64(vec![1], vec![2]));
+        g.nodes.push(Node::new("r1", "Reshape", &["x", "s1"], &["r1"]));
+        g.nodes.push(Node::new("sa", "Slice", &["r1", "zero", "half", "ax"], &["sa"]));
+        g.nodes.push(Node::new("sb", "Slice", &["r1", "half", "hd", "ax"], &["sb"]));
+        g.nodes.push(Node::new("neg", "Neg", &["sb"], &["neg"]));
+        g.nodes.push(Node::new("cat", "Concat", &["neg", "sa"], &["cat"]).with("axis", Attr::Int(2)));
+        g.nodes.push(Node::new("r2", "Reshape", &["cat", "s2"], &["y"]));
+        g
+    }
+}

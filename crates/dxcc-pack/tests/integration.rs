@@ -523,3 +523,93 @@ fn quant_provenance_fields_are_optional_and_checked() {
         assert!(validate_xylo_ext(&bad).is_err(), "{sha} {fmt}");
     }
 }
+
+fn pack_custom_archive(manifest: &DxPackManifest, sections: &[(SectionKind, Vec<u8>)]) -> Vec<u8> {
+    let manifest_bytes = serde_json::to_vec(manifest).unwrap();
+    let manifest_crc32 = crc32fast::hash(&manifest_bytes);
+
+    let toc_count = sections.len() as u32;
+    let toc_offset = HEADER_SIZE as u64;
+    let toc_bytes_len = (toc_count as u64) * (TOC_ENTRY_SIZE as u64);
+    let manifest_offset = dxcc_pack::format::align_up(toc_offset + toc_bytes_len, PAGE_ALIGN);
+    let payload_offset = dxcc_pack::format::align_up(manifest_offset + manifest_bytes.len() as u64, PAGE_ALIGN);
+
+    let mut cursor = payload_offset;
+    let mut toc_entries = Vec::with_capacity(sections.len());
+    for (idx, (kind, data)) in sections.iter().enumerate() {
+        cursor = dxcc_pack::format::align_up(cursor, PAGE_ALIGN);
+        let crc = crc32fast::hash(data);
+        toc_entries.push(TocEntry {
+            section_id: idx as u32,
+            kind: *kind,
+            compression: Compression::None,
+            flags: TOC_FLAG_PAGE_ALIGNED,
+            file_offset: cursor,
+            stored_size: data.len() as u64,
+            uncompressed_size: data.len() as u64,
+            stored_crc32: crc,
+            uncompressed_crc32: crc,
+            sha256: sha256_bytes(data),
+        });
+        cursor += data.len() as u64;
+    }
+    let total_size = cursor;
+
+    let mut toc_raw = Vec::with_capacity(toc_bytes_len as usize);
+    for entry in &toc_entries {
+        toc_raw.extend_from_slice(&entry.encode());
+    }
+    let toc_crc32 = crc32fast::hash(&toc_raw);
+
+    let mut flags = FLAG_HAS_SHA256;
+    if !manifest.weight_pools.is_empty() {
+        flags |= FLAG_HAS_SHARED_WEIGHT_POOL;
+    }
+
+    let header = DxPackHeader {
+        version: DXPK_VERSION,
+        flags,
+        manifest_offset,
+        manifest_size: manifest_bytes.len() as u64,
+        manifest_crc32,
+        toc_count,
+        toc_offset,
+        payload_offset,
+        total_size,
+        header_crc32: 0,
+        toc_crc32,
+    };
+
+    let mut out = Vec::with_capacity(total_size as usize);
+    out.extend_from_slice(&header.encode());
+    out.extend_from_slice(&toc_raw);
+    out.resize(manifest_offset as usize, 0);
+    out.extend_from_slice(&manifest_bytes);
+    for (entry, (_, data)) in toc_entries.iter().zip(sections.iter()) {
+        out.resize(entry.file_offset as usize, 0);
+        out.extend_from_slice(data);
+    }
+    out.resize(total_size as usize, 0);
+    out
+}
+
+fn minimal_graph_desc(name: &str, weight_bytes: u32, weight_refs: Vec<WeightSliceRef>) -> BundledGraphDesc {
+    BundledGraphDesc {
+        name: name.into(),
+        role: GraphRole::Decode,
+        target: "M1A_4K".into(),
+        npu_graph_name: "npu_0".into(),
+        rmap_section_id: 0,
+        meta_section_id: 1,
+        commands: 1,
+        rmap_bytes: 64,
+        weight_bytes,
+        input_bytes: 64,
+        output_bytes: 64,
+        output_arena: 64,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        weight_refs,
+        xylo_ext: None,
+    }
+}

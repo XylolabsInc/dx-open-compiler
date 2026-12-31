@@ -2317,3 +2317,9 @@ mod gelu_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod lowering_tests {
+    use super::*;
+    use dxcc_ir::{Node, Tensor, Value};
+}

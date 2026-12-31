@@ -62,6 +62,10 @@ fn linear_of(g: &Graph, i: usize) -> Option<Op> {
                 }
                 t
             };
+            let c = node.inputs.get(2).and_then(|name| g.konst(name));
+            if gemm && c.is_some_and(|c| !matches!(c.shape.as_slice(), [_] | [1, _])) {
+                return None;
+            }
             let bias = if gemm { bias_at(2, n)? } else { None };
             Some(Op::Linear { n, k, weight, bias })
         }
@@ -157,6 +161,18 @@ pub struct FoldAddBias;
 /// Fold `Mul(linear_out, const[n])` (per-channel) into the Linear's weights and bias.
 pub struct FoldMulScale;
 
+/// Whether a constant of this shape, with one value for each output channel, broadcasts along the
+/// channel axis of a `Linear` output: axis 1 after a Conv, the last axis otherwise. An output of
+/// unknown shape is taken to fit.
+fn per_channel(g: &Graph, linear: usize, output: &str, constant: &[usize]) -> bool {
+    let Some(out) = g.shape_of(output) else { return true };
+    let axis = if g.nodes[linear].op_type == "Conv" { 1 } else { out.len().saturating_sub(1) };
+    let from_right = out.len().saturating_sub(axis);
+    constant.len() >= from_right
+        && constant.len() <= out.len().max(1)
+        && constant.iter().enumerate().all(|(i, &d)| d == 1 || i == constant.len() - from_right)
+}
+
 fn fold_elementwise(g: &mut Graph, op_type: &str, apply: impl Fn(&mut Op, &[f32])) -> bool {
     let mut changed = false;
     let consts = &g.consts;
@@ -172,9 +188,11 @@ fn fold_elementwise(g: &mut Graph, op_type: &str, apply: impl Fn(&mut Op, &[f32]
             if consts.contains_key(other) {
                 return None;
             }
-            let c = consts.get(&node.inputs[ci])?.f32_values()?;
+            let t = consts.get(&node.inputs[ci])?;
+            let c = t.f32_values()?;
             let p = g.producer(other)?;
-            let fits = matches!(&g.nodes[p].op, Op::Linear { n, .. } if *n == c.len() || c.len() == 1);
+            let fits = matches!(&g.nodes[p].op, Op::Linear { n, .. }
+                if c.len() == 1 || (*n == c.len() && per_channel(g, p, other, &t.shape)));
             (fits && g.only_used_by(other, &[i])).then_some((p, c))
         })();
         if let Some((p, c)) = hit {
@@ -312,5 +330,45 @@ mod tests {
         g.nodes.push(Node::new("r", "Relu", &["h"], &["t"]));
         run_passes(&mut g, &[&LowerLinear, &FoldMulScale]).unwrap();
         assert_eq!(g.nodes.len(), 3);
+    }
+
+    #[test]
+    fn folds_skip_constants_off_the_channel_axis() {
+        // 1x1 Conv [1, 4, 1, 1] + Add with 1D [4] constant broadcasts along axis 3, not channel axis 1.
+        let mut g_conv = Graph::default();
+        g_conv.inputs.push(Value { name: "x".into(), shape: vec![1, 4, 1, 1] });
+        g_conv.outputs.push(Value { name: "y".into(), shape: vec![1, 4, 1, 4] });
+        g_conv.consts.insert("w".into(), Tensor::f32(vec![4, 4, 1, 1], vec![1.0; 16]));
+        g_conv.consts.insert("c".into(), Tensor::f32(vec![4], vec![1.0, 2.0, 3.0, 4.0]));
+        g_conv.nodes.push(Node::new("conv", "Conv", &["x", "w"], &["h"]));
+        g_conv.nodes.push(Node::new("add", "Add", &["h", "c"], &["y"]));
+        crate::shape::infer_shapes(&mut g_conv);
+        run_passes(&mut g_conv, &[&LowerLinear, &FoldAddBias, &FoldMulScale]).unwrap();
+        assert_eq!(g_conv.nodes.len(), 2, "1D [4] Add constant must not fold into 4D Conv bias");
+
+        // MatMul [4, 8] * [8, 4] + Add/Mul with [4, 1] constant broadcasts per row, not per channel.
+        for op in ["Add", "Mul"] {
+            let mut g_mm = Graph::default();
+            g_mm.inputs.push(Value { name: "x".into(), shape: vec![4, 8] });
+            g_mm.outputs.push(Value { name: "y".into(), shape: vec![4, 4] });
+            g_mm.consts.insert("w".into(), Tensor::f32(vec![8, 4], vec![1.0; 32]));
+            g_mm.consts.insert("c".into(), Tensor::f32(vec![4, 1], vec![1.0, 2.0, 3.0, 4.0]));
+            g_mm.nodes.push(Node::new("mm", "MatMul", &["x", "w"], &["h"]));
+            g_mm.nodes.push(Node::new("ew", op, &["h", "c"], &["y"]));
+            crate::shape::infer_shapes(&mut g_mm);
+            run_passes(&mut g_mm, &[&LowerLinear, &FoldAddBias, &FoldMulScale]).unwrap();
+            assert_eq!(g_mm.nodes.len(), 2, "[4, 1] {op} constant must not fold into MatMul Linear");
+        }
+
+        // Gemm [4, 8] * [8, 4] + C: [4, 1] has a per-row bias, not a per-channel bias.
+        let mut g_gemm = Graph::default();
+        g_gemm.inputs.push(Value { name: "x".into(), shape: vec![4, 8] });
+        g_gemm.outputs.push(Value { name: "y".into(), shape: vec![4, 4] });
+        g_gemm.consts.insert("w".into(), Tensor::f32(vec![8, 4], vec![1.0; 32]));
+        g_gemm.consts.insert("c".into(), Tensor::f32(vec![4, 1], vec![1.0, 2.0, 3.0, 4.0]));
+        g_gemm.nodes.push(Node::new("gemm", "Gemm", &["x", "w", "c"], &["y"]));
+        crate::shape::infer_shapes(&mut g_gemm);
+        run_passes(&mut g_gemm, &[&LowerLinear]).unwrap();
+        assert_eq!(g_gemm.nodes[0].op, Op::Onnx, "Gemm with [4, 1] per-row bias must not lower to per-channel Linear");
     }
 }
