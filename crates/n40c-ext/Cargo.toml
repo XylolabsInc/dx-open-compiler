@@ -11,6 +11,7 @@ description = "Backward-compatible @MMA xylo_ext metadata and .n40pack streaming
 
 [dependencies]
 n40c-container.workspace = true
+npu40-n40.workspace = true
 crc32fast.workspace = true
 lz4_flex.workspace = true
 serde.workspace = true

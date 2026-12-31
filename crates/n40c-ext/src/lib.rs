@@ -11,8 +11,6 @@ pub mod hf_bundle;
 pub mod mma;
 pub mod n40pack;
 pub mod schema;
-#[path = "../../../../xylo-npu-runtime/runtime/crates/npu40-ext/src/xyloq_layout.rs"]
-pub mod xyloq_layout;
 
 pub use error::{ExtError, Result};
 pub use hf_bundle::{PackHfOptions, PackHfSummary, detect_arch_family, pack_hf_bundle_dir};
@@ -33,7 +31,7 @@ pub use n40pack::{
     ValidationReport, align_up, compress_bytes, decompress_bytes, hex_encode, onnx_plan_feature,
     sha256_bytes, verify_xyloq_bundle, write_n40pack_bytes_to_xyloq, write_n40pack_reader_to_xyloq,
 };
-pub use xyloq_layout::is_xyloq_path;
+pub use npu40_n40::xyloq_layout::{self, is_xyloq_path};
 pub use schema::{
     NPU40_C0_DYN_PARAM_BASE, NPU40_C1_DYN_PARAM_BASE, NPU40_DEFAULT_CARD_DDR_BYTES,
     ArchComponentRef, ArchFamily, AudioMelHint, BitsMapMeta, BitsMapRuleMeta, CardMemoryBudget,

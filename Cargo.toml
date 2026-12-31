@@ -36,6 +36,7 @@ repository = "https://github.com/XylolabsInc/xylo-npu-compiler"
 [workspace.dependencies]
 xyloq = { path = "../xylo-npu-runtime/xyloq/rust" }
 dx-pack = { path = "../xylo-npu-runtime/runtime/crates/dx-pack" }
+npu40-n40 = { path = "../xylo-npu-runtime/runtime/crates/npu40-n40" }
 dxcc-container = { path = "crates/dxcc-container" }
 dxcc-command = { path = "crates/dxcc-command" }
 dxcc-ir = { path = "crates/dxcc-ir" }
