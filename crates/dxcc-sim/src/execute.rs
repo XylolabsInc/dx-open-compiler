@@ -996,7 +996,8 @@ impl<'a> Machine<'a> {
                 let weighted = l < *lanes && weights.chunks_exact(*lanes).any(|row| row[l] != 0);
                 // A full weight group can also be padded with zeros. Then this layer loaded no scale for the lane.
                 let past = l >= *lanes || (!weighted && loaded.is_some_and(|(_, _, layer)| layer != op.layer));
-                if pe.bias_mem != pe.scale_mem && (padded_depthwise || past) && !returns_bias {
+                // a lane whose values are dropped below may hold anything, also what an earlier layer left
+                if padded_depthwise || past && !returns_bias {
                     coeff.push(None);
                     continue;
                 }
@@ -3651,5 +3652,21 @@ mod tests {
         assert_eq!(lanes, [KNOWN]);
         let expected: Vec<u8> = (0..LANES).map(|ch| (6 + ch) as u8).collect();
         assert_eq!(out, expected.as_slice());
+    }
+
+    #[test]
+    fn old_scales_in_dropped_lanes_do_not_fail() {
+        let (mut m, op) = layer(32, 2, Kind::I8);
+        m.prefix[0].fill(None);
+        let values = [1.0f32, 3.0].map(|v| v.to_le_bytes().repeat(64)).concat();
+        m.weights = &values;
+        // Layer 1 loaded 64 scales without biases, leaving slot.bias == None in lanes 32..64.
+        m.load_prefix(&Prefix { layer: 1, mem: 0, scale: 0, bias: None, count: 1, len: 256, stride: 256 });
+        // Layer 2 loads scales and biases only for its 32 live output lanes.
+        m.load_prefix(&Prefix { layer: 2, mem: 0, scale: 0, bias: Some(256), count: 1, len: 128, stride: 128 });
+        let (y, known) = m.dot(&op, &op.pes[0]).unwrap();
+        assert_eq!(known, [(1u64 << 32) - 1; 2]);
+        assert_eq!(&y[..32], &[3u8; 32]);
+        assert_eq!(&y[64..96], &[3u8; 32]);
     }
 }
