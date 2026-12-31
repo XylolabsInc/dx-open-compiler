@@ -515,11 +515,14 @@ impl DxPackReader {
             .find(|t| t.name == name)
             .ok_or_else(|| Error::Invalid(format!("host tensor '{name}' not found")))?;
         let sec = self.read_section(entry.section_id)?;
-        let start = entry.offset_in_section as usize;
-        let end = start + entry.byte_len as usize;
-        if end > sec.len() {
+        let range = usize::try_from(entry.offset_in_section)
+            .ok()
+            .zip(usize::try_from(entry.byte_len).ok())
+            .and_then(|(start, len)| Some((start, start.checked_add(len)?)))
+            .filter(|&(_, end)| end <= sec.len());
+        let Some((start, end)) = range else {
             return Err(Error::Format(format!("host tensor '{name}' exceeds section bounds")));
-        }
+        };
         match sec {
             Cow::Borrowed(b) => Ok(Cow::Borrowed(&b[start..end])),
             Cow::Owned(v) => Ok(Cow::Owned(v[start..end].to_vec())),

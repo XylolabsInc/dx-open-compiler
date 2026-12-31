@@ -615,6 +615,35 @@ fn minimal_graph_desc(name: &str, weight_bytes: u32, weight_refs: Vec<WeightSlic
 }
 
 #[test]
+fn host_tensor_range_overflow_is_an_error() {
+    let manifest = DxPackManifest {
+        format_version: DXPACK_MANIFEST_VERSION,
+        bundle_name: "overflow-host-tensor".into(),
+        created_by: "test".into(),
+        arch: ArchSpec::minimal(ArchFamily::Llama, "tiny"),
+        weight_pools: Vec::new(),
+        graphs: Vec::new(),
+        host_tensors: vec![HostTensorEntry {
+            name: "t".into(),
+            dtype: HostDType::U8,
+            shape: vec![1],
+            role: HostTensorRole::Generic,
+            section_id: 0,
+            offset_in_section: u64::MAX,
+            byte_len: 1,
+        }],
+        tokenizer_section_id: None,
+        chat_template_section_id: None,
+        hybrid_dag: None,
+        exec_chain: None,
+        metadata: Default::default(),
+    };
+    let bytes = pack_custom_archive(&manifest, &[(SectionKind::HostTensor, vec![0x42u8; 16])]);
+    let res = DxPackReader::from_bytes(bytes).and_then(|r| r.host_tensor_bytes("t").map(|b| b.into_owned()));
+    assert!(matches!(res, Err(Error::Format(_))), "expected Err(Error::Format(_)) on overflowing host tensor bounds, got {res:?}");
+}
+
+#[test]
 fn decompression_stops_at_the_declared_size() {
     let lz4_res = dxcc_pack::format::decompress_bytes(&[0x00], Compression::Lz4, usize::MAX);
     assert!(lz4_res.is_err(), "expected Err on untrusted LZ4 uncompressed_size=usize::MAX, got {lz4_res:?}");
