@@ -3,32 +3,49 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup-dark.svg">
-    <img src="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup.svg" alt="Xylolabs" width="320">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/xylo-npu-runtime/main/assets/xylolabs-lockup-dark.svg">
+    <img src="https://raw.githubusercontent.com/XylolabsInc/xylo-npu-runtime/main/assets/xylolabs-lockup.svg" alt="Xylolabs" width="320">
   </picture>
 </p>
 
-<h1 align="center">dx-open-compiler: ONNX and LLM compiler for the DEEPX DX-M1 NPU</h1>
+<h1 align="center">xylo-npu-compiler: ONNX and LLM compiler for NPUs</h1>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-Rust-007ec6" alt="Language Rust">
-  <a href="https://github.com/XylolabsInc/dx-open-compiler/actions/workflows/simulator.yml"><img src="https://img.shields.io/github/actions/workflow/status/XylolabsInc/dx-open-compiler/simulator.yml?branch=main&amp;label=CI" alt="CI status"></a>
+  <a href="https://github.com/XylolabsInc/xylo-npu-compiler/actions/workflows/simulator.yml"><img src="https://img.shields.io/github/actions/workflow/status/XylolabsInc/xylo-npu-compiler/simulator.yml?branch=main&amp;label=CI" alt="CI status"></a>
   <a href="https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
   <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-`dxcc` compiles ONNX models and LLM blocks to DXNN v9 files for the
-DEEPX DX-M1. It also simulates compiled linear layers on the host, checks
-command streams before they reach a card, packs weights to 7, 6, 5, 4 or 2 bits,
-and builds `.dxpack` bundles for [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
+Compilers for two NPU backends, both feeding [xylo-npu-runtime](https://github.com/XylolabsInc/xylo-npu-runtime):
+
+- **`dxcc`** compiles ONNX models and LLM blocks to DXNN v9 files for the
+  DEEPX DX-M1. It also simulates compiled linear layers on the host, checks
+  command streams before they reach a card, packs weights to 7, 6, 5, 4 or 2
+  bits and builds `.dxpack` bundles.
+- **`n40c`** compiles ONNX graphs and Hugging Face checkpoints to `.n40pack`
+  bundles for the npu40 backend (a PCIe NPU card and a USB NPU stick); see
+  [docs/npu40/README.md](docs/npu40/README.md).
+
+Both write [XyloQ](#xyloq) bundles when the output name ends in `.xyloq`.
+
+## npu40 and XyloQ
+
+`n40c` installs with `scripts/npu40/install.sh` (prebuilt Linux binaries once
+the release is out); commands are in [docs/npu40/README.md](docs/npu40/README.md).
+XyloQ 1.0 is one bundle format for both backends: any `dxcc` bundle or
+`convert-dir` command and any `n40c` command that writes a bundle produces it
+when the output ends in `.xyloq`, and both runtimes accept it wherever they
+accept `.dxpack` or `.n40pack`. `n40c`'s read-only inspect commands still take
+`.n40pack`.
 
 ## Quickstart with agents
 
 Give your coding agent this prompt:
 
 ```text
-Set up https://github.com/XylolabsInc/dx-open-compiler by following its docs/agent-quickstart.md
+Set up https://github.com/XylolabsInc/xylo-npu-compiler by following its docs/agent-quickstart.md
 ```
 
 ## Slowstart for humans
@@ -36,7 +53,7 @@ Set up https://github.com/XylolabsInc/dx-open-compiler by following its docs/age
 On Linux x86-64 or aarch64 you need only curl and tar. This installs `dxcc` and `dxcc-sim` in `~/.local/bin`, makes a small test model, compiles it and compares the compiled file with the original on a simulated DX-M1:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/XylolabsInc/dx-open-compiler/main/scripts/install.sh | bash -s -- --prebuilt
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/xylo-npu-compiler/main/scripts/install.sh | bash -s -- --prebuilt
 export PATH="$HOME/.local/bin:$PATH"
 dxcc testgen --k 64 --n 64 -o probe
 cd probe
@@ -51,9 +68,9 @@ sample 2: cos(sim, fp32) 0.999945 rel_rms 1.059e-2
 sample 3: cos(sim, fp32) 0.999982 rel_rms 6.655e-3
 ```
 
-The cosine (`cos(sim, fp32)`) is 1 when the compiled model gives the same output as the float one, and `rel_rms` is the relative error. `linear.dxnn` is ready for the card; [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) runs it there.
+The cosine (`cos(sim, fp32)`) is 1 when the compiled model gives the same output as the float one, and `rel_rms` is the relative error. `linear.dxnn` is ready for the card; [xylo-npu-runtime](https://github.com/XylolabsInc/xylo-npu-runtime) runs it there.
 
-On macOS, or to build it yourself, install Rust 1.98 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/architecture.md](docs/architecture.md) explains the pipeline.
+On macOS, or to build it yourself, install Rust 1.100 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/architecture.md](docs/architecture.md) explains the pipeline.
 
 ## Compile and check a model
 
@@ -117,7 +134,7 @@ DX-COM is DEEPX's own compiler. The LLM rows use graphs from DX-COM 2.5.1; the v
 | LFM3-1.7B whole pack, WikiText-2 KL to FP32 (lower is better) | 0.0480 | **0.0268** |
 | LFM3-1.7B whole pack, chat KL to FP32 (lower is better) | **0.0236** | 0.0655 |
 
-The frame rates compare DEEPX's files on its DX-RT runtime with `dxcc` files on dx-open-runtime. Top-1 is over 5,000 ImageNet images. The decode row uses dx-open-runtime for both; its `dxcc` build fuses the feed-forward and ShortConv blocks and keeps DX-COM's attention and LM head graphs. Unfused packs decode at the same speed as DX-COM's. The prefill row compares one `dxcc` graph that moves 1.5 MB per call with two DX-COM graphs that move 13.25 MB; the times leave out these transfers and the host work between the two graphs. The `dxcc` packs are calibrated on WikiText and DX-COM's LFM3 pack on chat text. [BENCHMARKS.md](BENCHMARKS.md) has the conditions, the fused builds' KL and the [layer coverage](BENCHMARKS.md#coverage-vs-dx-com-251), and [docs/results.md](docs/results.md) the vision runs.
+The frame rates compare DEEPX's files on its DX-RT runtime with `dxcc` files on xylo-npu-runtime. Top-1 is over 5,000 ImageNet images. The decode row uses xylo-npu-runtime for both; its `dxcc` build fuses the feed-forward and ShortConv blocks and keeps DX-COM's attention and LM head graphs. Unfused packs decode at the same speed as DX-COM's. The prefill row compares one `dxcc` graph that moves 1.5 MB per call with two DX-COM graphs that move 13.25 MB; the times leave out these transfers and the host work between the two graphs. The `dxcc` packs are calibrated on WikiText and DX-COM's LFM3 pack on chat text. [BENCHMARKS.md](BENCHMARKS.md) has the conditions, the fused builds' KL and the [layer coverage](BENCHMARKS.md#coverage-vs-dx-com-251), and [docs/results.md](docs/results.md) the vision runs.
 
 ## Documentation
 
