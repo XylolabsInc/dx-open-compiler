@@ -4,7 +4,7 @@
 weights (step absmax / 127 + eps, round half to even, clamp 127), written back as float weights q x step that dxcc
 quantizes to exactly q (each row keeps its largest weight at +-127). Hessians from the float model's layer inputs on the
 first N calibration images (NCHW float, disjoint from the evaluation images); dense 1x1 convolutions and Gemm share one
-Hessian per layer, depthwise 3x3 convolutions one per channel. --bc also corrects each layer's bias for the mean of
+Hessian per layer, depthwise convolutions one per channel. --bc also corrects each layer's bias for the mean of
 its rounding error on the same inputs. The first convolution (whose weights take the RGB normalization) keeps
 round-to-nearest with --skip-first."""
 import sys
@@ -23,6 +23,7 @@ for nd in m.graph.node:
     if nd.op_type == "Conv" and nd.input[1] in inits:
         w = numpy_helper.to_array(inits[nd.input[1]])
         att = {a.name: helper.get_attribute_value(a) for a in nd.attribute}
+        att.setdefault("kernel_shape", list(w.shape[2:]))
         g = att.get("group", 1)
         k = w.shape[2:]
         if g == 1 and tuple(k) == (1, 1):
@@ -45,12 +46,12 @@ iname = sess.get_inputs()[0].name
 cal = np.load(calib, mmap_mode="r")
 H, MEAN, CNT = {}, {}, {}
 def patches_dw(x, att):
-    # x [C, H, W] -> [C, 9, P] 3x3 patches with the node's stride and padding
-    s = att.get("strides", [1, 1])[0]; p = att.get("pads", [1, 1, 1, 1])
+    # x [C, H, W] -> [C, kh*kw, P] patches of the node's kernel, with its stride and padding
+    kh, kw = att["kernel_shape"]; s = att.get("strides", [1, 1])[0]; p = att.get("pads", [0, 0, 0, 0])
     xp = np.pad(x, ((0, 0), (p[0], p[2]), (p[1], p[3])))
     C, Hh, Ww = xp.shape
-    ho, wo = (Hh - 3) // s + 1, (Ww - 3) // s + 1
-    return np.stack([xp[:, ky:ky + s * ho:s, kx:kx + s * wo:s].reshape(C, -1) for ky in range(3) for kx in range(3)], 1)
+    ho, wo = (Hh - kh) // s + 1, (Ww - kw) // s + 1
+    return np.stack([xp[:, ky:ky + s * ho:s, kx:kx + s * wo:s].reshape(C, -1) for ky in range(kh) for kx in range(kw)], 1)
 for i in range(n_img):
     outs = dict(zip(need, sess.run(need, {iname: np.ascontiguousarray(cal[i:i + 1]).astype(np.float32)})))
     for nd, kind, att in layers:
