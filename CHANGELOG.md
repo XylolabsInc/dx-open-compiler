@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.1
+
+Wrong results that are fixed. In these cases 0.6.0 finished without an error and wrote a file, or a result, that was wrong:
+
+- `dxcc pack` could move or narrow weights of a graph with a multi-segment weight fetch, and a bundle could read a weight slice from the wrong pool.
+- The importer could fold a constant that does not run along the channel axis, slice outputs along the wrong axis, give two intermediate values the same name on export, or fuse a layer across a cut.
+- `dxcc cnn` took the residual quantization of an image instead of its lanes and read an FP32 output image as INT8.
+- A linear layer with more than 65472 outputs or with a partial group that is not whole 64-byte units lost part of its result.
+- The fused activation, multiply and quantize command of a `Pwl` activation was malformed. Legacy pixel inputs could spill into the next SRAM bank, quantizer commands could cover more channels than one command takes, and pooling could pad the wrong number of rows above a small image.
+- The GPTQ tools built depthwise patches with the wrong size and merged statistics of layers that shared a node name. NaN values and empty calibration or importance could spoil the quantized weights.
+- The simulator lost lanes of a dense layer with one input channel and used stale scale memory in dropped lanes.
+
+Inputs and shapes that now end in an error instead of a panic, an overflow or a command that does not fit SRAM: malformed tensors, pooling, Split, Gemm and Concat nodes, bundle sizes and offsets, convolution and pooling buffers that do not fit, im2col widths that are not a multiple of 4, and linear shapes that are not multiples of 64. `dxcc validate` now checks stores and combined loads against their strides.
+
 ## 0.6.0
 
 - Lower full-shape constant image Add and one-row convolution front ends, with time and channel tiling. These paths have been tested in the simulator, not on a device.
