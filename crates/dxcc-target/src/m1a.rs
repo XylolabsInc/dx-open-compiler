@@ -154,6 +154,10 @@ impl Plan {
             // a fetch moves whole 64-byte units; a partial group of this size would lose its last rows
             return unsupported(format!("K={k}, N={n}: the partial output group is not a whole number of {UNIT}-byte units"));
         }
+        if n > 65472 {
+            // the output count of a command is a 16-bit field
+            return unsupported(format!("K={k}, N={n}: more than 65472 outputs; split the outputs into layers"));
+        }
         if n > LANES && self.partial() > 0 && self.pe1[last] == 0 {
             // the partial group is fetched on PE1 in the last tile
             return unsupported(format!("K={k}, N={n}: the last tile has no outputs for PE1, where a partial group belongs"));
@@ -1293,6 +1297,22 @@ mod tests {
                     assert!(src_bytes + fetched_bytes <= ng.weight.len(), "K={k}, N={n}: fetch exceeds weight section");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn oversized_layers_are_errors() {
+        for (k, n) in [(2048, 65536), (4096, 65473)] {
+            let spec = LinearSpec { k, n, flat_input: false };
+            let res = plan_placed(spec, 1, Placement::default());
+            assert!(matches!(res, Err(TargetError::Unsupported { .. })), "K={k}, N={n} should be rejected as unsupported, got {res:?}");
+        }
+        for (k, n) in [(usize::MAX, 64), (64, usize::MAX)] {
+            let res = plan(LinearSpec { k, n, flat_input: false });
+            assert!(
+                matches!(res, Err(TargetError::Unsupported { .. } | TargetError::Invalid(_))),
+                "K={k}, N={n} should return Err instead of overflowing, got {res:?}"
+            );
         }
     }
 }
