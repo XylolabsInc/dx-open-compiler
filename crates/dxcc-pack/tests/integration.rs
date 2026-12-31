@@ -722,3 +722,96 @@ fn weight_slices_come_from_their_own_pools() {
     let actual = reader.reconstruct_graph_weight("multi_pool").unwrap();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn validator_rejects_misplaced_weight_slices() {
+    let base_sections =
+        [(SectionKind::GraphRmap, vec![0u8; 64]), (SectionKind::GraphMeta, b"{}".to_vec()), (SectionKind::WeightPool, vec![0x11u8; 64])];
+    let pool_desc = WeightPoolDesc {
+        pool_id: 0,
+        name: "pool0".into(),
+        section_id: 2,
+        total_bytes: 64,
+        logical_bytes: 64,
+        dedup_saved_bytes: 0,
+        direct_alias_saved_bytes: 0,
+        unique_chunks: 1,
+        reused_chunks: 0,
+        bitwidths: vec![8],
+    };
+
+    // (a) Overflowing sum of weight_ref byte_len (u64::MAX + 1) must report an issue instead of panicking or wrapping.
+    let overflow_manifest = DxPackManifest {
+        format_version: DXPACK_MANIFEST_VERSION,
+        bundle_name: "overflow-weight-refs".into(),
+        created_by: "test".into(),
+        arch: ArchSpec::minimal(ArchFamily::Llama, "tiny"),
+        weight_pools: vec![pool_desc.clone()],
+        graphs: vec![minimal_graph_desc(
+            "g_overflow",
+            0,
+            vec![
+                WeightSliceRef { pool_id: 0, pool_offset: 0, graph_weight_offset: 0, byte_len: u64::MAX, direct_alias: false },
+                WeightSliceRef { pool_id: 0, pool_offset: 0, graph_weight_offset: 0, byte_len: 1, direct_alias: false },
+            ],
+        )],
+        host_tensors: Vec::new(),
+        tokenizer_section_id: None,
+        chat_template_section_id: None,
+        hybrid_dag: None,
+        exec_chain: None,
+        metadata: Default::default(),
+    };
+    let reader_a = DxPackReader::from_bytes(pack_custom_archive(&overflow_manifest, &base_sections)).unwrap();
+    let val_a = DxPackValidator::validate(&reader_a, false);
+    assert!(!val_a.ok && !val_a.issues.is_empty(), "expected validation failure for overflowing weight_refs");
+
+    // (b) Out-of-bounds graph_weight_offset must fail validation.
+    let bad_offset_manifest = DxPackManifest {
+        format_version: DXPACK_MANIFEST_VERSION,
+        bundle_name: "bad-graph-offset".into(),
+        created_by: "test".into(),
+        arch: ArchSpec::minimal(ArchFamily::Llama, "tiny"),
+        weight_pools: vec![pool_desc.clone()],
+        graphs: vec![minimal_graph_desc(
+            "g_oob",
+            64,
+            vec![WeightSliceRef { pool_id: 0, pool_offset: 0, graph_weight_offset: 1024, byte_len: 64, direct_alias: false }],
+        )],
+        host_tensors: Vec::new(),
+        tokenizer_section_id: None,
+        chat_template_section_id: None,
+        hybrid_dag: None,
+        exec_chain: None,
+        metadata: Default::default(),
+    };
+    let reader_b = DxPackReader::from_bytes(pack_custom_archive(&bad_offset_manifest, &base_sections)).unwrap();
+    let val_b = DxPackValidator::validate(&reader_b, true);
+    assert!(!val_b.ok && !val_b.issues.is_empty(), "expected validation failure for out-of-bounds graph_weight_offset");
+
+    // (c) Overlapping destination slices that sum to weight_bytes must fail validation.
+    let overlap_manifest = DxPackManifest {
+        format_version: DXPACK_MANIFEST_VERSION,
+        bundle_name: "overlap-graph-offset".into(),
+        created_by: "test".into(),
+        arch: ArchSpec::minimal(ArchFamily::Llama, "tiny"),
+        weight_pools: vec![pool_desc],
+        graphs: vec![minimal_graph_desc(
+            "g_overlap",
+            64,
+            vec![
+                WeightSliceRef { pool_id: 0, pool_offset: 0, graph_weight_offset: 0, byte_len: 32, direct_alias: false },
+                WeightSliceRef { pool_id: 0, pool_offset: 0, graph_weight_offset: 0, byte_len: 32, direct_alias: false },
+            ],
+        )],
+        host_tensors: Vec::new(),
+        tokenizer_section_id: None,
+        chat_template_section_id: None,
+        hybrid_dag: None,
+        exec_chain: None,
+        metadata: Default::default(),
+    };
+    let reader_c = DxPackReader::from_bytes(pack_custom_archive(&overlap_manifest, &base_sections)).unwrap();
+    let val_c = DxPackValidator::validate(&reader_c, true);
+    assert!(!val_c.ok && !val_c.issues.is_empty(), "expected validation failure for overlapping weight_refs");
+}

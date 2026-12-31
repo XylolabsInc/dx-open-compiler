@@ -663,6 +663,7 @@ impl DxPackValidator {
                 issues.push(format!("graph '{}' invalid meta_section_id {}", g.name, g.meta_section_id));
             }
             let mut covered = 0u64;
+            let mut spans = Vec::with_capacity(g.weight_refs.len());
             for r in &g.weight_refs {
                 match pool_sizes.get(&r.pool_id) {
                     Some(&psz) => {
@@ -672,7 +673,15 @@ impl DxPackValidator {
                     }
                     None => issues.push(format!("graph '{}' references missing pool {}", g.name, r.pool_id)),
                 }
-                covered += r.byte_len;
+                covered = covered.saturating_add(r.byte_len);
+                match r.graph_weight_offset.checked_add(r.byte_len).filter(|&end| end <= u64::from(g.weight_bytes)) {
+                    Some(end) => spans.push((r.graph_weight_offset, end)),
+                    None => issues.push(format!("graph '{}' weight slice lies outside its weight", g.name)),
+                }
+            }
+            spans.sort_unstable();
+            if spans.windows(2).any(|w| w[1].0 < w[0].1) {
+                issues.push(format!("graph '{}' weight slices overlap", g.name));
             }
             if covered != u64::from(g.weight_bytes) {
                 issues.push(format!("graph '{}' weight_refs cover {covered} B != weight_bytes {}", g.name, g.weight_bytes));
