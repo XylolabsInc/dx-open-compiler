@@ -32,8 +32,11 @@ fn le<const N: usize>(raw: &[u8]) -> impl Iterator<Item = [u8; N]> + '_ {
 
 pub fn tensor_from_proto(t: &TensorProto) -> Result<Tensor, OnnxError> {
     let name = t.name.clone().unwrap_or_default();
-    let shape: Vec<usize> = t.dims.iter().map(|&d| d as usize).collect();
-    let count: usize = shape.iter().product();
+    let shape: Option<Vec<usize>> = t.dims.iter().map(|&d| usize::try_from(d).ok()).collect();
+    let count = shape.as_ref().and_then(|s| s.iter().try_fold(1usize, |n, &d| n.checked_mul(d)));
+    let (Some(shape), Some(count)) = (shape, count) else {
+        return unsupported(format!("tensor {name}: invalid shape {:?}", t.dims));
+    };
     if t.data_location == Some(1) {
         return unsupported(format!("tensor {name}: external data is not supported"));
     }
@@ -474,6 +477,24 @@ mod tests {
         assert!(b.starts_with(b"\x08\n\x12\x16onnx_frontend_compiler:"));
         assert!(b.ends_with(b"B\x04\n\x00\x10\x15"));
         assert_eq!(b.len(), 178);
+    }
+
+    #[test]
+    fn bad_tensor_dimensions_are_errors() {
+        let cases = [
+            TensorProto { dims: vec![-2, -2], data_type: Some(data_type::FLOAT), float_data: vec![0.0; 4], ..Default::default() },
+            TensorProto {
+                dims: vec![1i64 << 32, 1i64 << 32],
+                data_type: Some(data_type::FLOAT),
+                raw_data: Some(vec![]),
+                ..Default::default()
+            },
+            TensorProto { dims: vec![-1, 0], data_type: Some(data_type::FLOAT), raw_data: Some(vec![]), ..Default::default() },
+        ];
+        for tp in &cases {
+            let res = tensor_from_proto(tp);
+            assert!(matches!(res, Err(OnnxError::Unsupported(_))), "expected Unsupported error for dims {:?}, got {res:?}", tp.dims);
+        }
     }
 
     #[test]
