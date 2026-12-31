@@ -8,6 +8,7 @@ Wrong results that are fixed. In these cases 0.6.0 finished without an error and
 - The importer could fold a constant that does not run along the channel axis, slice outputs along the wrong axis, give two intermediate values the same name on export, or fuse a layer across a cut.
 - `dxcc cnn` took the residual quantization of an image instead of its lanes and read an FP32 output image as INT8.
 - A linear layer with more than 65472 outputs or with a partial group that is not whole 64-byte units lost part of its result.
+- Dense convolutions whose last weight group is padded to 64 lanes set a bit outside the partial-group field, and channel splits could fetch full and partial groups in one load.
 - The fused activation, multiply and quantize command of a `Pwl` activation was malformed. Legacy pixel inputs could spill into the next SRAM bank, quantizer commands could cover more channels than one command takes, and pooling could pad the wrong number of rows above a small image.
 - The GPTQ tools built depthwise patches with the wrong size and merged statistics of layers that shared a node name. NaN values and empty calibration or importance could spoil the quantized weights.
 - The simulator lost lanes of a dense layer with one input channel and used stale scale memory in dropped lanes.
