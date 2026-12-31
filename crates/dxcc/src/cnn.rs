@@ -285,9 +285,11 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let cut_at = |v: &String| cut.outputs.contains(v) || cut.host_in.contains(v);
                 if let Some(j) = single_user(v)
                     && !done[j]
+                    && g.nodes[j].is("Sub")
+                    && g.nodes[j].inputs.len() == 2
+                    && !g.nodes[j].outputs.is_empty()
                     && !cut_at(v)
                     && !cut_at(&g.nodes[j].outputs[0])
-                    && g.nodes[j].is("Sub")
                     && g.nodes[j].inputs[0] == *v
                     && let Some(above) = g.konst(&g.nodes[j].inputs[1]).and_then(|t| t.scalar_f32())
                     && above.is_finite()
@@ -482,10 +484,10 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                             .collect(),
                         None => match sn.ints("split") {
                             Some(x) => x.iter().map(|&x| x as usize).collect(),
-                            None => vec![nout / sn.outputs.len(); sn.outputs.len()],
+                            None => vec![nout / sn.outputs.len().max(1); sn.outputs.len()],
                         },
                     };
-                    if sizes.iter().sum::<usize>() == nout && sizes.len() == sn.outputs.len() {
+                    if sizes.iter().all(|&s| s > 0 && s <= nout) && sizes.iter().sum::<usize>() == nout && sizes.len() == sn.outputs.len() {
                         // A 1x1 convolution is linear in its input channels. If one concat
                         // input is ready before a Resize, compute that input's contribution
                         // first, then add its requantized image before the activation.
@@ -648,6 +650,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let bt = g.konst(&n.inputs[1]).context("Gemm weights must be constant")?;
                 let bd = bt.to_f32().context("Gemm weights must be float")?;
                 let c = xs[0];
+                ensure!(bt.shape.len() == 2 && bt.shape.iter().all(|&d| d > 0), "{}: Gemm weights must be a non-empty matrix", n.name);
                 let trans_b = n.int("transB").unwrap_or(0) != 0;
                 let nout = if trans_b { bt.shape[0] } else { bt.shape[1] };
                 if bd.len() != nout * c {
@@ -686,6 +689,15 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 let ks = attr_ints(n, "kernel_shape").context("kernel_shape")?;
                 let st = attr_ints(n, "strides").unwrap_or(vec![1, 1]);
                 let pads = attr_ints(n, "pads").unwrap_or(vec![0; 4]);
+                ensure!(
+                    ks.len() == 2
+                        && st.len() == 2
+                        && pads.len() == 4
+                        && ks.iter().chain(&st).all(|&v| v > 0)
+                        && pads.iter().all(|&p| p >= 0),
+                    "{}: pooling needs two positive kernel sizes and strides and four pads",
+                    n.name
+                );
                 if ks[0] != ks[1] || st[0] != st[1] || pads.iter().any(|&p| p != pads[0]) || n.int("ceil_mode").unwrap_or(0) != 0 {
                     bail!("{}: only square pooling with equal strides and padding", n.name);
                 }
@@ -694,6 +706,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                 if kind == PoolKind::Avg && p > 0 && n.int("count_include_pad").unwrap_or(0) == 0 {
                     bail!("{}: AveragePool with padding that excludes the pad (the device divides by k*k)", n.name);
                 }
+                ensure!(xs[1] + 2 * p >= k && xs[2] + 2 * p >= k, "{}: the pooling kernel is larger than the padded image", n.name);
                 let ho = (xs[1] + 2 * p - k) / s + 1;
                 let wo = (xs[2] + 2 * p - k) / s + 1;
                 let o = n.outputs[0].clone();
@@ -729,10 +742,15 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
                     }
                     None => match n.ints("split") {
                         Some(v) => v.iter().map(|&v| v as usize).collect(),
-                        None => vec![xs[0] / n.outputs.len(); n.outputs.len()],
+                        None => vec![xs[0] / n.outputs.len().max(1); n.outputs.len()],
                     },
                 };
-                if sizes.iter().sum::<usize>() != xs[0] || sizes.len() != n.outputs.len() {
+                // a negative size read as usize is far above the channel count
+                if sizes.is_empty()
+                    || sizes.iter().any(|&s| s == 0 || s > xs[0])
+                    || sizes.iter().sum::<usize>() != xs[0]
+                    || sizes.len() != n.outputs.len()
+                {
                     bail!("{}: Split sizes {sizes:?} of {} channels", n.name, xs[0]);
                 }
                 let mut outs = Vec::new();
@@ -746,6 +764,7 @@ fn layers(g: &Graph, cut: &Cut) -> Result<(String, Vec<usize>, Vec<Layer>)> {
             }
             "Concat" => {
                 let parts = n.inputs.clone();
+                ensure!(!parts.is_empty(), "{}: Concat requires inputs", n.name);
                 let ps: Vec<Vec<usize>> = parts
                     .iter()
                     .map(|v| shape.get(v).cloned().with_context(|| format!("{}: input {v} is not an image we produce", n.name)))
@@ -2444,5 +2463,127 @@ mod lowering_tests {
             }
             _ => panic!("expected separate Conv and Split layers when c is in cut.host_in"),
         }
+    }
+
+    #[test]
+    fn malformed_nodes_are_errors() {
+        fn single_node(in_shape: Vec<usize>, out_shape: Vec<usize>, consts: Vec<(&str, Tensor)>, node: Node) -> Graph {
+            let mut g = Graph {
+                inputs: vec![Value { name: "x".into(), shape: in_shape }],
+                outputs: vec![Value { name: "y".into(), shape: out_shape }],
+                nodes: vec![node],
+                ..Graph::default()
+            };
+            for (k, t) in consts {
+                g.consts.insert(k.into(), t);
+            }
+            g
+        }
+
+        // 1. Malformed MaxPool attributes / undersized input
+        let pool_1d = single_node(
+            vec![1, 16, 4, 4],
+            vec![1, 16, 2, 2],
+            vec![],
+            Node::new("pool", "MaxPool", &["x"], &["y"]).with("kernel_shape", Attr::Ints(vec![3])),
+        );
+        assert!(layers(&pool_1d, &Cut::default()).is_err(), "1D MaxPool kernel_shape must return Err");
+
+        let pool_zero_stride = single_node(
+            vec![1, 16, 4, 4],
+            vec![1, 16, 2, 2],
+            vec![],
+            Node::new("pool", "MaxPool", &["x"], &["y"])
+                .with("kernel_shape", Attr::Ints(vec![2, 2]))
+                .with("strides", Attr::Ints(vec![0, 0])),
+        );
+        assert!(layers(&pool_zero_stride, &Cut::default()).is_err(), "zero MaxPool stride must return Err");
+
+        let pool_too_large = single_node(
+            vec![1, 16, 2, 2],
+            vec![1, 16, 1, 1],
+            vec![],
+            Node::new("pool", "MaxPool", &["x"], &["y"])
+                .with("kernel_shape", Attr::Ints(vec![3, 3]))
+                .with("strides", Attr::Ints(vec![1, 1]))
+                .with("pads", Attr::Ints(vec![0, 0, 0, 0])),
+        );
+        assert!(layers(&pool_too_large, &Cut::default()).is_err(), "MaxPool kernel larger than padded input must return Err");
+
+        // 2. Malformed Split sizes and 0-output Split
+        let split_neg = single_node(
+            vec![1, 64, 4, 4],
+            vec![1, 64, 4, 4],
+            vec![],
+            Node::new("split", "Split", &["x"], &["p0", "p1"]).with("axis", Attr::Int(1)).with("split", Attr::Ints(vec![-1, 65])),
+        );
+        assert!(layers(&split_neg, &Cut::default()).is_err(), "negative Split size must return Err");
+
+        let split_empty =
+            single_node(vec![1, 64, 4, 4], vec![1, 64, 4, 4], vec![], Node::new("split", "Split", &["x"], &[]).with("axis", Attr::Int(1)));
+        assert!(layers(&split_empty, &Cut::default()).is_err(), "0-output Split must return Err");
+
+        let mut conv_zero_split = Graph {
+            inputs: vec![Value { name: "x".into(), shape: vec![1, 1, 8, 8] }],
+            outputs: vec![Value { name: "p0".into(), shape: vec![1, 0, 4, 4] }, Value { name: "p1".into(), shape: vec![1, 64, 4, 4] }],
+            ..Graph::default()
+        };
+        conv_zero_split.consts.insert("w".into(), Tensor::f32(vec![64, 1, 3, 3], vec![0.1; 64 * 9]));
+        conv_zero_split.nodes = vec![
+            Node::new("conv", "Conv", &["x", "w"], &["c"]).with("strides", Attr::Ints(vec![2, 2])).with("pads", Attr::Ints(vec![1; 4])),
+            Node::new("split", "Split", &["c"], &["p0", "p1"]).with("axis", Attr::Int(1)).with("split", Attr::Ints(vec![0, 64])),
+        ];
+        if let Ok((_, _, ls)) = layers(&conv_zero_split, &Cut::default()) {
+            assert!(
+                ls.iter().all(|l| !matches!(l, Layer::Conv(c) if c.spec.n == 0)),
+                "Conv + Split with zero split size must not emit a 0-channel Conv"
+            );
+        }
+
+        // 3. Malformed Gemm weights (1D and 0 output channels)
+        let gemm_1d = single_node(
+            vec![1, 64, 1, 1],
+            vec![1, 64, 1, 1],
+            vec![("w", Tensor::f32(vec![64], vec![0.0; 64]))],
+            Node::new("gemm", "Gemm", &["x", "w"], &["y"]),
+        );
+        assert!(layers(&gemm_1d, &Cut::default()).is_err(), "1D Gemm weights must return Err");
+
+        let gemm_zero_out = single_node(
+            vec![1, 64, 1, 1],
+            vec![1, 0, 1, 1],
+            vec![("w", Tensor::f32(vec![0, 64], vec![]))],
+            Node::new("gemm", "Gemm", &["x", "w"], &["y"]).with("transB", Attr::Int(1)),
+        );
+        assert!(layers(&gemm_zero_out, &Cut::default()).is_err(), "0-output Gemm must return Err");
+
+        // 4. Concat with 0 inputs
+        let concat_empty =
+            single_node(vec![1, 64, 4, 4], vec![1, 64, 4, 4], vec![], Node::new("cat", "Concat", &[], &["y"]).with("axis", Attr::Int(1)));
+        assert!(layers(&concat_empty, &Cut::default()).is_err(), "0-input Concat must return Err");
+
+        // 5. Gelu followed by 0-output node or 1-input Sub
+        fn gelu_sub(sub: Node) -> Graph {
+            let mut g = Graph {
+                inputs: vec![Value { name: "x".into(), shape: vec![1, 1, 8, 8] }],
+                outputs: vec![Value { name: "y".into(), shape: vec![1, 64, 4, 4] }],
+                ..Graph::default()
+            };
+            g.consts.insert("w".into(), Tensor::f32(vec![64, 1, 3, 3], vec![0.1; 64 * 9]));
+            g.nodes = vec![
+                Node::new("conv", "Conv", &["x", "w"], &["c"]).with("strides", Attr::Ints(vec![2, 2])).with("pads", Attr::Ints(vec![1; 4])),
+                Node::new("gelu", "Gelu", &["c"], &["g"]),
+                sub,
+            ];
+            g
+        }
+        assert!(
+            layers(&gelu_sub(Node::new("sub", "Sub", &["g"], &[])), &Cut::default()).is_err(),
+            "Gelu followed by 0-output node must return Err"
+        );
+        assert!(
+            layers(&gelu_sub(Node::new("sub", "Sub", &["g"], &["y"])), &Cut::default()).is_err(),
+            "Gelu followed by 1-input Sub must return Err"
+        );
     }
 }
