@@ -183,6 +183,9 @@ impl<R: StepRule> WeightQuantizer for Gptq<R> {
         if x.cols != w.cols {
             return Err(QuantError::Shape { got: x.cols, want: w.cols });
         }
+        if x.data.iter().any(|v| !v.is_finite()) {
+            return Err(QuantError::Invalid("GPTQ calibration inputs hold NaN or infinity".into()));
+        }
         let (n, k) = (w.rows, w.cols);
         let step = self.base.steps(w);
         // Hessian of the layer's squared output error: H = X^T X / s
@@ -320,8 +323,12 @@ impl ActivationCalibrator for PercentileCalibrator {
         if self.seen.is_empty() || !(0.0..=100.0).contains(&self.percentile) {
             return None;
         }
-        let mut v = self.seen.clone();
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // NaN and infinity have no percentile.
+        let mut v: Vec<f32> = self.seen.iter().copied().filter(|v| v.is_finite()).collect();
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by(f32::total_cmp);
         let at = |p: f64| v[((p / 100.0) * (v.len() - 1) as f64).round() as usize];
         let (a, b) = (at(100.0 - self.percentile), at(self.percentile));
         Some((a.min(b), a.max(b)))
@@ -416,5 +423,46 @@ mod tests {
         if let Some((lo, hi)) = cal.range() {
             assert!(lo <= hi, "percentile 10.0 produced inverted range ({lo}, {hi})");
         }
+    }
+
+    #[test]
+    fn nan_does_not_reach_ranges_or_gptq() {
+        let mut cal5 = PercentileCalibrator::new(100.0);
+        cal5.observe(&[1.0, 10.0, f32::NAN, -10.0, 2.0]);
+        if let Some((lo, hi)) = cal5.range()
+            && lo.is_finite()
+            && hi.is_finite()
+        {
+            assert!(lo <= -10.0 && hi >= 10.0, "NaN corrupted percentile range to ({lo}, {hi})");
+        }
+
+        let pat = [10.0f32, f32::NAN, 1.0, 2.0, 5.0, 6.0, 7.0, 8.0];
+        let xs32: Vec<f32> = pat.iter().copied().cycle().take(32).collect();
+        let mut cal32 = PercentileCalibrator::new(100.0);
+        cal32.observe(&xs32);
+        if let Some((lo, hi)) = cal32.range()
+            && lo.is_finite()
+            && hi.is_finite()
+        {
+            assert!(lo <= 1.0 && hi >= 10.0, "NaN corrupted 32-element percentile range to ({lo}, {hi})");
+        }
+
+        let w32 = Matrix::new(1, 32, vec![1.0; 32]);
+        let x32 = Matrix::new(1, 32, xs32);
+        let res32 = Gptq::new(MinMax).quantize(&w32, Some(&x32));
+        assert!(
+            matches!(res32, Err(QuantError::LinAlg(_) | QuantError::Invalid(_) | QuantError::Range(_))),
+            "expected error on NaN calibration input in GPTQ (k=32), got {res32:?}"
+        );
+
+        let pat_mixed = [10.0f32, 1.0, f32::NAN, 9.0, 2.0, 8.0, 3.0, 7.0];
+        let xs64: Vec<f32> = pat_mixed.iter().copied().cycle().take(64).collect();
+        let w64 = Matrix::new(1, 64, vec![1.0; 64]);
+        let x64 = Matrix::new(1, 64, xs64);
+        let res64 = Gptq::new(MinMax).quantize(&w64, Some(&x64));
+        assert!(
+            matches!(res64, Err(QuantError::LinAlg(_) | QuantError::Invalid(_) | QuantError::Range(_))),
+            "expected error on NaN calibration input in GPTQ (k=64), got {res64:?}"
+        );
     }
 }
