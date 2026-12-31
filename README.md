@@ -32,8 +32,7 @@ Both write [XyloQ](#xyloq) bundles when the output name ends in `.xyloq`.
 
 ## npu40 and XyloQ
 
-`n40c` installs with `scripts/npu40/install.sh` (prebuilt Linux binaries once
-the release is out); commands are in [docs/npu40/README.md](docs/npu40/README.md).
+`n40c` installs with `scripts/npu40/install.sh` (prebuilt Linux x86-64 binaries in the release; aarch64 archives are attached for manual download); commands are in [docs/npu40/README.md](docs/npu40/README.md).
 XyloQ 1.0 is one bundle format for both backends: any `dxcc` bundle or
 `convert-dir` command and any `n40c` command that writes a bundle produces it
 when the output ends in `.xyloq`, and both runtimes accept it wherever they
