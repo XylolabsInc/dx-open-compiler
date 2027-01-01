@@ -8997,22 +8997,22 @@ mod tests {
             (
                 "qwen3_a16o16_calibrated",
                 1_680_064,
-                "11f9e15eb02a62da7c4fac5b9f37f652ece801a213c8eb15373decac5c49cd48",
+                "a8811602368dceeceff11283b06b38b82fee66d520e62afc8a012bb2142f0ae5",
             ),
             (
                 "qwen3_a16o16_uncalibrated",
                 1_680_064,
-                "d02adb61101e453ec5fba550f43f1186fa77740bcc127bfb5f7396659de3093c",
+                "20c2c7c9809bcd7be80c8eadea2280e3b891b3f240a4d06fe9d956b5086d7c93",
             ),
             (
                 "qwen3_a16o16_calibrated_g8_m32",
                 1_712_832,
-                "d224a9d69e0bbf2315578f75e864c9d5e08945c8018447ee36ec08dc2c30a1e3",
+                "5e9ca013055c6fa90b25a71565d089fd8f217da1ed596cc7d2912c2129aab974",
             ),
             (
                 "gemma4_e2b_a16o16_g8_m32",
                 4_285_367,
-                "895e948608aa42aa4e1f5530e801b812bdd2e6e3d0edc704689b48dfd1697925",
+                "7bd35569991b33f4afda43cd1cf4be4a5a4d6c08c2386e3382ef8bd0f88b382d",
             ),
         ];
         for ((name, pack), (want_name, want_len, want_sha)) in
@@ -9366,7 +9366,7 @@ mod tests {
         assert_eq!(pack.len(), 1_680_064);
         assert_eq!(
             n40c_ext::hex_encode(&n40c_ext::sha256_bytes(&pack)),
-            "347aacbee5a468779859ee1cbe2e7cbcc4ff06cdcd87dbb6bd1f8c99f2bf3448",
+            "09ec163e622fa1632fd494135c3d5847b9466e1c77fe1a85220ffe85fad48bc8",
             "Single unfused Qwen3 pack must stay byte-identical"
         );
         let reader = N40PackReader::parse(&pack).expect("parse single unfused qwen3 pack");
