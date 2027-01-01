@@ -50,7 +50,13 @@ jobs:
           }
           pack dx-open-compiler dxcc dxcc-sim
           pack npu40-open-compiler n40c
-          "$RUNNER_TEMP/target/release/n40c" --version
+          n40c="$RUNNER_TEMP/stage-npu40-open-compiler/n40c"
+          "$n40c" --version
+          "$n40c" probe-suite --out "$RUNNER_TEMP/probes"
+          for program in "$RUNNER_TEMP"/probes/*.n40; do
+            test "$(head -c 4 "$program")" = '.N40'
+            "$n40c" validate "$program"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archives-${{ matrix.os }}
@@ -75,4 +81,4 @@ jobs:
           cd out
           sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release upload "$TAG" ./*.tar.gz SHA256SUMS.txt -R "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" ./*.tar.gz SHA256SUMS.txt -R "$GITHUB_REPOSITORY"

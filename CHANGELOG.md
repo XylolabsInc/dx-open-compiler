@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.1
+
+Before publishing the Linux archives for x86-64 and aarch64, the release workflow now runs `n40c probe-suite` and checks that each program starts with `.N40`. Programs built with v0.12.0 still work.
+
 ## 0.12.0
 
 Breaking for npu40: `n40c` writes programs with the magic `.N40` and no longer reads files written by earlier releases, so compile them again. Running them takes xylo-npu-runtime v0.16.0 or later. `dxcc` output is unchanged.
