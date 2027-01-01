@@ -9,6 +9,15 @@ Two DX-M1 command forms that finished in the simulator and hung the card are no 
 
 `unverified()` warns about both forms in older files, so compile those models again.
 
+## 0.11.0
+
+- The repository is now `xylo-npu-compiler` and holds both compilers in one Cargo workspace: `dxcc` for the DX-M1, and `n40c` for the PCIe NPU card and USB NPU stick. Everything in it is Apache-2.0.
+- XyloQ 1.0: `dxcc` and `n40c` write `.xyloq` bundles.
+
+## 0.7.0 to 0.10.0
+
+`dxcc` had no releases with these numbers. 0.10.0 is the first release of the npu40 compiler, made before it moved into this repository, and the `n40c` crates still carry that version.
+
 ## 0.6.2
 
 The release also has a prebuilt archive for Linux aarch64, and `install.sh --prebuilt` picks the one for your machine. The compiler itself is unchanged.
