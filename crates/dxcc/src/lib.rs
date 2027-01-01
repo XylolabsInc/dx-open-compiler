@@ -140,7 +140,7 @@ fn published_chunked_rows(spill: &dxcc_command::Command, commands: &[dxcc_comman
         }
         let last = covered + chunk == rows;
         let first = covered == 0;
-        let control = u32::from(first) * 0x40 | u32::from(last) * 4 | 1;
+        let control = (u32::from(first) * 0x40) | (u32::from(last) * 4) | 1;
         if compute.get(0) != CLS_LINEAR
             || compute.high(2) != layer
             || compute.get(1) != 0x2000_0800
@@ -150,7 +150,7 @@ fn published_chunked_rows(spill: &dxcc_command::Command, commands: &[dxcc_comman
             || compute.get(219) != 0
             || (!stores_previous && (compute.get(139) != 0 || compute.get(224) != 0))
             || ![0, 85].into_iter().all(|pe| {
-                compute.get(94 + pe) as usize == n << 16 | n / 2
+                compute.get(94 + pe) as usize == (n << 16) | (n / 2)
                     && compute.get(96 + pe) as usize == chunk
                     && compute.get(97 + pe) as usize == k << 16 | 1
                     && compute.high(99 + pe) as usize == k
@@ -715,7 +715,7 @@ mod tests {
                     compute.set(96 + pe, chunk);
                     compute.set_halves(97 + pe, k as u32, 1);
                     compute.set_halves(99 + pe, k as u32, 0x840);
-                    compute.set(125 + pe, u32::from(first) * 0x40 | u32::from(last) * 4 | 1);
+                    compute.set(125 + pe, (u32::from(first) * 0x40) | (u32::from(last) * 4) | 1);
                     if first {
                         let tile_units = ((n / 2) * k / 64) as u32;
                         compute.set(130 + pe, 0x4001);
@@ -736,7 +736,7 @@ mod tests {
                 store.set(0, CLS_STORE);
                 for (index, pe) in [0, 85].into_iter().enumerate() {
                     store.set(125 + pe, u32::from(last) * 2);
-                    store.set(139 + pe, (0x4000 | chunk) << 16 | pitch / 2);
+                    store.set(139 + pe, ((0x4000 | chunk) << 16) | (pitch / 2));
                     store.set(140 + pe, pitch);
                     store.set(141 + pe, row * pitch + index as u32 * pitch / 2);
                     store.set(142 + pe, pitch / 2);
