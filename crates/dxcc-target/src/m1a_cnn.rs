@@ -2416,12 +2416,26 @@ fn compile_with(g: &CnnGraph, keep: bool) -> Result<(NpuGraph, Vec<u32>), Target
                     }
                     ci += 1;
                 } else {
+                    // Multi-step PE0-only temporal convolutions reuse the input/residual banks and
+                    // reload weights/scales across tiles on one PE; drain each step with a
+                    // standalone store (w125 = 0) and set w125 bit 2 (0x4) before any tile reload.
+                    let temporal = steps.len() > 1 && steps[0].single();
                     let mut prev: Option<&ConvPlan> = None;
-                    for st in steps {
+                    for (k, st) in steps.iter().enumerate() {
                         if st.prefetch {
                             cmds.push(prefetch_command(st, &io));
                         }
-                        cmds.push(conv_command(st, &io, prev.map(|q| (q, at[y]))));
+                        let attach_prev = if temporal { None } else { prev.map(|q| (q, at[y])) };
+                        let mut cmd = conv_command(st, &io, attach_prev);
+                        if temporal && steps.get(k + 1).is_some_and(|n| n.fetch || n.first) {
+                            cmd.set(125, cmd.get(125) | 4);
+                        }
+                        cmds.push(cmd);
+                        if temporal && k + 1 < steps.len() {
+                            let mut st_cmd = if c.int8_out { store_int8(st, layer, at[y]) } else { store_f32(st, layer, at[y]) };
+                            st_cmd.set(125, 0);
+                            cmds.push(st_cmd);
+                        }
                         prev = Some(st);
                     }
                     let last = steps.last().unwrap();
@@ -3471,5 +3485,39 @@ mod tests {
             Err(TargetError::Unsupported { .. }) => {}
             Err(e) => panic!("unexpected error: {e}"),
         }
+    }
+
+    #[test]
+    fn temporal_steps_drain_and_set_reload_bit() {
+        let im = |c: usize, w: usize| Image { c, h: 1, w, scale: 1.0, zp: 0.0, ..Default::default() };
+        let spec = ConvSpec { c: 1024, n: 128, h: 1, w: 260, k: 3, s: 2, depthwise: false };
+        let mut conv = conv_of(0, 1, spec, None);
+        if let Op::Conv(c) = &mut conv {
+            c.int8_out = false;
+        }
+        let g = graph(vec![im(1024, 260), Image { fp32: true, ..im(128, 130) }], vec![conv]);
+        let out = compile(&g).unwrap();
+        assert_eq!(check(&out), Vec::<String>::new());
+        let cmds = words(&out);
+        assert_eq!(crate::m1a_check::unverified(&cmds), Vec::<String>::new());
+
+        let layer_cmds: Vec<_> = cmds.iter().filter(|c| c.high(2) == 3).collect();
+        // 2 channel tiles x 2 column tiles = 4 computes, each followed by a standalone store.
+        assert_eq!(layer_cmds.len(), 8);
+        for pair in layer_cmds.chunks_exact(2) {
+            assert_eq!(pair[0].get(0), crate::m1a::CLS_LINEAR);
+            assert_eq!(pair[0].get(139), 0, "temporal step must not attach previous store");
+            assert_eq!(pair[1].get(0), crate::m1a::CLS_STORE);
+        }
+        // Intermediate stores have w125 = 0; final closing store has w125 = 2.
+        assert_eq!(layer_cmds[1].get(125), 0);
+        assert_eq!(layer_cmds[3].get(125), 0);
+        assert_eq!(layer_cmds[5].get(125), 0);
+        assert_eq!(layer_cmds[7].get(125), 2);
+        // Step 1 precedes tile 2's weight/scale reload (step 2) and must set w125 bit 2 (0x4).
+        assert_eq!(layer_cmds[0].get(125), 0x41);
+        assert_eq!(layer_cmds[2].get(125), 0x05);
+        assert_eq!(layer_cmds[4].get(125), 0x41);
+        assert_eq!(layer_cmds[6].get(125), 0x01);
     }
 }

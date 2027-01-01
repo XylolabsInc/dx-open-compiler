@@ -741,9 +741,12 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
     // a load split between prefetch and tile command leaves both PEs reading from position 0
     let (pos0, pos1) = if split_load(p, t) { (0, 0) } else { p.scale_pos[t] };
     c.set(0, CLS_LINEAR);
-    // K = 8 always batches pixels by 4. In prefill a narrow input batches as a 1x1 kernel does, but only above 64
-    // outputs: DX-COM 2.5.1 writes other modes (0x200) at N = 64, which are not emitted here yet.
+    // K = 8 always batches pixels by 4. In prefill a narrow input batches as a 1x1 kernel does; at
+    // K = 64, N = 64 (PE0-only) unbatched multi-pixel tiles hang DX-M1, so batch by 4 with the
+    // strided FP32 output descriptor once pixel_batch(64, px) >= 4 (px >= 13), matching m1a_conv.
+    let narrow_pe0_batch = batch_input.is_some() && p.n == LANES && p.k == LANES && pixel_batch(p.k, px as usize) >= 4;
     let batch = match batch_input {
+        Some(_) if narrow_pe0_batch => 4,
         Some(_) if p.n <= LANES => 0,
         // Only the full batch of the width (8 at K = 64, 4 at K = 128 and 192), the values in DX-COM's compiles. Fewer pixels
         // than that would give 4 to 7 at K = 64, which no reference shows; those chunks stay unbatched.
@@ -758,7 +761,7 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
     pe_block(&mut c, 83, p, a, px);
     c.set(107, (pos0 / 32) as u32);
     c.set(108, (pos0 / 32) as u32);
-    if p.n != LANES || p.flat_input {
+    if p.n != LANES || p.flat_input || narrow_pe0_batch {
         c.set(113, 0x4000_0004);
         c.set(115, 4 * px);
         c.set_halves(116, 4, px * (a / 16) as u32);

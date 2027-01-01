@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.1
+
+Two DX-M1 command forms that finished in the simulator and hung the card are no longer emitted:
+
+- A batched (prefill) linear layer with 64 inputs, 64 outputs and 13 or more pixels in a tile now batches its pixels by 4.
+- A temporal convolution that is split into several steps now drains each step with its own store and marks the command before a weight reload.
+
+`unverified()` warns about both forms in older files, so compile those models again.
+
 ## 0.6.2
 
 The release also has a prebuilt archive for Linux aarch64, and `install.sh --prebuilt` picks the one for your machine. The compiler itself is unchanged.

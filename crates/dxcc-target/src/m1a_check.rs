@@ -897,32 +897,102 @@ fn unread_scales(cmds: &[Command], i: usize) -> Option<std::ops::Range<u64>> {
     (!cmds[i..].iter().take_while(layer).any(reads)).then_some(filled)
 }
 
-/// Other scale and bias loads that don't start at the beginning of their memory. We haven't run one on a
-/// card: a reason to warn, not to call the file faulty.
+/// Forms that we haven't run on a card or that are known to hang DX-M1:
+/// - scale and bias loads that don't start at the beginning of their memory;
+/// - unbatched PE0-only 64x64 1x1 linears over 13 or more pixels (monitoring_prep hang);
+/// - multi-step PE0-only 1xW temporal convolution chains (several pixels, reloading an operand
+///   bank) that attach a store or reload weights and scales without word 125 bit 2 (0x4) on the
+///   preceding compute (`temporal_steps` hang).
 pub fn unverified(cmds: &[Command]) -> Vec<String> {
+    #[derive(Clone, Copy)]
+    struct Pe0Mac {
+        i: usize,
+        layer: u32,
+        in_bank: u8,
+        res_bank: u8,
+        w: u32,
+        ctrl: u32,
+    }
     let mut found = Vec::new();
+    // Preceding PE0-only 1xW MAC in the same layer.
+    let mut prev_pe0_mac: Option<Pe0Mac> = None;
     for (i, c) in cmds.iter().enumerate() {
-        if unread_scales(cmds, i).is_some() {
-            continue; // refused by `check`
-        }
-        for (pe, at) in [(0, 144), (1, 150)] {
-            // scales and biases (low half), or scales alone
-            let (count, seg) = match c.low(at) & 0x3FFF {
-                0 => (u64::from(c.get(at + 1) >> 28), u64::from(c.high(at) & 0x1FFF) * 2),
-                seg => (u64::from(c.get(at + 1) >> 24) / 0x11, seg.into()),
-            };
-            let units = count * seg;
-            let loads = [("scale", at + 3, 0, true), ("bias", at + 5, BIAS_OFFSET, c.low(at) & 0x3FFF != 0)];
-            for (what, word, offset, used) in loads {
-                let addr = c.get(word);
-                let known = |base: u32| addr == base + offset && units <= SCALE_UNITS;
-                if used && units > 0 && !SCALE_BASES.into_iter().any(known) {
-                    let load = format!("{}{what} load {addr:#x}+{units:#x}", if pe == 0 { "" } else { "PE1 " });
-                    found.push(format!(
-                        "command {i}: {load} doesn't start at the beginning of its memory, a form that we haven't run on a card"
-                    ));
+        let layer = c.high(2);
+        if unread_scales(cmds, i).is_none() {
+            for (pe, at) in [(0, 144), (1, 150)] {
+                // scales and biases (low half), or scales alone
+                let (count, seg) = match c.low(at) & 0x3FFF {
+                    0 => (u64::from(c.get(at + 1) >> 28), u64::from(c.high(at) & 0x1FFF) * 2),
+                    seg => (u64::from(c.get(at + 1) >> 24) / 0x11, seg.into()),
+                };
+                let units = count * seg;
+                let loads = [("scale", at + 3, 0, true), ("bias", at + 5, BIAS_OFFSET, c.low(at) & 0x3FFF != 0)];
+                for (what, word, offset, used) in loads {
+                    let addr = c.get(word);
+                    let known = |base: u32| addr == base + offset && units <= SCALE_UNITS;
+                    if used && units > 0 && !SCALE_BASES.into_iter().any(known) {
+                        let load = format!("{}{what} load {addr:#x}+{units:#x}", if pe == 0 { "" } else { "PE1 " });
+                        found.push(format!(
+                            "command {i}: {load} doesn't start at the beginning of its memory, a form that we haven't run on a card"
+                        ));
+                    }
                 }
             }
+        }
+        // Unbatched PE0-only 64x64 1x1 linear over >= 13 pixels (where pixel_batch(64, px) >= 4).
+        if c.get(0) == CLS_LINEAR
+            && c.get(1) == 0x2000_0800
+            && c.get(205) == NONE4
+            && c.get(94) == ((LANES as u32) << 16 | LANES as u32)
+            && c.high(95) == 1
+            && c.low(95) >= 13
+            && c.low(99) == 0x0840
+            && c.high(99) == LANES as u32
+        {
+            found.push(format!(
+                "command {i}: unbatched PE0-only 64x64 1x1 linear over {} pixels hangs DX-M1; batch by 4 (word 1 = 0x2040_2800) with strided FP32 output",
+                c.low(95)
+            ));
+        }
+        // Multi-step PE0-only 1xW temporal convolution without drain or without w125 bit 2 (0x4)
+        // before a weight+scale tile reload (enc.front temporal_steps hang).
+        let is_mac = matches!(c.get(0), CLS_LINEAR | CLS_LINEAR_INT8) && c.high(99) != 0;
+        let closes_layer = matches!(c.get(0), CLS_STORE | CLS_STORE_INPUT) && c.get(125) == 2;
+        if is_mac {
+            if c.get(205) == NONE4 && c.high(95) == 1 {
+                let w = c.low(95);
+                if let Some(prev) = prev_pe0_mac
+                    && prev.layer == layer
+                    && (prev.w > 1 || w > 1)
+                {
+                    let loads_bank = |word: usize| {
+                        let addr = c.get(word);
+                        u64::from(addr) >= SRAM_BASE && {
+                            let b = Checker::bank_of(addr);
+                            b == u64::from(prev.in_bank) || (prev.res_bank != 0x3F && b == u64::from(prev.res_bank))
+                        }
+                    };
+                    let reuses_operand = (c.get(134) != 0 && loads_bank(138)) || (c.get(126) != 0 && loads_bank(129));
+                    if reuses_operand && c.get(139) != 0 {
+                        found.push(format!(
+                            "command {i}: PE0-only 1xW MAC attaches a store while reloading an operand bank of command {}, which hangs DX-M1; drain with a standalone store",
+                            prev.i
+                        ));
+                    }
+                    if reuses_operand && c.get(130) != 0 && c.get(144) != 0 && prev.ctrl & 4 == 0 {
+                        found.push(format!(
+                            "command {i}: PE0-only 1xW MAC reloads weights and scales without word 125 bit 2 (0x4) on command {}, which hangs DX-M1",
+                            prev.i
+                        ));
+                    }
+                }
+                let b0 = bank_bytes(c.get(120));
+                prev_pe0_mac = Some(Pe0Mac { i, layer, in_bank: b0[0], res_bank: b0[3], w, ctrl: c.get(125) });
+            } else {
+                prev_pe0_mac = None;
+            }
+        } else if closes_layer || prev_pe0_mac.is_some_and(|p| p.layer != layer) {
+            prev_pe0_mac = None;
         }
     }
     found
@@ -2470,5 +2540,128 @@ mod tests {
             !check(&[bad_count], &r_big).is_empty(),
             "combined scale/bias load with mismatched count nibbles exceeding SCALE_UNITS should be rejected"
         );
+    }
+
+    #[test]
+    fn hang_forms_emit_unverified_warnings() {
+        use crate::m1a::sram;
+
+        // 1. Unbatched PE0-only 64x64 1x1 linear over >= 13 pixels warns; batch-4 form passes.
+        let mut lin = command(&[
+            (0, CLS_LINEAR),
+            (1, 0x2000_0800),
+            (2, 0x0003_0000),
+            (13, 0x1_0280),
+            (94, 0x0040_0040),
+            (95, 0x0001_0080),
+            (96, 128),
+            (99, 0x0040_0840),
+            (120, 0x3F02_0001),
+            (125, 0x41),
+            (205, NONE4),
+        ]);
+        let w = unverified(std::slice::from_ref(&lin));
+        assert!(w.iter().any(|s| s.contains("unbatched PE0-only 64x64")), "{w:?}");
+        lin.set(1, 0x2040_2800);
+        lin.seal();
+        assert!(unverified(&[lin]).is_empty());
+
+        // 2. Multi-step PE0-only 1xW temporal MAC attaching a store while reloading an operand
+        //    bank, or reloading weights and scales without w125 bit 2 (0x4) on the preceding step.
+        //    Single-pixel and 2-pixel linear tile streams that keep their input resident do not warn.
+        let step0 = command(&[
+            (0, CLS_LINEAR_INT8),
+            (1, 0x2000_0800),
+            (2, 0x0003_0000),
+            (13, 0x1_0288),
+            (95, 0x0001_0040),
+            (99, 0x0080_18C0),
+            (120, 0x3F07_0005),
+            (125, 0x41),
+            (130, 0x4001),
+            (134, 0xC001_0040),
+            (138, sram(5)),
+            (205, NONE4),
+        ]);
+        let step1_attached = command(&[
+            (0, CLS_LINEAR_INT8),
+            (1, 0x2000_0800),
+            (2, 0x0003_0001),
+            (13, 0x1_0288),
+            (95, 0x0001_0040),
+            (99, 0x0080_18C0),
+            (120, 0x3F08_0005),
+            (125, 0x01),
+            (134, 0xC001_0040),
+            (138, sram(5)),
+            (139, 0x4001_0040),
+            (143, sram(7)),
+            (205, NONE4),
+        ]);
+        let w = unverified(&[step0.clone(), step1_attached]);
+        assert!(w.iter().any(|s| s.contains("attaches a store while reloading")), "{w:?}");
+
+        let mid_store =
+            command(&[(0, CLS_STORE_INPUT), (2, 0x0003_0001), (120, NONE4), (125, 0), (139, 0x4001_0040), (143, sram(7)), (205, NONE4)]);
+        let tile2 = command(&[
+            (0, CLS_LINEAR_INT8),
+            (1, 0x2000_0800),
+            (2, 0x0003_0002),
+            (13, 0x1_0288),
+            (95, 0x0001_0040),
+            (99, 0x0080_18C0),
+            (120, 0x3F08_0005),
+            (125, 0x41),
+            (130, 0x4001),
+            (134, 0xC001_0040),
+            (138, sram(5)),
+            (144, 0x2002_4004),
+            (145, 0x1100_4004),
+            (147, SCALE_BASES[0]),
+            (149, SCALE_BASES[0] + BIAS_OFFSET),
+            (205, NONE4),
+        ]);
+        let w = unverified(&[step0.clone(), mid_store.clone(), tile2.clone()]);
+        assert!(w.iter().any(|s| s.contains("without word 125 bit 2")), "{w:?}");
+        let mut step0_fixed = step0;
+        step0_fixed.set(125, 0x45);
+        step0_fixed.seal();
+        assert!(unverified(&[step0_fixed, mid_store, tile2]).is_empty());
+
+        for px in [1u32, 2] {
+            let lin_t0 = command(&[
+                (0, CLS_LINEAR),
+                (1, 0x2000_0800),
+                (2, 0x0002_0000),
+                (13, 0x1_0280),
+                (95, 0x0001_0000 | px),
+                (99, 0x4040_0840),
+                (120, 0x3F01_0200),
+                (125, 0x41),
+                (130, 0x4001),
+                (134, 0xC001_0202),
+                (138, sram(0)),
+                (144, 0x2004_4008),
+                (145, 0x1100_8008),
+                (147, SCALE_BASES[0]),
+                (149, SCALE_BASES[0] + BIAS_OFFSET),
+                (205, NONE4),
+            ]);
+            let lin_mid =
+                command(&[(0, CLS_STORE), (2, 0x0002_0001), (120, NONE4), (125, 0), (139, 0x4001_0008), (143, sram(1)), (205, NONE4)]);
+            let lin_t1 = command(&[
+                (0, CLS_LINEAR),
+                (1, 0x2000_0800),
+                (2, 0x0002_0002),
+                (13, 0x1_0280),
+                (95, 0x0001_0000 | px),
+                (99, 0x4040_0840),
+                (120, 0x3F01_0200),
+                (125, 0x41),
+                (130, 0x4001),
+                (205, NONE4),
+            ]);
+            assert!(unverified(&[lin_t0, lin_mid, lin_t1]).is_empty(), "px={px}");
+        }
     }
 }
