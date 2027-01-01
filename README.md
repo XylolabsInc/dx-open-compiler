@@ -113,7 +113,7 @@ still run on the host.
 Multi-input CNNs take extra calibration arrays through repeated
 `--calib-extra` ([CNN lowering](docs/cnn-lowering.md)).
 
-The published Qwen3-0.6B pack decodes at 42.28 tokens per second on the DX-M1 with 128 prompt tokens and 128 greedy output tokens. [Pack benchmark](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX/blob/82890f4ef5c947148af191199a3eae00b3a6a0ba/BENCHMARKS.md#L19)
+The published Qwen3-0.6B pack decodes at 42.2 tokens per second on the DX-M1 with 128 prompt tokens and 128 greedy output tokens. [Pack benchmark](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX/blob/bf0263b3ebcd418fa824656a091faf9d8d505d82/BENCHMARKS.md#L30)
 [BENCHMARKS.md](BENCHMARKS.md) has the other models.
 
 ## Compared with DX-COM
