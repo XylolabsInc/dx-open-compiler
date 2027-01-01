@@ -3504,7 +3504,7 @@ mod tests {
         let layer_cmds: Vec<_> = cmds.iter().filter(|c| c.high(2) == 3).collect();
         // 2 channel tiles x 2 column tiles = 4 computes, each followed by a standalone store.
         assert_eq!(layer_cmds.len(), 8);
-        for pair in layer_cmds.chunks_exact(2) {
+        for pair in layer_cmds.as_chunks::<2>().0 {
             assert_eq!(pair[0].get(0), crate::m1a::CLS_LINEAR);
             assert_eq!(pair[0].get(139), 0, "temporal step must not attach previous store");
             assert_eq!(pair[1].get(0), crate::m1a::CLS_STORE);
