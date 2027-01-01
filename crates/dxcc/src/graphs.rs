@@ -190,35 +190,6 @@ fn emit_decode_linear(m: Matrix, name: String, inv: f32, off: f32, nchw: bool, p
     Ok(emit_linear(&M1a, &layer, &LinearData { q: &m.q, scale: &m.s, bias: &bias, inv, off }, &profile)?)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dxcc_sim::Graph;
-
-    #[test]
-    fn decode_linear_preserves_nchw_io() {
-        let emit = |nchw| {
-            let matrix = Matrix {
-                rows: 96,
-                cols: 64,
-                q: (0..96 * 64).map(|i| ((i / 3 + i / 64) % 11) as i8 - 5).collect(),
-                s: vec![0.125; 96],
-                b: Some(vec![0.25; 96]),
-            };
-            let file = emit_decode_linear(matrix, "projection".into(), 8., 0., nchw, "own").unwrap();
-            Graph::from_dxnn(&file).unwrap()
-        };
-        let nchw = emit(true);
-        let flat = emit(false);
-        assert_eq!(nchw.input_shape(), [1, 64, 1, 1]);
-        assert_eq!(nchw.output_shape(), [1, 96, 1, 1]);
-        assert_eq!(flat.input_shape(), [1, 64]);
-        assert_eq!(flat.output_shape(), [1, 96]);
-        let x: Vec<f32> = (0..64).map(|i| (i as f32 - 32.) / 8.).collect();
-        assert_eq!(nchw.run(&x).unwrap(), flat.run(&x).unwrap());
-    }
-}
-
 pub fn prefill_linear(dir: &Path, rows: usize, inv: f32, off: f32, plane_k: Option<f32>) -> Result<NpuGraph> {
     let matrix = Matrix::read(dir, "")?;
     ensure!(inv.is_finite() && inv > 0.0 && off.is_finite(), "invalid --inv {inv} or --off {off}");
@@ -781,4 +752,33 @@ pub fn lfm_chain(dir: &Path, down_k_split: KSplit, fast_rsqrt: bool) -> Result<N
         return Ok(m1a_graph::lfm_chain_head(&chain, fg, hm.projection(inv_h, 0.))?);
     }
     Ok(m1a_graph::lfm_chain(&chain)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dxcc_sim::Graph;
+
+    #[test]
+    fn decode_linear_preserves_nchw_io() {
+        let emit = |nchw| {
+            let matrix = Matrix {
+                rows: 96,
+                cols: 64,
+                q: (0..96 * 64).map(|i| ((i / 3 + i / 64) % 11) as i8 - 5).collect(),
+                s: vec![0.125; 96],
+                b: Some(vec![0.25; 96]),
+            };
+            let file = emit_decode_linear(matrix, "projection".into(), 8., 0., nchw, "own").unwrap();
+            Graph::from_dxnn(&file).unwrap()
+        };
+        let nchw = emit(true);
+        let flat = emit(false);
+        assert_eq!(nchw.input_shape(), [1, 64, 1, 1]);
+        assert_eq!(nchw.output_shape(), [1, 96, 1, 1]);
+        assert_eq!(flat.input_shape(), [1, 64]);
+        assert_eq!(flat.output_shape(), [1, 96]);
+        let x: Vec<f32> = (0..64).map(|i| (i as f32 - 32.) / 8.).collect();
+        assert_eq!(nchw.run(&x).unwrap(), flat.run(&x).unwrap());
+    }
 }

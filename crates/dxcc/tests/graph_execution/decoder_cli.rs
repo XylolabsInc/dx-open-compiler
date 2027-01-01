@@ -332,11 +332,11 @@ fn formatted_prefill_combines_the_host_planes_after_projection() {
     let graph = dxcc_sim::Graph::read(t.0.join("codes.dxnn")).unwrap();
     let output = graph.run_bytes(&input, 1).unwrap();
     assert_eq!(output.len(), n * rows * 4);
-    for (i, bytes) in output.chunks_exact(4).enumerate() {
+    for (i, bytes) in output.as_chunks::<4>().0.iter().enumerate() {
         let (c, r) = (i / rows % k, i % rows);
         let affine = |code: i8| f32::from(code) / 16.0 + 0.5;
         let expected = affine(high(c, r)) + 0.125 * affine(low(c, r));
-        assert_eq!(f32::from_le_bytes(bytes.try_into().unwrap()).to_bits(), expected.to_bits(), "element {i}");
+        assert_eq!(f32::from_le_bytes(*bytes).to_bits(), expected.to_bits(), "element {i}");
     }
 }
 

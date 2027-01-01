@@ -227,7 +227,8 @@ fn cnn_rejects_empty_preserved_names() {
     let sample = dir.join("empty_name.npy");
     let values: Vec<f32> = (0..256).map(|i| i as f32 / 256.0).collect();
     npy::write_f32(&sample, &shape, &values).unwrap();
-    for (case, input, output, encoded) in [("encoded_empty", "x", "y", Some(""))] {
+    {
+        let (case, input, output, encoded) = ("encoded_empty", "x", "y", Some(""));
         let mut g = Graph {
             inputs: vec![Value { name: input.into(), shape: shape.clone() }],
             outputs: vec![Value { name: output.into(), shape: shape.clone() }],
