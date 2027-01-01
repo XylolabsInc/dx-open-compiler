@@ -14,7 +14,7 @@ pub enum ContainerError {
         remaining: usize,
     },
 
-    #[error("invalid magic bytes: expected [2e, 4d, 58, 51] or \".MXS\", got {0:02x?}")]
+    #[error("invalid magic bytes: expected \".N40\" or \".MXS\", got {0:02x?}")]
     InvalidMagic([u8; 4]),
 
     #[error("file with the simulator magic \".MXS\" contains programs")]

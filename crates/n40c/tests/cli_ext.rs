@@ -60,7 +60,7 @@ fn cli_ext_attach_inspect_bundle_and_pack_hf_roundtrip() {
     })
     .unwrap()
     .to_bytes();
-    assert!(card.starts_with(b"\x2e\x4d\x58\x51"));
+    assert!(card.starts_with(b".N40"));
     std::fs::write(&n40_path, card).unwrap();
 
     // 2. Attach xylo_ext JSON via `n40c ext-attach` and verify via `n40c ext-inspect` + `n40c validate`.

@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::error::Result;
 use crate::msgpack;
 
-pub const N40_MAGIC: [u8; 4] = [0x2e, 0x4d, 0x58, 0x51];
+pub const N40_MAGIC: [u8; 4] = *b".N40";
 /// Magic of a file without any program, which only the host simulator can run. Runtimes refuse it.
 pub const N40_SIM_MAGIC: [u8; 4] = *b".MXS";
 pub const SENTINEL: u32 = 0x7856_3412;
