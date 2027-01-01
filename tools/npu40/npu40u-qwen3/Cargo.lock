@@ -814,7 +814,7 @@ dependencies = [
 [[package]]
 name = "npu40-ioctl"
 version = "0.14.0"
-source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=dd5fa256b0eff74b9579373664905542ee98b27c#dd5fa256b0eff74b9579373664905542ee98b27c"
 dependencies = [
  "libc",
  "serde",
@@ -824,7 +824,7 @@ dependencies = [
 [[package]]
 name = "npu40-n40"
 version = "0.14.0"
-source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=dd5fa256b0eff74b9579373664905542ee98b27c#dd5fa256b0eff74b9579373664905542ee98b27c"
 dependencies = [
  "memmap2",
  "serde",
@@ -836,7 +836,7 @@ dependencies = [
 [[package]]
 name = "npu40-prof"
 version = "0.14.0"
-source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=dd5fa256b0eff74b9579373664905542ee98b27c#dd5fa256b0eff74b9579373664905542ee98b27c"
 dependencies = [
  "npu40-ioctl",
  "npu40-n40",
@@ -848,7 +848,7 @@ dependencies = [
 [[package]]
 name = "npu40-rt"
 version = "0.14.0"
-source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4#25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4"
+source = "git+https://github.com/XylolabsInc/xylo-npu-runtime?rev=dd5fa256b0eff74b9579373664905542ee98b27c#dd5fa256b0eff74b9579373664905542ee98b27c"
 dependencies = [
  "memmap2",
  "npu40-ioctl",

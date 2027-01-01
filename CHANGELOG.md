@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.0
+
+Breaking for npu40: `n40c` writes programs with the magic `.N40` and no longer reads files written by earlier releases, so compile them again. Running them takes xylo-npu-runtime v0.16.0 or later. `dxcc` output is unchanged.
+
 ## 0.11.1
 
 Two DX-M1 command forms that finished in the simulator and hung the card are no longer emitted:

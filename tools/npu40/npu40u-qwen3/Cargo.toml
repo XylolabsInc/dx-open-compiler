@@ -8,8 +8,8 @@ publish = false
 license-file = "../../../LICENSE"
 
 [dependencies]
-npu40-ioctl = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4" }
-npu40-rt = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "25e90e8088b87d8d58b0fb4afae7b1752ad0b6c4" }
+npu40-ioctl = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "dd5fa256b0eff74b9579373664905542ee98b27c" }
+npu40-rt = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "dd5fa256b0eff74b9579373664905542ee98b27c" }
 n40c-container = { path = "../../../crates/n40c-container" }
 n40c-isa = { path = "../../../crates/n40c-isa" }
 n40c-sim = { path = "../../../crates/n40c-sim" }
