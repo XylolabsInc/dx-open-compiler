@@ -20,7 +20,7 @@ fn one_row(bits: u8, k: usize, n: usize, core_mode: CoreMode) -> N40File {
         _ => 7,
     };
     let w_q: Vec<i8> = (0..k * n)
-        .map(|i| ((i * 7 + i / k * 13) % (2 * limit + 1)) as i8 - limit as i8)
+        .map(|i| (((i * 7 + i / k * 13) % (2 * limit + 1)) as i16 - limit as i16) as i8)
         .collect();
     let scales: Vec<f32> = (0..n).map(|i| 1e-3 * (1.0 + (i % 5) as f32)).collect();
     compile_npu40_gemm(&Npu40GemmSpec {
