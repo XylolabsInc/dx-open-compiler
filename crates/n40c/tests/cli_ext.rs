@@ -303,5 +303,14 @@ fn cli_ext_xyloq_writers_emit_verified_xyloq_bundles() {
     );
     n40c_ext::verify_xyloq_bundle(&onnx_xq).expect("verify onnx xyloq");
 
+    let out = Command::new(n40c_bin())
+        .arg("check-onnx-pack")
+        .arg(&onnx_path)
+        .arg(&onnx_xq)
+        .args(["--samples", "2", "--min-cosine", "0.98"])
+        .output()
+        .expect("run check-onnx-pack xyloq");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
     let _ = std::fs::remove_dir_all(&base);
 }

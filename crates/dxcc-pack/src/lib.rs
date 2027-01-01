@@ -11,6 +11,7 @@ pub mod pool;
 pub mod schema;
 pub mod xylo_ext;
 
+pub use dx_pack::xyloq_layout::XYLOQ_MAGIC;
 pub use bundle::{BuildReport, DxPackBuilder, DxPackReader, DxPackValidator, GraphMetaPayload, ValidationReport};
 pub use convert::{ConvertOptions, convert_dir_to_dxpack, infer_graph_role};
 pub use format::{

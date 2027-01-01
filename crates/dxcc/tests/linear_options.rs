@@ -7,6 +7,39 @@ use dxcc_container::Dxnn;
 use std::process::Command;
 
 #[test]
+fn sim_and_check_read_linear_graphs_from_bundles() {
+    let dir = std::env::temp_dir().join(format!("dxcc-linear-bundle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dxcc = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dxcc")).current_dir(&dir).args(args).output().unwrap()
+    };
+    let run = |args: &[&str]| {
+        let out = dxcc(args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    run(&["testgen", "--k", "64", "--n", "64", "--flat", "-o", "."]);
+    run(&["compile", "model.onnx", "--calib", "calib.npy", "-o", "linear.dxnn"]);
+    std::fs::write(dir.join("arch.json"), r#"{"family":"Vision","model_name":"linear"}"#).unwrap();
+    run(&["sim", "linear.dxnn", "--input", "inputs.npy", "-o", "reference.npy"]);
+    let reference = std::fs::read(dir.join("reference.npy")).unwrap();
+    for bundle in ["linear.dxpack", "linear.xyloq"] {
+        run(&["bundle", "-o", bundle, "--arch", "arch.json", "--graph", "linear=linear.dxnn"]);
+        run(&["sim", bundle, "--input", "inputs.npy", "-o", "sim.npy"]);
+        assert_eq!(std::fs::read(dir.join("sim.npy")).unwrap(), reference);
+        run(&["check", "model.onnx", bundle, "--input", "inputs.npy"]);
+    }
+    run(&["bundle", "-o", "multi.xyloq", "--arch", "arch.json", "--graph", "a=linear.dxnn",
+        "--graph", "b=linear.dxnn"]);
+    let missing = dxcc(&["sim", "multi.xyloq", "--input", "inputs.npy", "-o", "sim.npy"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("specify --graph"));
+    run(&["sim", "multi.xyloq", "--graph", "b", "--input", "inputs.npy", "-o", "sim.npy"]);
+    assert_eq!(std::fs::read(dir.join("sim.npy")).unwrap(), reference);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn compile_modes_preserve_weights_shapes_and_host_scales() {
     let dir = std::env::temp_dir().join(format!("dxcc-projections-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -28,7 +28,7 @@ members = [
 [workspace.package]
 version = "0.6.2"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.101"
 license = "Apache-2.0"
 authors = ["Jiyong Youn (hletrd), Xylolabs Inc."]
 repository = "https://github.com/XylolabsInc/xylo-npu-compiler"
@@ -37,6 +37,7 @@ repository = "https://github.com/XylolabsInc/xylo-npu-compiler"
 xyloq = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "dd5fa256b0eff74b9579373664905542ee98b27c" }
 dx-pack = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "dd5fa256b0eff74b9579373664905542ee98b27c" }
 npu40-n40 = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "dd5fa256b0eff74b9579373664905542ee98b27c" }
+npu40-ext = { git = "https://github.com/XylolabsInc/xylo-npu-runtime", rev = "dd5fa256b0eff74b9579373664905542ee98b27c" }
 dxcc-container = { path = "crates/dxcc-container" }
 dxcc-command = { path = "crates/dxcc-command" }
 dxcc-ir = { path = "crates/dxcc-ir" }

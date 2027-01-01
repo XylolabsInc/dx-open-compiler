@@ -1588,43 +1588,70 @@ pub fn compile_onnx_file_to_n40pack(
 /// Load a compiled `.n40pack` (`onnx_pack_v1`) from bytes and run bit-exact host simulation.
 pub fn eval_onnx_pack_bytes(pack_bytes: &[u8], inputs: &[TensorF32]) -> Result<Vec<TensorF32>> {
     let reader = N40PackReader::parse(pack_bytes).map_err(|e| EmitError::Other(e.to_string()))?;
-    let plan_raw = reader
-        .read_entry(ONNX_PACK_PLAN_ENTRY)
-        .map_err(|e| EmitError::Other(e.to_string()))?;
-    let plan: OnnxPackPlan = serde_json::from_slice(&plan_raw)
-        .map_err(|e| EmitError::Other(format!("parsing onnx_pack_plan.json: {e}")))?;
-    if !(1..=ONNX_PACK_PLAN_VERSION).contains(&plan.version) {
-        return Err(EmitError::Other(format!(
-            "unsupported onnx_pack_plan version {} (newest known {ONNX_PACK_PLAN_VERSION})",
-            plan.version
-        )));
+    let entries = reader.manifest.entries.iter().map(|entry| {
+        (entry.name.as_str(), entry.dtype == Some(HostTensorDtype::Fp32))
+    });
+    OnnxPackSimulator::load(entries, |name| {
+        reader.read_entry(name).map_err(|e| EmitError::Other(e.to_string()))
+    })?.run(inputs)
+}
+
+/// A decoded ONNX bundle that can simulate multiple input frames.
+pub struct OnnxPackSimulator {
+    plan: OnnxPackPlan,
+    projections: HashMap<String, CachedNpu40Linear>,
+    host_f32: HashMap<String, Vec<f32>>,
+}
+
+impl OnnxPackSimulator {
+    /// Load a native or XyloQ bundle using the same reader as the runtime.
+    pub fn open(path: &Path) -> Result<Self> {
+        let archive = npu40_ext::N40PackArchive::open(path)
+            .map_err(|e| EmitError::Other(e.to_string()))?;
+        let entries = archive.manifest().entries.iter().map(|entry| {
+            (entry.name.as_str(), entry.dtype == Some(npu40_ext::HostTensorDtype::Fp32))
+        });
+        Self::load(entries, |name| {
+            archive.read_entry(name).map_err(|e| EmitError::Other(e.to_string()))
+        })
     }
 
-    let mut sim_projs = HashMap::new();
-    let mut host_f32_map = HashMap::new();
-    for ent in &reader.manifest.entries {
-        if ent.name.ends_with(".n40") {
-            let base = ent.name.strip_suffix(".n40").unwrap();
-            let raw = reader
-                .read_entry(&ent.name)
-                .map_err(|e| EmitError::Other(e.to_string()))?;
-            let n40 = N40File::parse(&raw).map_err(|e| EmitError::Other(e.to_string()))?;
-            let lin = CachedNpu40Linear::from_n40(&n40).map_err(EmitError::Other)?;
-            sim_projs.insert(base.to_string(), lin);
-        } else if ent.dtype == Some(HostTensorDtype::Fp32) {
-            let raw = reader
-                .read_entry(&ent.name)
-                .map_err(|e| EmitError::Other(e.to_string()))?;
-            let vals: Vec<f32> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            host_f32_map.insert(ent.name.clone(), vals);
+    fn load<'a>(
+        entries: impl Iterator<Item = (&'a str, bool)>,
+        read_entry: impl Fn(&str) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let plan: OnnxPackPlan = serde_json::from_slice(&read_entry(ONNX_PACK_PLAN_ENTRY)?)
+            .map_err(|e| EmitError::Other(format!("parsing onnx_pack_plan.json: {e}")))?;
+        if !(1..=ONNX_PACK_PLAN_VERSION).contains(&plan.version) {
+            return Err(EmitError::Other(format!(
+                "unsupported onnx_pack_plan version {} (newest known {ONNX_PACK_PLAN_VERSION})",
+                plan.version
+            )));
         }
+        let mut projections = HashMap::new();
+        let mut host_f32 = HashMap::new();
+        for (name, is_fp32) in entries {
+            if let Some(base) = name.strip_suffix(".n40") {
+                let n40 = N40File::parse(&read_entry(name)?)
+                    .map_err(|e| EmitError::Other(e.to_string()))?;
+                let linear = CachedNpu40Linear::from_n40(&n40).map_err(EmitError::Other)?;
+                projections.insert(base.to_owned(), linear);
+            } else if is_fp32 {
+                let raw = read_entry(name)?;
+                let (words, trailing) = raw.as_chunks::<4>();
+                if !trailing.is_empty() {
+                    return Err(EmitError::Other(format!("misaligned FP32 entry '{name}'")));
+                }
+                host_f32.insert(name.to_owned(), words.iter().map(|&word| f32::from_le_bytes(word)).collect());
+            }
+        }
+        Ok(Self { plan, projections, host_f32 })
     }
-    eval_onnx_pack_in_memory(&plan, &sim_projs, &host_f32_map, inputs)
+
+    /// Execute one frame of inputs.
+    pub fn run(&self, inputs: &[TensorF32]) -> Result<Vec<TensorF32>> {
+        eval_onnx_pack_in_memory(&self.plan, &self.projections, &self.host_f32, inputs)
+    }
 }
 
 fn eval_onnx_pack_in_memory(

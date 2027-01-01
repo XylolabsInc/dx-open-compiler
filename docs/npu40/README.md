@@ -37,15 +37,15 @@ n40c compile-onnx-pack conv.onnx -o conv.n40pack
 n40c check-onnx-pack conv.onnx conv.n40pack
 ```
 
-To build from source (Linux or macOS), install Rust 1.100 or newer and a C compiler, clone the repository, and run `./scripts/npu40/install.sh`. See [docs/install.md](install.md).
+To build from source (Linux or macOS), install Rust 1.101 or newer and a C compiler, clone the repository, and run `./scripts/npu40/install.sh`. See [docs/install.md](install.md).
 
 ## Common workflows
 
-Compile an ONNX model for `npu40-rt`:
+Compile and check a XyloQ ONNX bundle for `npu40-rt`.
 
 ```sh
-n40c compile-onnx-pack model.onnx -o model.n40pack --calib calib.npy
-n40c check-onnx-pack model.onnx model.n40pack
+n40c compile-onnx-pack model.onnx -o model.xyloq --calib calib.npy
+n40c check-onnx-pack model.onnx model.xyloq
 ```
 
 Compile a Hugging Face LLM checkpoint:

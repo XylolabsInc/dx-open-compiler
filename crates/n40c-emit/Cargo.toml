@@ -19,6 +19,7 @@ n40c-quant.workspace = true
 n40c-calib.workspace = true
 n40c-target.workspace = true
 n40c-sim.workspace = true
+npu40-ext.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

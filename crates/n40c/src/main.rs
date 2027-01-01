@@ -63,7 +63,7 @@ use n40c_emit::{
     compile_gemma4_mm_dir, compile_gemma4_to_n40pack_calibrated,
     compile_llama_to_n40pack_calibrated, compile_onnx_file_to_n40pack,
     compile_raon_to_n40pack_calibrated, eval_gemma4_n40pack_chunks, eval_llm_n40pack_chunks,
-    eval_onnx_pack_bytes, eval_raon_n40pack_chunks, export_gemma4_layer0_probes,
+    eval_raon_n40pack_chunks, export_gemma4_layer0_probes,
     export_layer0_silicon_probes, forward_gemma4_audio_fp32, forward_gemma4_fp32_with_hooks,
     forward_gemma4_unified_audio_fp32, forward_gemma4_unified_vision_fp32,
     forward_gemma4_vision_fp32, is_gemma4_config_json, is_raon1_nano_config_json,
@@ -1067,7 +1067,7 @@ enum Command {
         prefill_batch: usize,
     },
 
-    /// Compile any single- or multi-input ONNX model into an NPU-executable .n40pack bundle.
+    /// Compile ONNX into an NPU-executable .xyloq or .n40pack bundle.
     ///
     /// Dense `Conv2d` (`1x1` and `kxk` via tiled `im2col`) and `Linear`/`Gemm` layers compile to
     /// PCIe NPU card GEMM `.n40` subgraphs, while depthwise convolutions,
@@ -1076,7 +1076,7 @@ enum Command {
     CompileOnnxPack {
         /// Input ONNX model file.
         model: PathBuf,
-        /// Output .n40pack file path.
+        /// Output .xyloq or .n40pack file path.
         #[arg(short, long)]
         output: PathBuf,
         /// Optional float32 .npy calibration samples (batch on axis 0; repeatable or comma-separated for multi-input ONNX).
@@ -1111,11 +1111,11 @@ enum Command {
         json_out: Option<PathBuf>,
     },
 
-    /// Compare FP32 ONNX output against simulated execution of an ONNX .n40pack bundle.
+    /// Compare FP32 ONNX output against a simulated .xyloq or .n40pack bundle.
     CheckOnnxPack {
         /// Reference ONNX model file.
         model: PathBuf,
-        /// Compiled .n40pack file.
+        /// Compiled .xyloq or .n40pack file.
         pack: PathBuf,
         /// Optional float32 .npy evaluation input(s), comma-separated or repeatable for multi-input models.
         #[arg(long = "inputs", value_delimiter = ',')]
@@ -5519,8 +5519,8 @@ fn run_cli(cli: Cli, compile_args: Option<&ArgMatches>) -> Result<()> {
                 .collect();
             let input_refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
             let eval_samples = load_calibration_samples_multi(&input_refs, &input_shapes, samples)?;
-            let pack_bytes =
-                std::fs::read(&pack).with_context(|| format!("reading {}", pack.display()))?;
+            let simulator = n40c_emit::onnx_pack::OnnxPackSimulator::open(&pack)
+                .with_context(|| format!("opening {}", pack.display()))?;
             let mut cos_sum = 0.0f64;
             let mut cos_min = 1.0f64;
             let mut pcc_sum = 0.0f64;
@@ -5531,7 +5531,7 @@ fn run_cli(cli: Cli, compile_args: Option<&ArgMatches>) -> Result<()> {
                     feed.insert(vid, tensor.clone());
                 }
                 let fp32 = n40c_calib::eval_graph_f32(&graph, &feed).map_err(anyhow::Error::msg)?;
-                let pack_outs = eval_onnx_pack_bytes(&pack_bytes, sample)?;
+                let pack_outs = simulator.run(sample)?;
                 let mut ref_flat = Vec::new();
                 let mut got_flat = Vec::new();
                 for &vid in &graph.outputs {

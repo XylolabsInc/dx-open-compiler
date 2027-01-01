@@ -9,7 +9,8 @@ use dxcc_command::{decode, fields};
 use dxcc_container::Dxnn;
 use dxcc_emit::{KSplit, LinearOptions, Options, Profile, compile_graph_with};
 use dxcc_quant::{ActivationCalibrator, MinMaxCalibrator, PercentileCalibrator, weight_quantizer};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 mod graphs;
 mod vla_row;
@@ -143,9 +144,12 @@ enum Cmd {
         #[arg(long)]
         compile_version: Option<String>,
     },
-    /// Run a linear-layer file on the host with the device's INT8 arithmetic
+    /// Run a linear graph from a DXNN, DXPack or XyloQ file with the device's INT8 arithmetic
     Sim {
         file: PathBuf,
+        /// Graph name for a bundle with multiple graphs
+        #[arg(long)]
+        graph: Option<String>,
         /// Inputs (.npy, one row per sample)
         #[arg(long)]
         input: PathBuf,
@@ -156,10 +160,13 @@ enum Cmd {
     },
     /// Word-level difference of two command streams
     Diff { a: PathBuf, b: PathBuf },
-    /// Compare a compiled file with the float ONNX model (tract) on given inputs
+    /// Compare a linear graph from a DXNN, DXPack or XyloQ file with the float ONNX model
     Check {
         model: PathBuf,
         file: PathBuf,
+        /// Graph name for a bundle with multiple graphs
+        #[arg(long)]
+        graph: Option<String>,
         /// Inputs (.npy, one row per sample)
         #[arg(long)]
         input: PathBuf,
@@ -834,6 +841,23 @@ fn target(name: &str) -> Result<Box<dyn dxcc_target::Target>> {
     dxcc_target::by_name(name).with_context(|| format!("unknown target {name}"))
 }
 
+fn read_linear_graph(path: &Path, graph: Option<&str>) -> Result<Dxnn> {
+    let mut magic = [0; 8];
+    std::fs::File::open(path)?.read_exact(&mut magic)?;
+    if magic.starts_with(dxcc_pack::DXPK_MAGIC) || &magic == dxcc_pack::XYLOQ_MAGIC {
+        let bundle = dxcc_pack::DxPackReader::open(path)?;
+        let name = match (graph, bundle.manifest().graphs.as_slice()) {
+            (Some(name), _) => name,
+            (None, [only]) => only.name.as_str(),
+            (None, []) => bail!("bundle contains no graphs"),
+            (None, _) => bail!("bundle contains multiple graphs; specify --graph"),
+        };
+        return Ok(bundle.reconstruct_dxnn(name)?);
+    }
+    anyhow::ensure!(graph.is_none(), "--graph requires a DXPack or XyloQ bundle");
+    Ok(Dxnn::read(path)?)
+}
+
 fn rows(a: &npy::Array) -> Result<Vec<Vec<f32>>> {
     let n = *a.shape.first().context("empty array")?;
     if n == 0 {
@@ -1162,9 +1186,9 @@ fn main() -> Result<()> {
                 bail!("{} differs ({} vs {} B)", file.display(), out.len(), raw.len());
             }
         }
-        Cmd::Sim { file, input, output, target: t } => {
+        Cmd::Sim { file, graph, input, output, target: t } => {
             let tg = target(&t)?;
-            let lin = decode_linear(tg.as_ref(), &Dxnn::read(&file)?)?;
+            let lin = decode_linear(tg.as_ref(), &read_linear_graph(&file, graph.as_deref())?)?;
             let xs = rows(&npy::read(&input)?)?;
             let mut out = Vec::new();
             for x in &xs {
@@ -1828,9 +1852,9 @@ fn main() -> Result<()> {
                 bail!("reference mismatch");
             }
         }
-        Cmd::Check { model, file, input, target: t, device } => {
+        Cmd::Check { model, file, graph, input, target: t, device } => {
             let tg = target(&t)?;
-            let lin = decode_linear(tg.as_ref(), &Dxnn::read(&file)?)?;
+            let lin = decode_linear(tg.as_ref(), &read_linear_graph(&file, graph.as_deref())?)?;
             let xs = rows(&npy::read(&input)?)?;
             let fm = dxcc_calib::FloatModel::load(&model, &lin.input_shape, &[])?;
             let dev = device.map(|p| npy::read(p).and_then(|a| rows(&a))).transpose()?;

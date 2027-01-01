@@ -28,16 +28,20 @@ Compilers for two NPU backends, both feeding [xylo-npu-runtime](https://github.c
   bundles for the npu40 backend (a PCIe NPU card and a USB NPU stick); see
   [docs/npu40/README.md](docs/npu40/README.md).
 
-Both write [XyloQ](#xyloq) bundles when the output name ends in `.xyloq`.
+Both write [XyloQ](#npu40-and-xyloq) bundles when the output name ends in `.xyloq`.
 
 ## npu40 and XyloQ
 
 `n40c` installs with `scripts/npu40/install.sh` (prebuilt Linux x86-64 binaries in the release; aarch64 archives are attached for manual download); commands are in [docs/npu40/README.md](docs/npu40/README.md).
-XyloQ 1.0 is one bundle format for both backends: any `dxcc` bundle or
-`convert-dir` command and any `n40c` command that writes a bundle produces it
-when the output ends in `.xyloq`, and both runtimes accept it wherever they
-accept `.dxpack` or `.n40pack`. `n40c`'s read-only inspect commands still take
-`.n40pack`.
+XyloQ 1.0 is one bundle format for both backends. Pass an output ending in
+`.xyloq` to `dxcc bundle`, `dxcc convert-dir` or an `n40c` bundle writer, then
+run the bundle with the runtime for its target. For linear graphs, `dxcc sim`
+and `dxcc check` accept bundle paths and take `--graph NAME` to select a
+graph from a bundle with multiple graphs. For npu40 ONNX bundles, use
+`n40c check-onnx-pack MODEL.onnx BUNDLE.xyloq`. For general bundle inspection,
+use the runtime's `xyloq info` and `xyloq verify` commands.
+Follow the [cross-backend smoke test](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/xyloq-e2e.md)
+to reproduce both runs without hardware.
 
 ## Quickstart with agents
 
@@ -69,7 +73,7 @@ sample 3: cos(sim, fp32) 0.999982 rel_rms 6.655e-3
 
 The cosine (`cos(sim, fp32)`) is 1 when the compiled model gives the same output as the float one, and `rel_rms` is the relative error. `linear.dxnn` is ready for the card; [xylo-npu-runtime](https://github.com/XylolabsInc/xylo-npu-runtime) runs it there.
 
-On macOS, or to build it yourself, install Rust 1.100 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/architecture.md](docs/architecture.md) explains the pipeline.
+On macOS, or to build it yourself, install Rust 1.101 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/architecture.md](docs/architecture.md) explains the pipeline.
 
 ## Compile and check a model
 

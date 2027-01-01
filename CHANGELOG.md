@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `dxcc sim` and `dxcc check` read linear graphs directly from DXPack and XyloQ bundles.
+- `n40c check-onnx-pack` reads XyloQ ONNX bundles and prepares simulator weights once for all input frames.
+
 ## 0.12.1
 
 Before publishing the Linux archives for x86-64 and aarch64, the release workflow now runs `n40c probe-suite` and checks that each program starts with `.N40`. Programs built with v0.12.0 still work.
