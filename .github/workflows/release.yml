@@ -28,6 +28,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Build and pack
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           arch=$(uname -m)
@@ -36,6 +38,11 @@ jobs:
           export CARGO_INCREMENTAL=0
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/build/xylo-npu-compiler --remap-path-prefix=$HOME/.cargo=/cargo"
           CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build -q --locked --release -p dxcc -p dxcc-sim -p n40c
+          cargo test --locked -p dxcc --test release_version
+          reported=$("$RUNNER_TEMP/target/release/dxcc" --version)
+          test "${reported%% *}" = dxcc
+          reported=${reported#dxcc }
+          test "${reported%% *}" = "${RELEASE_TAG#v}"
           mkdir -p out
           pack() {  # pack NAME BIN...
             local name=$1 stage="$RUNNER_TEMP/stage-$1"
