@@ -37,12 +37,11 @@ jobs:
           cargo bundle-licenses --format yaml --output "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" >/dev/null 2>&1
           export CARGO_INCREMENTAL=0
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/build/xylo-npu-compiler --remap-path-prefix=$HOME/.cargo=/cargo"
-          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build -q --locked --release -p dxcc -p dxcc-sim -p n40c
-          cargo test --locked -p dxcc --test release_version
-          reported=$("$RUNNER_TEMP/target/release/dxcc" --version)
-          test "${reported%% *}" = dxcc
-          reported=${reported#dxcc }
-          test "${reported%% *}" = "${RELEASE_TAG#v}"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cargo build -q --locked --release -p dxcc -p dxcc-sim -p n40c
+          cargo test --locked --release -p dxcc --test release_version
+          version=${RELEASE_TAG#v}
+          commit=$(git rev-parse HEAD)
           mkdir -p out
           pack() {  # pack NAME BIN...
             local name=$1 stage="$RUNNER_TEMP/stage-$1"
@@ -51,6 +50,11 @@ jobs:
             for bin in "$@"; do
               cp "$RUNNER_TEMP/target/release/$bin" "$stage/"
               strip --strip-debug "$stage/$bin"
+              expected="$bin $version"
+              if [ "$bin" = dxcc ]; then expected="$expected (commit ${commit:0:12})"; fi
+              reported=$("$stage/$bin" --version)
+              printf '%s\n' "$reported"
+              test "$reported" = "$expected"
             done
             cp LICENSE NOTICE "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" "$stage/"
             tar -C "$stage" -czf "out/$name-linux-$arch.tar.gz" "$@" LICENSE NOTICE THIRD-PARTY-LICENSES.txt
@@ -58,7 +62,6 @@ jobs:
           pack dx-open-compiler dxcc dxcc-sim
           pack npu40-open-compiler n40c
           n40c="$RUNNER_TEMP/stage-npu40-open-compiler/n40c"
-          "$n40c" --version
           "$n40c" probe-suite --out "$RUNNER_TEMP/probes"
           for program in "$RUNNER_TEMP"/probes/*.n40; do
             test "$(head -c 4 "$program")" = '.N40'

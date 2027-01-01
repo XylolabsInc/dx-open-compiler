@@ -40,8 +40,14 @@ and `dxcc check` accept bundle paths and take `--graph NAME` to select a
 graph from a bundle with multiple graphs. For npu40 ONNX bundles, use
 `n40c check-onnx-pack MODEL.onnx BUNDLE.xyloq`. For general bundle inspection,
 use the runtime's `xyloq info` and `xyloq verify` commands.
-Follow the [cross-backend smoke test](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/xyloq-e2e.md)
-to reproduce both runs without hardware.
+The [XyloQ smoke test](https://github.com/XylolabsInc/xylo-npu-runtime/blob/v0.17.0/docs/xyloq-e2e.md)
+passed end to end in simulation on both backends. On a small linear model,
+the minimum cosine similarity to FP32 was 0.999961 on DX-M1 and 0.999134 on
+npu40. Card runs covered DX-M1 runtime cases only, including one fixture
+reproduced with runtime v0.16.1. The XyloQ bundle and npu40 still await card runs.
+
+[Compiler v0.13.0](https://github.com/XylolabsInc/xylo-npu-compiler/releases/tag/v0.13.0)
+provides Linux x86-64 and aarch64 archives for both backends.
 
 ## Quickstart with agents
 

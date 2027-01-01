@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
 
 - `dxcc sim` and `dxcc check` read linear graphs directly from DXPack and XyloQ bundles.
 - `n40c check-onnx-pack` reads XyloQ ONNX bundles and prepares simulator weights once for all input frames.
@@ -29,7 +29,7 @@ Two DX-M1 command forms that finished in the simulator and hung the card are no 
 
 ## 0.7.0 to 0.10.0
 
-`dxcc` had no releases with these numbers. 0.10.0 is the first release of the npu40 compiler, made before it moved into this repository, and the `n40c` crates still carry that version.
+`dxcc` had no releases with these numbers. 0.10.0 is the first release of the npu40 compiler, made before it moved into this repository, and the npu40 compiler libraries keep their own versions.
 
 ## 0.6.2
 

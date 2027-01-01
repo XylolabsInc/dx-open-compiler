@@ -37,22 +37,22 @@ Prerequisites:
 
 ```sh
 uname -sm                  # Linux x86_64, or Darwin for a source build
-rustc --version            # rustc 1.98.0 or newer (rust-version in Cargo.toml)
+rustc --version            # rustc 1.101.0 or newer (rust-version in Cargo.toml)
 git --version              # any git
 cc --version | head -n 1   # any C compiler; zstd-sys and tract-linalg call it
 df -Pk . | awk 'NR==2 {print ($4 >= 4194304) ? "disk-ok" : "need 4 GiB"}'   # disk-ok
 ```
 
-Install the `v0.4.1` release. `--locked` builds the dependency versions in
+Install the `v0.13.0` release. `--locked` builds the dependency versions in
 `Cargo.lock`:
 
 ```sh
-git clone --branch v0.4.1 --depth 1 https://github.com/XylolabsInc/dx-open-compiler.git
-cd dx-open-compiler
+git clone --branch v0.13.0 --depth 1 https://github.com/XylolabsInc/xylo-npu-compiler.git
+cd xylo-npu-compiler
 prefix="$HOME/.local"                                        # any writable directory
 cargo install --locked --path crates/dxcc --root "$prefix"
 export PATH="$prefix/bin:$PATH"
-dxcc --version                                               # dxcc 0.4.1 and the commit
+dxcc --version                                               # dxcc 0.13.0 and the commit
 ```
 
 Smoke test, no card. It generates a one-layer ONNX model, compiles it,
