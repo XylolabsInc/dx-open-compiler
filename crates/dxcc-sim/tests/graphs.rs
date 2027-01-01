@@ -1559,3 +1559,42 @@ fn large_legacy_pixel_input_stays_in_its_bank() {
     let output_bytes = g.memory.iter().find(|r| r.name == "OUTPUT").unwrap().size;
     Program::decode(&g.rmap, InputKind::F32, g.input.size, output_bytes, g.weight.len()).unwrap();
 }
+
+#[test]
+fn temporal_steps_drain_and_reload_bit_match_host_model_bit_exact() {
+    use dxcc_target::m1a_check::unverified;
+    use dxcc_target::m1a_conv::conv_steps;
+
+    // 1D stride-2 3x3 convolution hitting temporal_steps with 2 output-channel tiles x 2 column
+    // tiles (4 steps), verified bit-exact in dxcc-sim for both FP32 output and INT8 output.
+    let spec = ConvSpec { c: 1024, n: 128, h: 1, w: 260, k: 3, s: 2, depthwise: false };
+    for int8_out in [false, true] {
+        let steps = conv_steps(spec, false, int8_out).unwrap();
+        assert_eq!(steps.len(), 4, "int8_out={int8_out}");
+        assert!(steps[0].single(), "int8_out={int8_out}");
+
+        let cnn = if int8_out {
+            let tail = ConvSpec { c: 128, n: 64, h: 1, w: 130, k: 1, s: 1, depthwise: false };
+            cnn_graph(
+                vec![image(1024, 1, 260, -3.0), image(128, 1, 130, -5.0), Image { fp32: true, ..image(64, 1, 130, 0.0) }],
+                vec![noise_conv(0, 1, spec, -5.0, true), noise_conv(1, 2, tail, 0.0, false)],
+            )
+        } else {
+            cnn_graph(
+                vec![image(1024, 1, 260, -3.0), Image { fp32: true, ..image(128, 1, 130, 0.0) }],
+                vec![noise_conv(0, 1, spec, 0.0, false)],
+            )
+        };
+        let cmds = run_cnn(&cnn);
+        assert_eq!(unverified(&cmds), Vec::<String>::new(), "int8_out={int8_out}");
+
+        let layer_cmds: Vec<_> = cmds.iter().filter(|c| c.high(2) == 3).collect();
+        assert_eq!(layer_cmds.len(), 8, "int8_out={int8_out}");
+        assert!(layer_cmds.iter().step_by(2).all(|c| c.get(139) == 0), "int8_out={int8_out}: compute must not attach store");
+        assert_eq!(layer_cmds[1].get(125), 0);
+        assert_eq!(layer_cmds[3].get(125), 0);
+        assert_eq!(layer_cmds[5].get(125), 0);
+        assert_eq!(layer_cmds[7].get(125), 2);
+        assert_eq!(layer_cmds[2].get(125) & 4, 4, "int8_out={int8_out}: step before tile reload must set w125 bit 2");
+    }
+}

@@ -638,6 +638,8 @@ impl<'a> Machine<'a> {
         let second = v.second.map(|at| self.sram(at, 4 * v.operand_count(), Kind::F32, 120)).transpose()?;
         let mut dst = if v.output_kind == Kind::F32 { f32::NAN.to_le_bytes().repeat(v.count) } else { vec![0; v.count] };
         let mut lanes = vec![0; v.count.div_ceil(LANES)];
+        // DX-M1's FP32 vector multiply and scale write zero products as +0.
+        let clear_zero_sign = matches!(v.function, Function::Mul | Function::Scale(_));
         for i in 0..v.valid {
             let (at, out) = v.rows.as_ref().map_or((i, i), |r| {
                 let (row, group, lane) = (i / r.width % r.rows, i / (r.width * r.rows), i % r.width);
@@ -663,6 +665,7 @@ impl<'a> Machine<'a> {
                 dst[out] = fp24::code(y) as u8;
                 mark(&mut lanes, out, true);
             } else {
+                let y = if clear_zero_sign && y == 0.0 { 0.0 } else { y };
                 dst[4 * out..4 * out + 4].copy_from_slice(&y.to_le_bytes());
             }
         }

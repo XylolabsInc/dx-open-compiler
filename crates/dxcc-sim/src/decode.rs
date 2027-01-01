@@ -1305,8 +1305,8 @@ impl Words<'_> {
             self.expect(125 + b, 1)?;
             self.ensure(
                 134 + b,
-                load.is_some_and(|t| matches!(t.region, Region::Output)),
-                "paired compaction needs an OUTPUT load on each PE",
+                load.map_or(self.raw(120 + b) & 255 == if b == 0 { 12 } else { 14 }, |t| matches!(t.region, Region::Output)),
+                "paired compaction needs an OUTPUT load or resident scores",
             )?;
             let store_channels = if self.raw(139 + b) == 0 { LANES } else { 16 * self.high(86 + b) };
             self.expect(94 + b, store_channels << 16)?;
@@ -1449,7 +1449,14 @@ impl Words<'_> {
             self.expect(85 + pe, (if short { requested } else { units }) << 16)?;
             self.one_of(125 + pe, if op == 0x4080 || op == 0x8080 && self.raw(113 + pe) != 0 { &[1, 5] } else { &[1] })?;
             if matches!(op, 0x4080 | 0xc080) {
-                self.expect(17, 1.0f32.to_bits() as usize)?;
+                // Single-PE plane packing adds a scaled source to a
+                // dequantized high plane. Broadcast and paired adds stay strict.
+                if op == 0x4080 && self.raw(205) == NO_BANKS && self.raw(75) == 0 && b == 13 && d == 14 && self.raw(87) == 1 {
+                    self.one_of(17, &[1.0f32.to_bits(), 1000.0f32.to_bits(), 31750.0f32.to_bits()])?;
+                    scale = fp24::truncate(self.finite(17)?);
+                } else {
+                    self.expect(17, 1.0f32.to_bits() as usize)?;
+                }
                 self.expect(18, 0)?;
             } else {
                 scale = fp24::truncate(self.finite(17)?);
@@ -1516,7 +1523,10 @@ impl Words<'_> {
                 0xc080 => Op::Subtract,
                 0x8080 => Op::Multiply,
                 0x1080 | 0x5080 => {
-                    let shifts = if op == 0x1080 && self.raw(71) == 0 && self.raw(177) == 0x8001_0004 {
+                    // The frame FFN uses three unshifted tables on one PE.
+                    // A shifted normalization table must still provide its controls.
+                    let frame_table = self.raw(177) == 0x8001_0000 && a == 0 && (2..=4).contains(&d) && (72..=74).all(|i| self.raw(i) == 0);
+                    let shifts = if op == 0x1080 && self.raw(71) == 0 && (self.raw(177) == 0x8001_0004 || frame_table) {
                         None
                     } else {
                         self.expect(71, 1)?;
@@ -1553,7 +1563,7 @@ impl Words<'_> {
     }
 
     fn softmax_width(&self, width: usize) -> bool {
-        self.raw(205) != NO_BANKS && softmax_width(width)
+        self.raw(205) != NO_BANKS && (softmax_width(width) || width == 9 && self.raw(125) == 1 && self.raw(210) == 1)
     }
 
     /// Words 17 and 21 scale the operands in the first and last bank of word 120. An operation with
@@ -2940,11 +2950,11 @@ impl Step {
 }
 
 fn softmax_width(width: usize) -> bool {
-    matches!(width, 189 | 1500)
+    matches!(width, 189 | 784 | 1200 | 1500)
 }
 
 pub(crate) fn check_softmax(steps: &[Step], commands: &[Command]) -> Result<()> {
-    use crate::sram::Op::{Multiply, Reduce, Subtract, Table};
+    use crate::sram::Op::{Multiply, Reduce, Square, Subtract, Table};
 
     let mut i = 0;
     while let Some(step) = steps.get(i) {
@@ -2961,22 +2971,29 @@ pub(crate) fn check_softmax(steps: &[Step], commands: &[Command]) -> Result<()> 
             i += 1;
             continue;
         };
-        // a row that fits one unit needs no stages in both PEs
-        if vectors.iter().all(|v| v.rows.as_ref().is_some_and(|r| r.width == 16)) {
+        // A nine-element softmax shares the compact pitch of a plain 16-lane copy.
+        let narrow_softmax = commands
+            .get(i + 1)
+            .is_some_and(|next| next.high(2) == commands[i].high(2) && next.get(121) == 0x0500_0901 && next.get(206) == 0x0500_0901);
+        if !narrow_softmax && vectors.iter().all(|v| v.rows.as_ref().is_some_and(|r| r.width == 16)) {
             i += 1;
             continue;
         }
-        let Some(stages) = steps.get(i + 1..i + 7) else {
+        let squares = if commands.get(i + 4).is_some_and(|c| c.get(13) == 0xa0) { 3 } else { 0 };
+        let refine = squares != 0 && commands.get(i + 6 + squares).is_some_and(|c| c.get(75) == 0);
+        let end = i + 7 + squares + if refine { 2 } else { 0 };
+        let Some(stages) = steps.get(i + 1..end) else {
             return Err(error(83, "paired softmax sequence is incomplete"));
         };
-        if commands[i + 1..i + 7].iter().any(|c| c.high(2) != commands[i].high(2)) {
+        if commands[i + 1..end].iter().any(|c| c.high(2) != commands[i].high(2)) {
             return Err(error(2, "paired softmax stages disagree on the layer"));
         }
         for (pe, compact) in vectors.iter().enumerate() {
-            let ops = std::array::from_fn(|stage| match &stages[stage].compute {
+            let op = |j: usize| match &stages[j].compute {
                 Compute::Sram(ops) if ops.len() == 2 => ops.get(pe),
                 _ => None,
-            });
+            };
+            let ops = [0, 1, 2, 3 + squares, 4 + squares, stages.len() - 1].map(op);
             let [Some(max), Some(sub), Some(exp), Some(sum), Some(recip), Some(mul)] = ops else {
                 return Err(error(83 + pe * PE1, "paired softmax needs both PEs at every stage"));
             };
@@ -2985,7 +3002,7 @@ pub(crate) fn check_softmax(steps: &[Step], commands: &[Command]) -> Result<()> 
             };
             let pitch = width.next_multiple_of(16);
             let short = pe == 1 && compact.count + pitch == max.count;
-            let geometry = softmax_width(width)
+            let geometry = (softmax_width(width) || narrow_softmax && width == 9)
                 && commands[i + 1].get(121) == commands[i + 1].get(206)
                 && commands[i + 1].get(122) == commands[i + 1].get(207)
                 && compact.rows.as_ref().is_some_and(|r| r.width == pitch)
@@ -3009,15 +3026,44 @@ pub(crate) fn check_softmax(steps: &[Step], commands: &[Command]) -> Result<()> 
             {
                 return Err(error(13, "paired softmax stages disagree on the operation or layout"));
             }
-            if [max.src, sub.src, exp.src, sum.src, recip.src, mul.src] != [compact.dest, max.src, sub.dst, exp.dst, sum.dst, exp.dst]
+            let mut num = exp.dst;
+            for stage in 3..3 + squares {
+                let Some(sq) = op(stage) else {
+                    return Err(error(13, "paired softmax square needs both PEs"));
+                };
+                if !matches!(width, 784 | 1200) || !matches!(sq.op, Square) || sq.src != num || sq.count != max.count {
+                    return Err(error(13, "invalid paired softmax square"));
+                }
+                num = sq.dst;
+            }
+            let mut inverse = recip.dst;
+            if refine {
+                let (Some(product), Some(update)) = (op(5 + squares), op(6 + squares)) else {
+                    return Err(error(13, "paired reciprocal refinement needs both PEs"));
+                };
+                let valid = |alu: &crate::sram::Alu, src, scale, bias| {
+                    matches!(alu.op, Multiply)
+                        && alu.count == recip.count
+                        && alu.layout.is_none()
+                        && alu.repeat == alu.count
+                        && alu.src == src
+                        && alu.rhs == Some(recip.dst)
+                        && (alu.scale, alu.bias, alu.other) == (scale, bias, 1.)
+                };
+                if !valid(product, sum.dst, 1., 0.) || !valid(update, product.dst, -1., 2.) || [product.dst, update.dst].contains(&num) {
+                    return Err(error(13, "invalid paired reciprocal refinement"));
+                }
+                inverse = update.dst;
+            }
+            if [max.src, sub.src, exp.src, sum.src, recip.src, mul.src] != [compact.dest, max.src, sub.dst, num, sum.dst, num]
                 || sub.rhs != Some(max.dst)
-                || mul.rhs != Some(recip.dst)
+                || mul.rhs != Some(inverse)
             {
                 return Err(error(120 + pe * PE1, "paired softmax stages disagree on operand banks"));
             }
         }
         let one = 1f32.to_bits();
-        for (stage, factor) in [(2, one), (3, 0), (5, 0), (6, one)] {
+        for (stage, factor) in [(2, one), (3, 0), (5 + squares, 0), (stages.len(), one)] {
             let words = &commands[i + stage];
             if words.get(17) != one || words.get(18) != 0 || words.get(21) != factor {
                 return Err(Error::Command { command: i + stage, word: 17, reason: "paired softmax stages take unit factors".into() });
@@ -3026,7 +3072,7 @@ pub(crate) fn check_softmax(steps: &[Step], commands: &[Command]) -> Result<()> 
         if stages.iter().any(|stage| !stage.fetches.is_empty()) {
             return Err(error(130, "paired softmax uses resident operands"));
         }
-        i += 7;
+        i = end;
     }
     Ok(())
 }
@@ -3310,15 +3356,24 @@ pub(crate) fn decode_alone(index: usize, cmd: &Command, next: Option<&Command>, 
     Ok(step)
 }
 
-/// Decode a command that only moves tensors to SRAM, at least one of them from INPUT. The tensors keep their kinds.
+/// Decode a tensor prefetch from INPUT or a blocked probability gather. The tensors keep their kinds.
 fn input_prefetch(index: usize, cmd: &Command, next: Option<&Command>, limits: &Limits) -> Option<Result<Step>> {
     let from_input = |b: usize| cmd.get(134 + b) >> 28 == 4 || cmd.get(126 + b) >> 16 == 0x101;
-    if ![0, PE1].into_iter().any(from_input) {
+    // A vision probability plane is packed by gathering one 64-byte
+    // column block per row and storing those exact bytes contiguously.
+    let rows = cmd.high(134) & 0xfff;
+    let column = matches!(rows, 784 | 1200)
+        && cmd.high(134) == 0xc000 | rows
+        && cmd.low(134) == 1
+        && cmd.get(135) == rows.div_ceil(64)
+        && cmd.get(137) == 1
+        && next.is_some_and(|c| c.get(0) == CLS_STORE_INPUT && c.get(139) == 0x4001_0000 | rows && c.get(143) == cmd.get(138));
+    if !column && ![0, PE1].into_iter().any(from_input) {
         return None;
     }
     let w = Words::new(index, cmd, None, limits);
     let mut step = start(index);
-    step.kind = "prefetch-input";
+    step.kind = if column { "prefetch-output" } else { "prefetch-input" };
     Some((|| {
         w.header()?;
         w.expect(0, 0)?;

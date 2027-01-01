@@ -40,14 +40,21 @@ and `dxcc check` accept bundle paths and take `--graph NAME` to select a
 graph from a bundle with multiple graphs. For npu40 ONNX bundles, use
 `n40c check-onnx-pack MODEL.onnx BUNDLE.xyloq`. For general bundle inspection,
 use the runtime's `xyloq info` and `xyloq verify` commands.
-The [XyloQ smoke test](https://github.com/XylolabsInc/xylo-npu-runtime/blob/v0.17.0/docs/xyloq-e2e.md)
+The [XyloQ smoke test](https://github.com/XylolabsInc/xylo-npu-runtime/blob/v0.18.0/docs/xyloq-e2e.md)
 passed end to end in simulation on both backends. On a small linear model,
 the minimum cosine similarity to FP32 was 0.999961 on DX-M1 and 0.999134 on
-npu40. Card runs covered DX-M1 runtime cases only, including one fixture
-reproduced with runtime v0.16.1. The XyloQ bundle and npu40 still await card runs.
+npu40.
+One DX-M1 card ran all four frames from the compiler v0.13.0 smoke bundle.
+The runtime simulator and card produced identical 4,096-byte outputs.
+npu40 card execution is untested.
 
-[Compiler v0.13.0](https://github.com/XylolabsInc/xylo-npu-compiler/releases/tag/v0.13.0)
+[Compiler v0.14.0](https://github.com/XylolabsInc/xylo-npu-compiler/releases/tag/v0.14.0)
 provides Linux x86-64 and aarch64 archives for both backends.
+
+## DX-M1 card checks
+
+On one DX-M1, the two Qwen3-VL 2B vision frames matched simulation byte
+for byte. Vision took 1.858 s at 448×448 and 3.373 s at 640×480.
 
 ## Quickstart with agents
 

@@ -365,7 +365,7 @@ mod tests {
     fn narrow_inputs_batch_only_at_the_full_batch() {
         // Every chunk length of every S, short last chunks included: word 1 is the width's full batch or none.
         let mut seen = std::collections::BTreeSet::new();
-        for (k, full, from) in [(64usize, 0x2080_2800u32, 29u32), (128, 0x2040_2800, 25), (192, 0x2040_2800, 37)] {
+        for (k, full, from) in [(64usize, 0x2080_2800u32, 1u32), (128, 0x2040_2800, 25), (192, 0x2040_2800, 37)] {
             for n in [128, 1024, 2048] {
                 for seq in 1..=128 {
                     for c in stream(k, n, seq).1.iter().filter(|c| c.get(0) == CLS_LINEAR) {
@@ -377,6 +377,21 @@ mod tests {
             }
         }
         assert!((12..=30).all(|px| seen.contains(&(64, px))) && seen.contains(&(128, 24)) && seen.contains(&(192, 36)));
+    }
+
+    #[test]
+    fn k64_decode_keeps_only_card_matched_unbatched_shapes() {
+        for n in [128, 192, 256, 576, 768, 960, 1024, 1280, 2048] {
+            for pixels in 1..=2 {
+                let spec = LinearSpec { k: 64, n, flat_input: false };
+                let p = plan_placed(spec, pixels, Placement::default()).unwrap();
+                let cmds = tile_commands(&p, 0);
+                let matched = matches!((n, pixels), (128, 1) | (256, 2) | (960, 2));
+                let mac = cmds.iter().find(|c| c.get(0) == CLS_LINEAR).unwrap();
+                assert_eq!(mac.get(1), if matched { 0x2000_0800 } else { 0x2080_2800 });
+                assert_eq!(crate::m1a_check::unverified(&cmds).is_empty(), matched, "N={n}, pixels={pixels}");
+            }
+        }
     }
 
     #[test]

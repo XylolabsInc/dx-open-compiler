@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.0
+
+- Add packed attention, tiled projections and frame moves for Qwen3-VL 2B
+  vision on DX-M1.
+- Drain intermediate wide sums in Ling attention and preserve signed zeros
+  in shared scheduling.
+
 ## 0.13.0
 
 - `dxcc sim` and `dxcc check` read linear graphs directly from DXPack and XyloQ bundles.

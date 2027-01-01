@@ -9,7 +9,9 @@ pub mod m1a_check;
 pub mod m1a_cnn;
 pub mod m1a_conv;
 pub mod m1a_graph;
+pub mod m1a_ling3;
 pub mod m1a_pack;
+pub mod m1a_route;
 pub mod m1a_rows;
 
 #[derive(Debug, thiserror::Error)]

@@ -32,7 +32,7 @@ pub struct Head {
     pub value: f32,
 }
 
-fn command(layer: u32, class: u32, mode: u32, op: u32) -> Command {
+pub(crate) fn command(layer: u32, class: u32, mode: u32, op: u32) -> Command {
     let mut c = Command::default();
     c.set(0, class);
     c.set(1, mode);
@@ -43,7 +43,7 @@ fn command(layer: u32, class: u32, mode: u32, op: u32) -> Command {
     c
 }
 
-fn load(c: &mut Command, b: usize, addr: u32, bank: u32, len: u32, blocks: u32, pitch: u32) {
+pub(crate) fn load(c: &mut Command, b: usize, addr: u32, bank: u32, len: u32, blocks: u32, pitch: u32) {
     c.set_halves(134 + b, 0xc000 | blocks, len);
     c.set(135 + b, if blocks == 1 { len } else { pitch });
     c.set(136 + b, addr);
@@ -51,7 +51,7 @@ fn load(c: &mut Command, b: usize, addr: u32, bank: u32, len: u32, blocks: u32, 
     c.set(138 + b, sram(bank));
 }
 
-fn save(c: &mut Command, b: usize, width: u32, len: u32, addr: u32, bank: u32) {
+pub(crate) fn save(c: &mut Command, b: usize, width: u32, len: u32, addr: u32, bank: u32) {
     c.set(94 + b, width << 16);
     c.set(125 + b, 2);
     store(c, 139 + b, len, addr, sram(bank));
@@ -59,7 +59,7 @@ fn save(c: &mut Command, b: usize, width: u32, len: u32, addr: u32, bank: u32) {
 
 /// Transpose 64x64 squares, including a short last square. Alternate bank
 /// pairs so the previous square can drain while the next one transposes.
-fn transpose(cmds: &mut Vec<Command>, layer: u32, t: u32, src: u32, dst: u32) {
+pub(crate) fn transpose(cmds: &mut Vec<Command>, layer: u32, t: u32, src: u32, dst: u32) {
     let padded = t.next_multiple_of(64);
     let mut prev = 0;
     for r in (0..t).step_by(64) {
@@ -92,12 +92,12 @@ fn transpose(cmds: &mut Vec<Command>, layer: u32, t: u32, src: u32, dst: u32) {
     cmds.push(st);
 }
 
-struct Product {
-    left: u32,
-    right: u32,
-    out: u32,
-    scale: f32,
-    scores: bool,
+pub(crate) struct Product {
+    pub(crate) left: u32,
+    pub(crate) right: u32,
+    pub(crate) out: u32,
+    pub(crate) scale: f32,
+    pub(crate) scores: bool,
 }
 
 impl Product {
@@ -105,15 +105,41 @@ impl Product {
     /// is blocked [K/64,T,64]. Scores store FP32 column slices of a wider
     /// row. The value product stores a single block of context codes.
     fn emit(&self, cmds: &mut Vec<Command>, layer: u32, t: u32) {
+        self.tiles(layer, t, self.scores, |dot, store| {
+            cmds.push(dot);
+            cmds.push(store);
+        });
+    }
+
+    /// Keep the value contraction in FP32 storage when combining multiple
+    /// activation planes. Split long batches to leave two banks per result.
+    pub(crate) fn tiles(&self, layer: u32, t: u32, float: bool, mut emit: impl FnMut(Command, Command)) {
         let padded = t.next_multiple_of(64);
         let scores = self.scores;
-        let (k, width, n) = if scores { (64, padded, if t == 1500 { 128 } else { 64 }) } else { (padded, 64, 64) };
+        let resident = float && scores && matches!(t, 784 | 1200);
+        let (k, width, n) = if resident {
+            (64, padded, padded)
+        } else if scores {
+            (64, padded, if t == 1500 { 128 } else { 64 })
+        } else {
+            (padded, 64, 64)
+        };
         // At most three banks per score tile (750 x 128 floats), five
         // banks per probability tile (375 x 1536 bytes), one for the RHS.
-        let batch = if !scores && t == 1500 { 750 } else { t };
+        // A resident plane addition must fit in one bank per PE. At
+        // 1,200 rows halve the score batch too (600 × 64 floats > 128 KiB).
+        // The resident QK path instead keeps all padded columns and
+        // visits exactly the consecutive row pairs expected by softmax.
+        let batch = if resident {
+            2 * score_rows(t)
+        } else if (!scores && (t == 1500 || float)) || t == 1200 {
+            t / 2
+        } else {
+            t
+        };
         for start in (0..t).step_by(batch as usize) {
             for col in (0..width).step_by(n as usize) {
-                let mut c = if scores {
+                let mut c = if float {
                     command(layer, CLS_LINEAR, 0x2080_2200, 0x80)
                 } else {
                     let mut c = command(layer, CLS_CONV_INT8, 0x2000_0200, 0x188);
@@ -123,9 +149,11 @@ impl Product {
                     c
                 };
                 c.set_f32(17, self.scale);
-                let mut st = command(layer, if scores { CLS_STORE } else { CLS_STORE_INPUT }, 0, 0);
+                let mut st = command(layer, if float { CLS_STORE } else { CLS_STORE_INPUT }, 0, 0);
                 let split = batch.div_ceil(2);
-                for (b, row, r) in [(0, start, split), (85, start + split, batch - split)] {
+                let start = if resident { start / 2 } else { start };
+                let stride = if resident { t / 2 } else { split };
+                for (b, row, r) in [(0, start, split), (85, start + stride, batch - split)] {
                     let (src, matrix, dst) = match (scores, b) {
                         (true, 0) => (0, 4, 1),
                         (true, _) => (5, 63, 6),
@@ -134,7 +162,7 @@ impl Product {
                     };
                     let rem = (r - 1) % 32 + 1;
                     c.set(83 + b, r * 64);
-                    c.set(92 + b, 0x8120_0100);
+                    c.set(92 + b, 0x8100_0100 | (r.min(32) << 16));
                     c.set(93 + b, rem << 26 | (r - rem));
                     c.set_halves(94 + b, width, n);
                     c.set_halves(95 + b, r, 1);
@@ -144,7 +172,7 @@ impl Product {
                     c.set_halves(99 + b, k, 0x840);
                     c.set(101 + b, 0x21);
                     c.set(102 + b, 0x41_0000);
-                    if scores {
+                    if float {
                         c.set(113 + b, 0x4000_0004);
                         c.set(114 + b, n / 16);
                         c.set(115 + b, r * 4);
@@ -172,11 +200,16 @@ impl Product {
                         load(&mut c, b, self.left + row, src, r, k / 64, t);
                     }
                 }
-                cmds.push(c);
-                cmds.push(st);
+                emit(c, st);
             }
         }
     }
+}
+
+// Divide each half-frame into equal batches. The FP32 padded
+// logits of one batch must fit in a bank before row compaction.
+const fn score_rows(t: u32) -> u32 {
+    if t == 784 { 28 } else { 24 }
 }
 
 fn interpolate(breaks: [f32; 15], f: fn(f32) -> f32) -> Pwl {
@@ -190,18 +223,41 @@ fn interpolate(breaks: [f32; 15], f: fn(f32) -> f32) -> Pwl {
     table
 }
 
+/// A unary square or a pointwise product on the two SRAM strips.
+/// For the last Newton operation the left operand is 2 - x.
+fn paired_op(layer: u32, units: u32, src: u32, dst: u32, rhs: Option<u32>, complement: bool) -> Command {
+    let mut c = command(layer, CLS_ELEMENTWISE, 0x4000_0000, if rhs.is_some() { 0x8080 } else { 0xa0 });
+    c.set_f32(17, if complement { -1. } else { 1. });
+    c.set_f32(18, if complement { 2. } else { 0. });
+    c.set_f32(21, 1.);
+    for (b, base) in [(0, 0), (85, 6)] {
+        c.set(85 + b, units << 16);
+        c.set(92 + b, 0x8001_0004);
+        c.set(94 + b, 0x40_0000);
+        c.set(102 + b, 0x41_0000);
+        c.set(116 + b, units);
+        c.set(118 + b, 4);
+        c.set(120 + b, rhs.map_or(63, |r| base + r) << 24 | (base + dst) << 16 | 0x3f00 | (base + src));
+        c.set(125 + b, 1);
+    }
+    c
+}
+
 /// Compact, max, subtract, exp, sum, reciprocal, multiply & expand. A row
 /// has T live elements, p compact units and z units in OUTPUT. In particular
 /// neither reduction may count the extra lanes of the last score tile.
-fn softmax(cmds: &mut Vec<Command>, layer: u32, t: u32, scores: u32) {
+pub(crate) fn softmax(cmds: &mut Vec<Command>, layer: u32, t: u32, scores: u32, exp_eighth: Option<Pwl>) {
     let p = t.div_ceil(16);
     let z = t.next_multiple_of(64) / 16;
-    let exp = interpolate([-11., -8., -6.5, -5.4, -4.5, -3.8, -3.2, -2.65, -2.15, -1.7, -1.3, -0.94, -0.61, -0.3, 0.].map(r15), f32::exp);
+    let precise = exp_eighth.is_some();
+    let exp = exp_eighth.unwrap_or_else(|| {
+        interpolate([-11., -8., -6.5, -5.4, -4.5, -3.8, -3.2, -2.65, -2.15, -1.7, -1.3, -0.94, -0.61, -0.3, 0.].map(r15), f32::exp)
+    });
     // The reciprocal stage shifts by four bits in either direction outside
     // [16,256), covering the whole range of sums [1,T] after centering.
     let recip = interpolate(std::array::from_fn(|i| r15(16. * 2f32.powf(i as f32 * 4. / 14.))), f32::recip);
     let split = t.div_ceil(2);
-    let tile = BANK_UNITS / z;
+    let tile = if precise { score_rows(t) } else { BANK_UNITS / z };
     for start in (0..split).step_by(tile as usize) {
         let rows = (split - start).min(tile);
         let mut st = command(layer, CLS_STORE, 0, 0);
@@ -209,10 +265,10 @@ fn softmax(cmds: &mut Vec<Command>, layer: u32, t: u32, scores: u32) {
             (0x80, 0, 1, None),
             (0, 1, 2, None),
             (0xc080, 1, 3, Some(2)),
-            (0x1080, 3, 1, None),
+            (0x1080, 3, if precise { 0 } else { 1 }, None),
             (0, 1, 3, None),
             (0x1080, 3, 2, None),
-            (0x8080, 1, 3, Some(2)),
+            (0x8080, 1, 3, Some(if precise { 4 } else { 2 })),
         ]
         .into_iter()
         .enumerate()
@@ -269,6 +325,19 @@ fn softmax(cmds: &mut Vec<Command>, layer: u32, t: u32, scores: u32) {
                 }
             }
             cmds.push(c);
+            if precise && stage == 3 {
+                // Restore exp(x) from exp(x/8) while both halves are in SRAM.
+                for (src, dst) in [(0, 1), (1, 0), (0, 1)] {
+                    cmds.push(paired_op(layer, rows * p, src, dst, None, false));
+                }
+            }
+            if precise && stage == 5 {
+                // The piecewise reciprocal seed overestimates 1/s. Square
+                // its relative error with one Newton step r * (2 - s*r).
+                let n = rows.div_ceil(16);
+                cmds.push(paired_op(layer, n, 3, 0, Some(2), false));
+                cmds.push(paired_op(layer, n, 0, 4, Some(2), true));
+            }
         }
         cmds.push(st);
     }
@@ -345,7 +414,7 @@ impl Attention {
             *layer += 1;
             Product { left: at[self.q] + offset, right: kt, out: scores, scale: h.score, scores: true }.emit(cmds, *layer, t);
             *layer += 1;
-            softmax(cmds, *layer, t, scores);
+            softmax(cmds, *layer, t, scores, None);
             *layer += 1;
             probabilities(cmds, *layer, t, scores, probs, h.probability_inv)?;
             *layer += 1;

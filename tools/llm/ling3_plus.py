@@ -23,9 +23,11 @@ Graphs per layer (graphs/):
   MLA  lNN_qa   q_a|kv_a|g, 1536 -> 848                     lNN_qb    q_b with W_UK folded in,
        lNN_o    dense, 2048 -> 1536                                   256 -> 16 x (512 + 64)
   FFN  l00_mlp  the layer-0 SwiGLU (ffn2 graph)
+       lNN_router.dxnn  the layer-NN MoE router (dxcc moe-router, 1536 -> 128 masked weights)
        lNN_experts/  the 128 routed experts and the shared expert (the last entry, "shared"): one
                      ffn2 graph, table.bin and index.json (dxcc expert-table); with --slots S also
                      slots.dxnn (dxcc expert-slots)
+       moe_combine.dxnn  shared MoE weighted expert combine (dxcc moe-combine, 13888 -> 1536)
   Packed weights need whole groups of 64 outputs, so the 16 b rows of lNN_qkv and the 16 g rows
   of lNN_qa are a separate W8 shard (lNN_qkv_tail, lNN_qa_tail) after the packed rows.
   head00 .. head19  the LM head in shards of 8192 rows
@@ -660,6 +662,55 @@ class Builder:
             return lambda v: D(v.to(self.dev)).cpu()
         return lambda v: torch.from_numpy(ffn2.emulate(v.numpy(), P).astype(np.float32))
 
+    def router_graph(self, name, layer, gw, gb, scale, x):
+        """One layer's MoE router graph (dxcc moe-router): [1, H] -> [1, E] masked weights."""
+        t0 = time.time()
+        tmp = self.out / "tmp"
+        gate_p, bias_p = tmp / f"{name}_gate.npy", tmp / f"{name}_bias.npy"
+        dst = self.out / "graphs" / f"{name}.dxnn"
+        np.save(gate_p, gw.numpy().astype(np.float32))
+        np.save(bias_p, gb.numpy().astype(np.float32))
+        subprocess.run(
+            [self.a.dxcc, "moe-router", "--gate", str(gate_p), "--bias", str(bias_p), "--scale", str(scale), "-o", str(dst)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        gate_p.unlink(missing_ok=True)
+        bias_p.unlink(missing_ok=True)
+        self.record(name, [f"graphs/{name}.dxnn"], 16, [int(gw.shape[0]), int(gw.shape[1])])
+        self.manifest["graphs"][name]["kind"] = "router"
+        self.keep_check(
+            name,
+            "router",
+            x,
+            {
+                "layer": layer,
+                "scale": float(scale),
+                "n_group": int(self.cfg["n_group"]),
+                "topk_group": int(self.cfg["topk_group"]),
+                "num_experts_per_tok": int(self.cfg["num_experts_per_tok"]),
+            },
+        )
+        print(f"{name}: router {gw.shape[0]} x {gw.shape[1]} {time.time() - t0:.1f}s", flush=True)
+
+    def combine_graph(self, name):
+        """The MoE weighted expert combine graph (dxcc moe-combine): [1, 64 + (K+1)*H] -> [1, H]."""
+        t0 = time.time()
+        dst = self.out / "graphs" / f"{name}.dxnn"
+        subprocess.run([self.a.dxcc, "moe-combine", "-o", str(dst)], check=True, stdout=subprocess.DEVNULL)
+        h, k, pad = int(self.cfg["hidden_size"]), int(self.cfg["num_experts_per_tok"]), 64
+        in_len = pad + (k + 1) * h
+        self.record(name, [f"graphs/{name}.dxnn"], 0, [h, in_len])
+        self.manifest["graphs"][name]["kind"] = "combine"
+        rows = 8
+        raw_w = self.rng.uniform(0.05, 1.0, size=(rows, k)).astype(np.float32)
+        w = raw_w / raw_w.sum(axis=1, keepdims=True) * np.float32(self.cfg["routed_scaling_factor"])
+        sample = np.zeros((rows, in_len), dtype=np.float32)
+        sample[:, :k] = w
+        sample[:, pad:] = self.rng.standard_normal((rows, (k + 1) * h)).astype(np.float32)
+        self.keep_check(name, "combine", torch.from_numpy(sample), {"hidden": h, "top_k": k, "weight_pad": pad})
+        print(f"{name}: combine {in_len} -> {h} {time.time() - t0:.1f}s", flush=True)
+
     def experts(self, name, i, x, ids, w, ck, shared, imp=None, imp_sh=None):
         """The routed experts of layer i and its shared expert (w13, w2): per-expert GPTQ on the rows
         routed to it (the shared expert on every row), one expert-table graph."""
@@ -824,11 +875,14 @@ def build(a):
             ids, w = route(x, gw, gb, cfg)
             gw.numpy().astype("<f4").tofile(lp / "gate.f32")
             gb.numpy().astype("<f4").tofile(lp / "expert_bias.f32")
+            bld.router_graph(f"l{i:02}_router", i, gw, gb, cfg["routed_scaling_factor"], x)
             w13 = torch.cat([p["mlp.shared_experts.gate_proj.weight"], p["mlp.shared_experts.up_proj.weight"]])
             run_experts = bld.experts(f"l{i:02}_experts", i, x, ids, w, ck, (w13, p["mlp.shared_experts.down_proj.weight"]),
                                       a.im.experts(i) if a.im else None, (a.im.group(i, "sh13"), a.im.group(i, "sh2")) if a.im else None)
             h = h + run_experts(x, ids, w)
         print(f"layer {i} done at {time.time() - t0:.0f}s", flush=True)
+    if L > cfg["first_k_dense_replace"]:
+        bld.combine_graph("moe_combine")
     if L == cfg["num_hidden_layers"] or a.head:
         nw = ck.get("model.norm.weight")
         hw = ((ck.get("lm_head.weight").double() * nw.double()[None, :]) @ R).float()
@@ -960,6 +1014,33 @@ def compare(y, ref):
             "max_fp24_ulp": int(np.abs(order(y) - order(ref)).max())}
 
 
+def route_masked(x, gw, gb, meta):
+    """FP32 masked router weights [N, E] for rows x (numpy float32)."""
+    cfg = {
+        "n_group": meta["n_group"],
+        "topk_group": meta["topk_group"],
+        "num_experts_per_tok": meta["num_experts_per_tok"],
+        "routed_scaling_factor": meta["scale"],
+    }
+    ids, w = route(torch.from_numpy(x), torch.from_numpy(gw), torch.from_numpy(gb), cfg)
+    out = np.zeros((x.shape[0], gw.shape[0]), dtype=np.float32)
+    out[np.arange(x.shape[0])[:, None], ids.numpy()] = w.numpy()
+    return out
+
+
+def combine_ref(x, meta):
+    """FP32 MoE combine [N, H] from packed [w_0..w_{K-1}, pad.., y_0..y_{K-1}, y_shared]."""
+    h, k, pad = meta["hidden"], meta["top_k"], meta["weight_pad"]
+    w = x[:, :k]
+    ys = x[:, pad:pad + k * h].reshape(x.shape[0], k, h)
+    shared = x[:, pad + k * h:pad + (k + 1) * h]
+    out = np.zeros((x.shape[0], h), dtype=np.float32)
+    for j in range(k):
+        out += ys[:, j, :] * w[:, j:j + 1]
+    out += shared
+    return out
+
+
 def check(a):
     out = Path(a.out)
     man = json.loads((out / "manifest.json").read_text())
@@ -978,6 +1059,29 @@ def check(a):
             # shards see the same rows: values add up, a row counts as exact only as far as every shard says so
             res[name] = {k: (max if k.startswith("max") else (min if k in ("rows", "bit_exact_rows") else sum))(p[k] for p in parts)
                          for k in parts[0]}
+        elif meta["kind"] == "router":
+            lp = out / "pack" / f"l{meta['layer']:02}"
+            gw = np.fromfile(lp / "gate.f32", "<f4").reshape(g["shape"])
+            gb = np.fromfile(lp / "expert_bias.f32", "<f4")
+            ref = route_masked(x, gw, gb, meta)
+            y = sim(a.sim, out / g["files"][0], x, len(x))[:, :ref.shape[1]]
+            r = compare(y, ref)
+            nnz = (y != 0.0).sum(1)
+            sets = int((((y != 0.0) == (ref != 0.0)).all(1)).sum())
+            sum_err = float(np.abs(y.sum(1) - meta["scale"]).max())
+            r.update(
+                matched_sets=sets,
+                max_sum_err=sum_err,
+                ok=bool(np.isfinite(y).all() and (nnz >= 1).all() and (nnz <= meta["num_experts_per_tok"]).all() and sum_err < 5e-2),
+            )
+            res[name] = r
+        elif meta["kind"] == "combine":
+            ref = combine_ref(x, meta)
+            y = sim(a.sim, out / g["files"][0], x, len(x))[:, :ref.shape[1]]
+            r = compare(y, ref)
+            rel = float(np.abs(y.astype(np.float64) - ref).max() / max(float(np.abs(ref).max()), 1e-12))
+            r.update(max_rel=rel, ok=bool(np.isfinite(y).all() and rel < 2e-3))
+            res[name] = r
         else:
             P = ffn2.load_dir(out / meta["prep"])
             ref = ffn_once(x, P)
@@ -1001,7 +1105,7 @@ def check(a):
         print(name, json.dumps(res[name]), flush=True)
     (out / "check.json").write_text(json.dumps(res, indent=1) + "\n")
     (out / "manifest.json").write_text(json.dumps(man, indent=1) + "\n")
-    bad = [n for n, r in res.items() if r["bit_exact_rows"] != r["rows"]]
+    bad = [n for n, r in res.items() if not r.get("ok", r["bit_exact_rows"] == r["rows"])]
     print(json.dumps({"checks": len(res), "bit_exact": len(res) - len(bad), "differ": bad}))
     sys.exit(1 if bad else 0)
 
@@ -1019,6 +1123,11 @@ def formula_bytes(g):
     """The budget's count for a graph: weights at their width plus 8 bytes per output row."""
     by = lambda n, k, b: n * k * b // 8 + 8 * n
     b, shape = g["bits"], g["shape"]
+    if g.get("kind") == "combine":
+        return 0
+    if g.get("kind") == "router":
+        n, k = shape
+        return by(n, k, b)
     if len(shape) == 3:                       # experts [E, I, H]
         e, f, h = shape
         return e * (by(2 * f, h, b) + by(h, f, b))
@@ -1106,6 +1215,13 @@ def emulation_pairs(out, man):
                 sh = next(s for s in g["shards"] if s["tensors"] == prefix)
                 ys.append(Npu(str(out / prefix), json.loads((out / sh["scales"]).read_text()))(torch.from_numpy(x)).numpy())
             y = np.concatenate(ys, 1)
+        elif meta["kind"] == "router":
+            lp = out / "pack" / f"l{meta['layer']:02}"
+            gw = np.fromfile(lp / "gate.f32", "<f4").reshape(g["shape"])
+            gb = np.fromfile(lp / "expert_bias.f32", "<f4")
+            y = route_masked(x, gw, gb, meta)
+        elif meta["kind"] == "combine":
+            y = combine_ref(x, meta)
         else:
             y = ffn2.emulate(x, ffn2.load_dir(out / meta["prep"]))
         x.astype("<f4").tofile(out / "check" / f"{name}.x.f32")
@@ -1176,6 +1292,9 @@ def export(a):
         else:
             name = f"l{i:02}_experts"
             g = man["graphs"][name]
+            rname = f"l{i:02}_router"
+            if rname in man["graphs"]:
+                lay["router"] = {"graph": man["graphs"][rname]["files"][0]}
             lay["experts"] = {"graph": f"graphs/{name}/experts.dxnn", "table": f"graphs/{name}/table.bin",
                               "index": f"graphs/{name}/index.json", "inv_x": g["inv_x"], "k": g["k"], "bits": g["bits"]}
             own = man["graphs"].get(f"l{i:02}_shared")
@@ -1187,7 +1306,10 @@ def export(a):
     head = shards("head") if "head" in man["graphs"] else []
     if len({"shared" in lay for lay in layers if "experts" in lay}) > 1:
         raise SystemExit("some MoE layers have a shared graph and some do not")
-    (out / "ling3.json").write_text(json.dumps({"version": 2 if any("shared" in lay for lay in layers) else 1, "checkpoint": "hf", "mla_q_rows": MLA_Q_ROWS, "layers": layers, "head": head}, indent=1) + "\n")
+    pack_json = {"version": 2 if any("shared" in lay for lay in layers) else 1, "checkpoint": "hf", "mla_q_rows": MLA_Q_ROWS, "layers": layers, "head": head}
+    if "moe_combine" in man["graphs"]:
+        pack_json["combine"] = {"graph": man["graphs"]["moe_combine"]["files"][0]}
+    (out / "ling3.json").write_text(json.dumps(pack_json, indent=1) + "\n")
     host_folder(a, out, ck, q)
     emulation_pairs(out, man)
     print(json.dumps({"layers": len(layers), "head_shards": len(head), "ling3": str(out / "ling3.json")}))

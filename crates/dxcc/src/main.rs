@@ -51,6 +51,18 @@ struct LayerArgs {
     profile: String,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ResidentVector {
+    Rotary,
+    Dot,
+    Sum,
+    Max,
+    MaskedExp,
+    Reciprocal,
+    Winner,
+    ShardWinner,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Compile an ONNX model to a DXNN file
@@ -206,6 +218,14 @@ enum Cmd {
         #[arg(long)]
         two_plane: bool,
     },
+    /// Build a SmolVLA Step A graph from vla_step_a.json and calibrated NPY tensors
+    VlaStepA {
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
     /// Build the decode graph of one quantized linear layer from its tensors
     Linear {
         /// Directory with q.npy (INT8 [N, K]), s.npy and optional b.npy (FP32 [N])
@@ -325,9 +345,7 @@ enum Cmd {
         #[arg(long, default_value = "own")]
         profile: String,
     },
-    /// Run several experts of an expert table in one graph: one copy of the table's graph per
-    /// slot, all over the whole table as WEIGHT, each reading its own section and writing its own
-    /// part of the output
+    /// Build the slot graph
     ExpertSlots {
         /// The ffn2 prep directory of any expert in the table (they all compile to the table's graph)
         dir: PathBuf,
@@ -346,6 +364,143 @@ enum Cmd {
         /// Weight widths of the gate/up and down projections (W or W1,W2)
         #[arg(long)]
         bits: Option<String>,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a Ling-3.0 MoE router graph ([1, 1536] -> [1, 128] masked weights)
+    MoeRouter {
+        /// Return the ID packet only and retain the adjacent weights in device scratch.
+        #[arg(long, requires = "compact")]
+        ids_only: bool,
+        /// Use the paired resident slot layout (16 IDs and 16 weights).
+        #[arg(long)]
+        compact: bool,
+        /// Gate matrix (.npy, FP32 [128, 1536])
+        #[arg(long)]
+        gate: PathBuf,
+        /// Expert selection bias (.npy, FP32 [128])
+        #[arg(long)]
+        bias: PathBuf,
+        /// Routed scaling factor
+        #[arg(long, default_value_t = 2.5)]
+        scale: f32,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build the Ling-3.0 MoE weighted expert combine graph ([1, 13888] -> [1, 1536])
+    MoeCombine {
+        /// Use the paired resident slot layout (16 IDs and 16 weights).
+        #[arg(long)]
+        compact: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build Cut (1): fused o_proj + residual add + post-attention RMSNorm + MoE router
+    MoeOutRouter {
+        /// Directory with out_router.json, q_o/s_o/(b_o), gate.npy, bias.npy, optional post_norm_gamma.npy
+        dir: PathBuf,
+        /// Override o_proj weight width (2, 4, 5, 6, 7 or 8)
+        #[arg(long)]
+        bits: Option<u8>,
+        /// Quantize o_proj input as a single INT8 plane
+        #[arg(long)]
+        one_plane_o: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build Cut (2): fused MoE combine + residual add + RMSNorm + optional next projection
+    MoeCombineNext {
+        /// Directory with combine_next.json, optional norm_gamma.npy and q_next/s_next/(b_next).npy
+        dir: PathBuf,
+        /// Override next_proj weight width (2, 4, 5, 6, 7 or 8)
+        #[arg(long)]
+        bits: Option<u8>,
+        /// Quantize next_proj input as a single INT8 plane
+        #[arg(long)]
+        one_plane_next: bool,
+        /// Return rmsnorm(h2) in OUTPUT[0..1536] instead of raw h2 (final layer 23)
+        #[arg(long)]
+        return_normed: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build Ling-3.0 dynamic two-plane input encoder ([1, D + 64] -> [1, 2*D])
+    Ling3TwoPlane {
+        /// Hidden width D (multiple of 64, up to 16384)
+        #[arg(long, default_value_t = 1536)]
+        d: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build Ling-3.0 residual add graph ([1, 2*D] -> [1, D])
+    Ling3Add {
+        /// Hidden width D (multiple of 64, up to 32768)
+        #[arg(long, default_value_t = 1536)]
+        d: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build Ling-3.0 dynamic --plus input balance graph ([1, 2*K] -> [1, 64 + K])
+    Ling3PlusBalance {
+        /// Maximum input width K (multiple of 64, up to 32768)
+        #[arg(long, default_value_t = 2048)]
+        k: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build Ling-3.0 --plus output descale graph ([1, 64 + N] -> [1, N])
+    Ling3PlusDescale {
+        /// Chunk output width N (multiple of 64, up to 32768)
+        #[arg(long, default_value_t = 16384)]
+        n: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build Ling-3.0 rebound FP32 embedding lookup graph ([1, 64] -> [1, D], WEIGHT [1, D])
+    Ling3Embed {
+        /// Hidden width D (multiple of 16, up to 32768)
+        #[arg(long, default_value_t = 1536)]
+        d: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build Ling-3.0 dynamic RMSNorm graph ([1, 2*D] -> [1, D], taking [x | gamma])
+    Ling3Rmsnorm {
+        /// Hidden width D (multiple of 64, up to 4032)
+        #[arg(long, default_value_t = 1536)]
+        d: usize,
+        #[arg(long, default_value_t = 1e-6)]
+        eps: f32,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build Ling-3.0 exact-tie greedy argmax graph ([1, ceil64(vocab)] -> [1, 64])
+    Ling3Argmax {
+        /// Vocabulary size
+        #[arg(long, default_value_t = 157184)]
+        vocab: usize,
+        #[arg(short, long)]
+        output: PathBuf,
         #[arg(long, default_value = "own")]
         profile: String,
     },
@@ -628,6 +783,453 @@ enum Cmd {
         /// Verify every section's CRC-32 and SHA-256 digest
         #[arg(long)]
         verify: bool,
+    },
+    /// Build an NPU embedding lookup graph (embed.dxnn) and 2-plane INT8+scale arena table (embed_table.bin)
+    EmbedTable {
+        /// Raw row-major FP16 embedding table (e.g. pack/embed_head.f16)
+        #[arg(long, conflicts_with_all = ["bf16", "npy"])]
+        f16: Option<PathBuf>,
+        /// Raw row-major BF16 embedding table (e.g. pack/embed.bf16, pack/ple.bf16, or pack/token_embed.bf16)
+        #[arg(long, conflicts_with_all = ["f16", "npy"])]
+        bf16: Option<PathBuf>,
+        /// FP32 [V, D] embedding matrix (.npy)
+        #[arg(long, conflicts_with_all = ["f16", "bf16"])]
+        npy: Option<PathBuf>,
+        /// Vocabulary (row) count V (required with --f16 or --bf16)
+        #[arg(long)]
+        vocab: Option<usize>,
+        /// Embedding dimension D, 64-aligned (required with --f16 or --bf16)
+        #[arg(long)]
+        dim: Option<usize>,
+        /// Optional uniform scale folded into every row before encoding (e.g. scale_emb, Gemma 4 embed_scale, or SmolVLA text_gain)
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+        /// Also emit embed_acc.dxnn (fused embedding lookup + FP32 residual accumulate)
+        #[arg(long)]
+        with_acc: bool,
+        /// Bake this token's row into the graph's WEIGHT (card smoke test)
+        #[arg(long)]
+        bake_row: Option<usize>,
+        /// Output graph filename inside --out-dir
+        #[arg(long, default_value = "embed.dxnn")]
+        graph_name: String,
+        /// Output table filename inside --out-dir
+        #[arg(long, default_value = "embed_table.bin")]
+        table_name: String,
+        /// Output index filename inside --out-dir
+        #[arg(long, default_value = "embed_index.json")]
+        index_name: String,
+        /// Output directory receiving the graph, table, and index JSON
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a fused [1, D] RMSNorm + linear projection graph (e.g. l00_norm_qkv.dxnn)
+    NormLinear {
+        /// Directory containing in_norm_gamma.npy, q.npy, s.npy, optional b.npy, and norm_linear.json
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Use single-plane INT8 input quantization (default: two-plane)
+        #[arg(long)]
+        one_plane: bool,
+        /// Use 1-table rsqrt in RMSNorm
+        #[arg(long)]
+        fast_rsqrt: bool,
+        /// Weight width (8, 7, 6, 5, 4, or 2)
+        #[arg(long, default_value_t = 8)]
+        bits: u8,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a minimal [1, ch] FP32 pass-through copy graph for arena staging (e.g. stage_att0.dxnn)
+    StageCopy {
+        /// FP32 channel width (multiple of 64)
+        #[arg(long)]
+        ch: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Read only token indices from Ling's resident argmax
+    LingToken {
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Convert the packed road frame into the vision graph's padded device input
+    DrivingNative {
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Pad the native openpilot monitoring image from 16 to 64 channels on device
+    MonitoringPad {
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Export a WEIGHT-rebound FP32 move with a 256-byte dummy INPUT and exact OUTPUT extent
+    ResidentMove {
+        /// FP32 words per block, a positive multiple of 64
+        #[arg(long)]
+        words: usize,
+        #[arg(long, default_value_t = 1)]
+        rows: usize,
+        #[arg(long, default_value_t = 1)]
+        columns: usize,
+        /// Optional raw source bytes for a standalone replay. Resident calls replace this region.
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Qwen3-TTS device-side repetition penalty update and ID extraction
+    TtsCodes {
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// SmolVLA time join, ten-step Euler update and packed action readout
+    VlaFlow {
+        /// Six little-endian FP32 scales followed by six FP32 offsets
+        #[arg(long)]
+        affine: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Ling-3.0-tiny compressed latent attention with folded key projection
+    LingMla {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Ling-3.0-tiny causal convolution, recurrent KDA and output gate
+    LingKda {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Temperature sampling from a normalized LM head shard and a resident Gumbel row
+    SampleShard {
+        #[arg(long)]
+        width: usize,
+        #[arg(long)]
+        rows: usize,
+        #[arg(long)]
+        temperature: f32,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Export a v1 resident FP32 vector kernel
+    ResidentVector {
+        #[arg(value_enum)]
+        op: ResidentVector,
+        /// Channels, or unpadded shard count for winner
+        #[arg(long)]
+        width: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Export a fused multi-head Q/K RMSNorm + half-pair RoPE graph (`WEIGHT = [q_norm | k_norm]`)
+    ResidentQkNormRotary {
+        #[arg(long)]
+        heads: usize,
+        #[arg(long)]
+        kv_heads: usize,
+        #[arg(long)]
+        head_dim: usize,
+        #[arg(long, default_value_t = 1e-6)]
+        eps: f32,
+        /// Optional 1D FP32 q_norm gamma (.npy); defaults to all ones
+        #[arg(long)]
+        q_norm: Option<PathBuf>,
+        /// Optional 1D FP32 k_norm gamma (.npy); defaults to all ones
+        #[arg(long)]
+        k_norm: Option<PathBuf>,
+        #[arg(long)]
+        fast_rsqrt: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Whole-image Qwen3-VL rotary and matrix attention (two INT8 planes)
+    VisionAttention {
+        #[arg(long)]
+        patches: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Transpose Qwen3-VL camera K/V into the head-major resident slab
+    VisionKv {
+        #[arg(long)]
+        capacity: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Export a resident attention graph over the shared TTS/DX-M1 slab
+    ResidentAttention {
+        #[arg(long)]
+        width: usize,
+        #[arg(long)]
+        capacity: usize,
+        #[arg(long, default_value_t = 1)]
+        heads: usize,
+        #[arg(long, default_value_t = 1)]
+        kv_heads: usize,
+        #[arg(long, default_value_t = 0)]
+        residual: usize,
+        #[arg(long)]
+        packed: bool,
+        /// INT8 planes of unnormalized PV weights, or 0 for the vector control
+        #[arg(long, default_value_t = 0)]
+        pv_planes: u8,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Export logits + temperature × Gumbel noise with the noise row in WEIGHT
+    ResidentDraw {
+        /// Raw little-endian float32 noise row (may be rebound to a different table row)
+        noise: PathBuf,
+        #[arg(long)]
+        temperature: f32,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a [1, ch] FP32 per-channel scale graph (e.g. stage_att.dxnn, reboundable via mega_o_scales_table.bin)
+    StageScale {
+        /// FP32 channel width (multiple of 64); optional when --scale is provided
+        #[arg(long)]
+        ch: Option<usize>,
+        /// Optional per-channel FP32 scale vector (.npy or raw .f32); defaults to all ones
+        #[arg(long)]
+        scale: Option<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a fused [1, 2*D] residual add + RMSNorm graph (add_rmsnorm.dxnn, reboundable via rmsnorm_table.bin)
+    AddRmsnorm {
+        /// Hidden width D, a multiple of 64 up to 4032
+        #[arg(long)]
+        d: usize,
+        #[arg(long, default_value_t = 1e-6)]
+        eps: f32,
+        /// Optional per-channel FP32 gamma vector (.npy or raw .f32); defaults to all ones
+        #[arg(long)]
+        gamma: Option<PathBuf>,
+        /// Use 1-table rsqrt in RMSNorm
+        #[arg(long)]
+        fast_rsqrt: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build an on-NPU head_scale absmax normalization graph (head_norm.dxnn)
+    HeadNorm {
+        /// Per-channel FP32 head_scale vector (.npy or raw .f32, e.g. pack/head_scale.f32)
+        #[arg(long)]
+        scale: PathBuf,
+        /// Optional hidden width D check
+        #[arg(long)]
+        dim: Option<usize>,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a bit-equal pure-DMA [1, ch] FP32 copy graph for multimodal vision splice
+    VisionSplice {
+        /// FP32 channel width (multiple of 64)
+        #[arg(long)]
+        ch: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a standalone [1, D] RMSNorm graph (WEIGHT = gamma, rebindable per layer)
+    RmsnormGraph {
+        /// Channel width D (multiple of 64; uses unit gamma when --gamma is omitted)
+        #[arg(long)]
+        dim: Option<usize>,
+        /// Optional 1D FP32 gamma (.npy)
+        #[arg(long)]
+        gamma: Option<PathBuf>,
+        #[arg(long, default_value_t = 1e-6)]
+        eps: f32,
+        #[arg(long)]
+        fast_rsqrt: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a [1, 2*D] -> [1, D] residual add graph (also used for DeepStack residual injection)
+    ResidualAdd {
+        /// Channel width D (multiple of 64)
+        #[arg(long)]
+        dim: usize,
+        /// Optional output scalar multiplier (default 1.0)
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a fused [1, 2*D] [h | proj] -> [1, 2*D] [rmsnorm(h + proj) | h + proj] graph
+    ResidualRmsnorm {
+        #[arg(long)]
+        dim: Option<usize>,
+        #[arg(long)]
+        gamma: Option<PathBuf>,
+        #[arg(long, default_value_t = 1e-6)]
+        eps: f32,
+        #[arg(long)]
+        fast_rsqrt: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a fused [1, 2*D] [h | proj] -> [1, D] (h + rmsnorm(proj)) * scalar graph
+    RmsnormResidual {
+        #[arg(long)]
+        dim: Option<usize>,
+        #[arg(long)]
+        gamma: Option<PathBuf>,
+        #[arg(long, default_value_t = 1e-6)]
+        eps: f32,
+        /// Emit the rebindable `(gamma, scalar)` form (Gemma 4 post_ple)
+        #[arg(long)]
+        scalar: Option<f32>,
+        #[arg(long)]
+        fast_rsqrt: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build a Gemma 4 per-layer embedding combine graph ([1, 2*P] -> [1, P])
+    Gemma4PleCombine {
+        /// Model hidden width D (used for 1 / sqrt(D) pre-scale)
+        #[arg(long)]
+        dim: usize,
+        /// 1D FP32 ple_norm vector (.npy, length P)
+        #[arg(long)]
+        ple_norm: PathBuf,
+        #[arg(long, default_value_t = 1e-6)]
+        eps: f32,
+        #[arg(long)]
+        fast_rsqrt: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build an on-device final RMSNorm + head_in_s + absmax normalization graph
+    FinalNormHead {
+        /// 1D FP32 final_norm gamma (.npy; omitted with --absmax-only)
+        #[arg(long)]
+        gamma: Option<PathBuf>,
+        /// Optional 1D FP32 head input scale vector (.npy)
+        #[arg(long)]
+        in_scale: Option<PathBuf>,
+        #[arg(long, default_value_t = 1e-6)]
+        eps: f32,
+        /// Skip RMSNorm and run in_scale + absmax normalization only (LFM3 mega/chain)
+        #[arg(long)]
+        absmax_only: bool,
+        #[arg(long)]
+        fast_rsqrt: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build an LM head shard graph with on-device greedy argmax ([1, 64] FP32: out[0]=val, out[16]=idx)
+    HeadArgmax {
+        /// Existing compiled headXX.dxnn shard to convert directly
+        #[arg(long, conflicts_with = "dir")]
+        from_dxnn: Option<PathBuf>,
+        /// Directory containing q.npy, s.npy, and optional b.npy
+        #[arg(long, conflicts_with = "from_dxnn")]
+        dir: Option<PathBuf>,
+        /// Input quantization scale (required with --dir)
+        #[arg(long, allow_hyphen_values = true)]
+        inv: Option<f32>,
+        /// Input quantization offset (with --dir)
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        off: f32,
+        /// Optional 1D FP32 per-output scale vector (.npy) from scales.f32 to fold into scale/bias
+        #[arg(long)]
+        out_scale: Option<PathBuf>,
+        /// Override weight width (8, 7, 6, 5, 4, or 2); defaults to source width with --from-dxnn or 8 with --dir
+        #[arg(long)]
+        bits: Option<u8>,
+        /// Live row count for a non-64-aligned trailing shard (masks rows valid_n..N with -1e20)
+        #[arg(long)]
+        valid_n: Option<usize>,
+        /// Fuse Talker repetition penalty and control/EOS suppression inputs ([h | neg_mul | pos_mul | bias])
+        #[arg(long)]
+        talker_penalty: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Build an on-NPU cross-shard argmax reduction graph (via --shards for [vals | local_idxs] or --width for [1, N] values)
+    ArgmaxReduce {
+        /// Number of LM head shards (1..=4032; reduces [vals | local_idxs] into [val, best_shard, best_local_idx])
+        #[arg(long, conflicts_with = "width")]
+        shards: Option<usize>,
+        /// Input width N (64-aligned in 64..=65472, defaults to 64 when --shards is omitted)
+        #[arg(long, conflicts_with = "shards")]
+        width: Option<usize>,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
+    },
+    /// Emit openpilot-DEEPX NPU pre/post-processing graphs (driving_prep, monitoring_prep, monitoring_sigmoid)
+    Openpilot {
+        /// Output directory receiving driving_prep.dxnn, monitoring_prep.dxnn, and monitoring_sigmoid.dxnn
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value = "own")]
+        profile: String,
     },
 }
 
@@ -1197,6 +1799,10 @@ fn main() -> Result<()> {
             npy::write_f32(&output, &[xs.len(), lin.spec.n], &out)?;
         }
         Cmd::VlaRow { input, output, profile, two_plane } => vla_row::reemit(&input, &output, &profile, two_plane)?,
+        Cmd::VlaStepA { dir, output, profile } => {
+            let g = graphs::vla_step_a(&dir)?;
+            graphs::write_decoder("vla_step_a", g, &output, &profile)?;
+        }
         Cmd::Linear { dir, inv, off, name, nchw, output, profile } => {
             let mut d = graphs::linear(&dir, name, inv, off, nchw, &profile)?;
             let issues = validate(&d)?;
@@ -1214,6 +1820,50 @@ fn main() -> Result<()> {
         Cmd::Rmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
             let g = graphs::rmsnorm(d, eps, gamma.as_deref(), fast_rsqrt)?;
             graphs::write_decoder("rmsnorm", g, &output, &profile)?;
+        }
+        Cmd::MoeRouter { compact, ids_only, gate, bias, scale, output, profile } => {
+            let g = graphs::moe_router(&gate, &bias, scale, compact, ids_only)?;
+            graphs::write_decoder("moe_router", g, &output, &profile)?;
+        }
+        Cmd::MoeCombine { compact, output, profile } => {
+            let g = graphs::moe_combine(compact)?;
+            graphs::write_decoder("moe_combine", g, &output, &profile)?;
+        }
+        Cmd::MoeOutRouter { dir, bits, one_plane_o, output, profile } => {
+            let g = graphs::moe_out_router(&dir, bits, one_plane_o)?;
+            graphs::write_decoder("moe_out_router", g, &output, &profile)?;
+        }
+        Cmd::MoeCombineNext { dir, bits, one_plane_next, return_normed, output, profile } => {
+            let g = graphs::moe_combine_next(&dir, bits, one_plane_next, return_normed)?;
+            graphs::write_decoder("moe_combine_next", g, &output, &profile)?;
+        }
+        Cmd::Ling3TwoPlane { d, output, profile } => {
+            let g = graphs::ling3_two_plane(d)?;
+            graphs::write_decoder("ling3_two_plane", g, &output, &profile)?;
+        }
+        Cmd::Ling3Add { d, output, profile } => {
+            let g = graphs::ling3_add(d)?;
+            graphs::write_decoder("ling3_add", g, &output, &profile)?;
+        }
+        Cmd::Ling3PlusBalance { k, output, profile } => {
+            let g = graphs::ling3_plus_balance(k)?;
+            graphs::write_decoder("ling3_plus_balance", g, &output, &profile)?;
+        }
+        Cmd::Ling3PlusDescale { n, output, profile } => {
+            let g = graphs::ling3_plus_descale(n)?;
+            graphs::write_decoder("ling3_plus_descale", g, &output, &profile)?;
+        }
+        Cmd::Ling3Embed { d, output, profile } => {
+            let g = graphs::ling3_embed(d)?;
+            graphs::write_decoder("ling3_embed", g, &output, &profile)?;
+        }
+        Cmd::Ling3Rmsnorm { d, eps, output, profile } => {
+            let g = graphs::ling3_rmsnorm(d, eps)?;
+            graphs::write_decoder("ling3_rmsnorm", g, &output, &profile)?;
+        }
+        Cmd::Ling3Argmax { vocab, output, profile } => {
+            let g = graphs::ling3_argmax(vocab)?;
+            graphs::write_decoder("ling3_argmax", g, &output, &profile)?;
         }
         Cmd::Mega { args, fuse_add_rms, no_final_norm, until } => {
             let g = graphs::mega(&args, fuse_add_rms, no_final_norm, &until)?;
@@ -2057,6 +2707,160 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::EmbedTable { f16, bf16, npy, vocab, dim, scale, with_acc, out_dir, profile, bake_row, graph_name, table_name, index_name } => {
+            graphs::embed_table(
+                f16.as_deref(),
+                bf16.as_deref(),
+                npy.as_deref(),
+                vocab,
+                dim,
+                scale,
+                with_acc,
+                &out_dir,
+                &profile,
+                bake_row,
+                &graph_name,
+                &table_name,
+                &index_name,
+            )?;
+        }
+        Cmd::NormLinear { dir, output, one_plane, fast_rsqrt, bits, profile } => {
+            let g = graphs::norm_linear(&dir, one_plane, fast_rsqrt, bits)?;
+            graphs::write_decoder("norm_linear", g, &output, &profile)?;
+        }
+        Cmd::StageCopy { ch, output, profile } => {
+            let g = dxcc_target::m1a_graph::stage_copy_graph(ch)?;
+            graphs::write_decoder("stage_copy", g, &output, &profile)?;
+        }
+        Cmd::LingToken { output, profile } => {
+            let g = dxcc_target::m1a_graph::device_core::ling_token()?;
+            graphs::write_decoder("ling_token", g, &output, &profile)?;
+        }
+        Cmd::DrivingNative { output, profile } => {
+            let g = dxcc_target::m1a_graph::openpilot::driving_native()?;
+            graphs::write_decoder("driving_native", g, &output, &profile)?;
+        }
+        Cmd::MonitoringPad { output, profile } => {
+            let g = dxcc_target::m1a_graph::device_core::monitoring_pad()?;
+            graphs::write_decoder("monitoring_pad", g, &output, &profile)?;
+        }
+        Cmd::ResidentMove { words, rows, columns, weights, output, profile } => {
+            use dxcc_target::m1a_graph::step_a::{resident_block_transpose_graph, resident_move_graph};
+            let mut g =
+                if rows == 1 && columns == 1 { resident_move_graph(words)? } else { resident_block_transpose_graph(rows, columns, words)? };
+            if let Some(path) = weights {
+                let bytes = std::fs::read(path)?;
+                anyhow::ensure!(bytes.len() == g.weight.len(), "source must contain exactly {} bytes", g.weight.len());
+                g.weight = bytes;
+            }
+            graphs::write_decoder("resident_move_v1", g, &output, &profile)?;
+        }
+        Cmd::TtsCodes { output, profile } => graphs::tts_codes(&output, &profile)?,
+        Cmd::VlaFlow { affine, output, profile } => graphs::vla_flow(&affine, &output, &profile)?,
+        Cmd::LingMla { dir, output, profile } => graphs::ling_mla(&dir, &output, &profile)?,
+        Cmd::LingKda { dir, output, profile } => {
+            graphs::write_decoder("ling_kda_v1", graphs::ling_kda(&dir)?, &output, &profile)?;
+        }
+        Cmd::SampleShard { width, rows, temperature, output, profile } => {
+            let g = dxcc_target::m1a_graph::step_a::sample_shard_graph(width, rows, temperature)?;
+            graphs::write_decoder("sample_shard_v1", g, &output, &profile)?;
+        }
+        Cmd::ResidentVector { op, width, output, profile } => {
+            use dxcc_target::m1a_graph::device_core::{VectorOp, vector_graph};
+            let (name, kind) = match op {
+                ResidentVector::Rotary => ("resident_rotary_v1", VectorOp::Rotary),
+                ResidentVector::Dot => ("resident_dot_v1", VectorOp::Dot),
+                ResidentVector::Sum => ("resident_sum_v1", VectorOp::Sum),
+                ResidentVector::Max => ("resident_max_v1", VectorOp::Max),
+                ResidentVector::MaskedExp => ("resident_masked_exp_v1", VectorOp::MaskedExp),
+                ResidentVector::Reciprocal => ("resident_reciprocal_v1", VectorOp::Reciprocal),
+                ResidentVector::Winner => ("resident_winner_v1", VectorOp::Winner),
+                ResidentVector::ShardWinner => ("resident_shard_winner_v1", VectorOp::ShardWinner),
+            };
+            graphs::write_decoder(name, vector_graph(kind, width)?, &output, &profile)?;
+        }
+        Cmd::ResidentQkNormRotary { heads, kv_heads, head_dim, eps, q_norm, k_norm, fast_rsqrt, output, profile } => {
+            let g = graphs::resident_qk_norm_rotary(heads, kv_heads, head_dim, eps, q_norm.as_deref(), k_norm.as_deref(), fast_rsqrt)?;
+            graphs::write_decoder("resident_qk_norm_rotary_v1", g, &output, &profile)?;
+        }
+        Cmd::VisionAttention { patches, output, profile } => {
+            let g = dxcc_target::m1a_graph::device_core::camera::attention_graph(patches)?;
+            graphs::write_named("vision_attention_v1", g, "vision_qkv_rope_v1", "context", &output, &profile)?;
+        }
+        Cmd::VisionKv { capacity, output, profile } => {
+            let g = dxcc_target::m1a_graph::device_core::attention::camera_kv_graph(capacity)?;
+            graphs::write_named("vision_kv_v1", g, "position_kv", "head_kv", &output, &profile)?;
+        }
+        Cmd::ResidentAttention { width, capacity, heads, kv_heads, residual, packed, pv_planes, output, profile } => {
+            use dxcc_target::m1a_graph::device_core::attention::{Shape, attention_graph};
+            let shape = Shape { width, capacity, heads, kv_heads, residual, packed };
+            let name = format!("resident_attention_v1_pv{pv_planes}");
+            graphs::write_named(&name, attention_graph(shape, pv_planes)?, &shape.input_name(), "context", &output, &profile)?;
+        }
+        Cmd::ResidentDraw { noise, temperature, output, profile } => {
+            let bytes = std::fs::read(noise)?;
+            let (words, remainder) = bytes.as_chunks::<4>();
+            anyhow::ensure!(remainder.is_empty(), "noise row must contain whole float32 values");
+            let row: Vec<_> = words.iter().copied().map(f32::from_le_bytes).collect();
+            let g = dxcc_target::m1a_graph::device_core::draw_graph(&row, temperature)?;
+            graphs::write_decoder("resident_draw_v1", g, &output, &profile)?;
+        }
+        Cmd::StageScale { ch, scale, output, profile } => {
+            let g = graphs::stage_scale(ch, scale.as_deref())?;
+            graphs::write_decoder("stage_scale", g, &output, &profile)?;
+        }
+        Cmd::AddRmsnorm { d, eps, gamma, fast_rsqrt, output, profile } => {
+            let g = graphs::add_rmsnorm(d, eps, gamma.as_deref(), fast_rsqrt)?;
+            graphs::write_decoder("add_rmsnorm", g, &output, &profile)?;
+        }
+        Cmd::HeadNorm { scale, dim, output, profile } => {
+            let g = graphs::head_norm(&scale, dim)?;
+            graphs::write_decoder("head_norm", g, &output, &profile)?;
+        }
+        Cmd::VisionSplice { ch, output, profile } => {
+            let g = dxcc_target::m1a_graph::vision_splice_graph(ch)?;
+            graphs::write_decoder("vision_splice", g, &output, &profile)?;
+        }
+        Cmd::RmsnormGraph { dim, gamma, eps, fast_rsqrt, output, profile } => {
+            let g = graphs::rmsnorm_graph(dim, gamma.as_deref(), eps, fast_rsqrt)?;
+            graphs::write_decoder("rmsnorm", g, &output, &profile)?;
+        }
+        Cmd::ResidualAdd { dim, scale, output, profile } => {
+            let g = dxcc_target::m1a_graph::residual_add_scaled_graph(dim, scale)?;
+            graphs::write_decoder("residual_add", g, &output, &profile)?;
+        }
+        Cmd::ResidualRmsnorm { dim, gamma, eps, fast_rsqrt, output, profile } => {
+            let g = graphs::residual_rmsnorm(dim, gamma.as_deref(), eps, fast_rsqrt)?;
+            graphs::write_decoder("residual_rmsnorm", g, &output, &profile)?;
+        }
+        Cmd::RmsnormResidual { dim, gamma, eps, scalar, fast_rsqrt, output, profile } => {
+            let g = graphs::rmsnorm_residual(dim, gamma.as_deref(), eps, scalar, fast_rsqrt)?;
+            graphs::write_decoder("rmsnorm_residual", g, &output, &profile)?;
+        }
+        Cmd::Gemma4PleCombine { dim, ple_norm, eps, fast_rsqrt, output, profile } => {
+            let g = graphs::gemma4_ple_combine(dim, &ple_norm, eps, fast_rsqrt)?;
+            graphs::write_decoder("gemma4_ple_combine", g, &output, &profile)?;
+        }
+        Cmd::FinalNormHead { gamma, in_scale, eps, absmax_only, fast_rsqrt, output, profile } => {
+            let g = graphs::final_norm_head(gamma.as_deref(), in_scale.as_deref(), eps, absmax_only, fast_rsqrt)?;
+            graphs::write_decoder("final_norm_head", g, &output, &profile)?;
+        }
+        Cmd::HeadArgmax { from_dxnn, dir, inv, off, out_scale, bits, valid_n, talker_penalty, output, profile } => {
+            let g =
+                graphs::head_argmax(from_dxnn.as_deref(), dir.as_deref(), inv, off, bits, valid_n, out_scale.as_deref(), talker_penalty)?;
+            graphs::write_decoder("head_argmax", g, &output, &profile)?;
+        }
+        Cmd::ArgmaxReduce { shards, width, output, profile } => {
+            let g = if let Some(shards) = shards {
+                dxcc_target::m1a_graph::argmax_reduce_graph(shards)?
+            } else {
+                dxcc_target::m1a_graph::argmax_reduce_values_graph(width.unwrap_or(64))?
+            };
+            graphs::write_decoder("argmax_reduce", g, &output, &profile)?;
+        }
+        Cmd::Openpilot { out_dir, profile } => {
+            graphs::openpilot(&out_dir, &profile)?;
+        }
     }
     Ok(())
 }
@@ -2131,5 +2935,126 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["dxcc", "convert-dir", "model_dir", "-o", "m.dxpack", "--compress", "lz4"]).is_ok());
         assert!(Cli::try_parse_from(["dxcc", "inspect-bundle", "m.dxpack", "--verify"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "moe-router", "--gate", "g.npy", "--bias", "b.npy", "-o", "r.dxnn"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["dxcc", "moe-router", "--gate", "g.npy", "--bias", "b.npy", "--scale", "2.5", "-o", "r.dxnn"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["dxcc", "moe-combine", "-o", "c.dxnn"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["dxcc", "embed-table", "--f16", "e.f16", "--vocab", "151936", "--dim", "2048", "--out-dir", "out"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "dxcc",
+                "embed-table",
+                "--f16",
+                "e.f16",
+                "--vocab",
+                "151936",
+                "--dim",
+                "2048",
+                "--scale",
+                "12.0",
+                "--out-dir",
+                "out"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "dxcc",
+                "embed-table",
+                "--bf16",
+                "e.bf16",
+                "--vocab",
+                "262144",
+                "--dim",
+                "1536",
+                "--scale",
+                "39.19",
+                "--out-dir",
+                "out"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "dxcc",
+                "embed-table",
+                "--bf16",
+                "embed.bf16",
+                "--vocab",
+                "33792",
+                "--dim",
+                "1024",
+                "--with-acc",
+                "--out-dir",
+                "out"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["dxcc", "norm-linear", "l00_dir", "--bits", "6", "-o", "l00_norm_qkv.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "stage-copy", "--ch", "2048", "-o", "stage_att0.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "stage-scale", "--ch", "4096", "-o", "stage_att.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "add-rmsnorm", "--d", "3072", "--eps", "1e-5", "-o", "add_rmsnorm.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "head-norm", "--scale", "head_scale.f32", "--dim", "3072", "-o", "head_norm.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "vision-splice", "--ch", "2048", "-o", "vision_splice.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "rmsnorm-graph", "--dim", "2048", "--eps", "1e-6", "-o", "rmsnorm.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "residual-add", "--dim", "2048", "-o", "residual_add.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "residual-rmsnorm", "--dim", "2048", "--eps", "1e-6", "-o", "res_rms.dxnn"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["dxcc", "rmsnorm-residual", "--dim", "1536", "--eps", "1e-6", "--scalar", "1.0", "-o", "rms_res_s.dxnn"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["dxcc", "gemma4-ple-combine", "--dim", "1536", "--ple-norm", "p.npy", "--eps", "1e-6", "-o", "ple.dxnn"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["dxcc", "final-norm-head", "--gamma", "g.npy", "--in-scale", "s.npy", "-o", "fn.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "final-norm-head", "--in-scale", "s.npy", "--absmax-only", "-o", "am.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "argmax-reduce", "--shards", "25", "-o", "argmax_reduce.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "argmax-reduce", "--width", "64", "-o", "reduce.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "head-argmax", "--from-dxnn", "head00.dxnn", "-o", "head00_argmax.dxnn"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["dxcc", "head-argmax", "--from-dxnn", "head00.dxnn", "--valid-n", "40", "-o", "head00_argmax.dxnn"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["dxcc", "head-argmax", "--from-dxnn", "head00.dxnn", "--out-scale", "os.npy", "-o", "head00_argmax.dxnn"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["dxcc", "head-argmax", "--from-dxnn", "t_head.dxnn", "--talker-penalty", "-o", "t_head_argmax.dxnn"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["dxcc", "openpilot", "--out-dir", "openpilot_graphs"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "moe-out-router", "d", "--bits", "6", "-o", "or.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "moe-combine-next", "d", "--bits", "6", "--return-normed", "-o", "cn.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "ling3-two-plane", "--d", "1536", "-o", "tp.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "ling3-add", "--d", "1536", "-o", "add.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "ling3-plus-balance", "--k", "2048", "-o", "bal.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "ling3-plus-descale", "--n", "8192", "-o", "des.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "ling3-embed", "--d", "1536", "-o", "emb.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "ling3-rmsnorm", "--d", "1536", "--eps", "1e-6", "-o", "rms.dxnn"]).is_ok());
+        assert!(Cli::try_parse_from(["dxcc", "ling3-argmax", "--vocab", "157184", "-o", "am.dxnn"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "dxcc",
+                "resident-qk-norm-rotary",
+                "--heads",
+                "16",
+                "--kv-heads",
+                "8",
+                "--head-dim",
+                "128",
+                "--eps",
+                "1e-6",
+                "-o",
+                "qk.dxnn",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["dxcc", "resident-vector", "shard-winner", "--width", "19", "-o", "sw.dxnn"]).is_ok());
     }
 }

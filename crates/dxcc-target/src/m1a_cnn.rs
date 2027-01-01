@@ -14,7 +14,7 @@
 //! quantization folded in; a residual addition loads the convolution input through the second
 //! operand descriptor and adds the residual codes times word 21.
 
-mod attention;
+pub(crate) mod attention;
 pub use attention::{Attention, Head};
 
 use crate::m1a::{BANK_UNITS, DMA, LANES, SRAM_BANKS, ceil_div, sram, units};

@@ -897,13 +897,103 @@ fn unread_scales(cmds: &[Command], i: usize) -> Option<std::ops::Range<u64>> {
     (!cmds[i..].iter().take_while(layer).any(reads)).then_some(filled)
 }
 
-/// Forms that we haven't run on a card or that are known to hang DX-M1:
+/// Observed PE0 results when a standalone SRAM DMA reads the immediately
+/// preceding, unsynchronized producer. Other copy schedules are independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SramCopyHazard {
+    StaleSum,
+    AffineDoubling,
+    BroadcastHalf,
+    AddHalf,
+}
+
+impl SramCopyHazard {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::StaleSum => "SRAM copy reads the old bank contents after a long PE0 sum on DX-M1",
+            Self::AffineDoubling => "intra-bank SRAM doubling from 1 to 128 units after a PE0 affine hangs DX-M1",
+            Self::BroadcastHalf => "upper-half SRAM copy after a large PE0 broadcast product hangs DX-M1",
+            Self::AddHalf => "upper-half SRAM copy after a 256-unit PE0 add hangs DX-M1",
+        }
+    }
+}
+
+/// Restrict the timing model to the single-block copies measured on DX-M1.
+pub fn sram_copy_hazard(alu: &Command, following: &[Command]) -> Option<SramCopyHazard> {
+    let copy = following.first()?;
+    if copy.get(0) != CLS_PREFETCH
+        || copy.high(134) != 0xd001
+        || copy.get(126) != 0
+        || copy.get(211) != 0
+        || copy.get(219) != 0
+        || alu.high(2) != copy.high(2)
+        || alu.get(205) != NONE4
+        || alu.get(125) != 1
+        || !sram_alu(alu, 0)
+    {
+        return None;
+    }
+    let [src, _, dst, _] = bank_bytes(alu.get(120));
+    let base = crate::m1a::sram(u32::from(dst));
+    let (from, to) = (copy.get(136), copy.get(138));
+    match (alu.get(13), alu.get(116), copy.low(134)) {
+        // With 64-word alignment, the first stale result was at 832
+        // after a good 768. Limit the model to the tested chunk size.
+        (0, 1, 1)
+            if alu.get(121) >> 24 == 4
+                && alu.low(122) == 1
+                && (52..=128).contains(&alu.high(122))
+                && alu.high(122).is_multiple_of(4)
+                && alu.get(121) >> 8 & 0xffff == alu.high(122) * 16
+                && from == base
+                && ![src, dst].contains(&(Checker::bank_of(to) as u8)) =>
+        {
+            Some(SramCopyHazard::StaleSum)
+        }
+        // Match the measured gate expansion as a sequence. Shorter
+        // expansions also occur in working padding and transpose paths.
+        (0x80, 1, 1) => {
+            let doubling = following.get(..7)?.iter().zip([1, 2, 4, 8, 16, 32, 64]).all(|(c, len)| {
+                c.get(0) == CLS_PREFETCH
+                    && c.high(2) == alu.high(2)
+                    && c.get(134) == 0xd001_0000 | len
+                    && c.get(136) == base
+                    && c.get(138) == base + len
+            });
+            doubling.then_some(SramCopyHazard::AffineDoubling)
+        }
+        (0x8080, 256, 128) if alu.get(75) == 0x0110_0100 && from == base + 128 => Some(SramCopyHazard::BroadcastHalf),
+        (0x8080, 512, 256) if alu.get(75) == 0x0120_0200 && from == base + 256 => Some(SramCopyHazard::BroadcastHalf),
+        (0x4080, 256, 128)
+            if alu.get(87) == 1 && alu.get(88) == 256 << 16 && alu.get(89) == 1 << 16 && from == base + 128 =>
+        {
+            Some(SramCopyHazard::AddHalf)
+        }
+        _ => None,
+    }
+}
+
+/// Forms without a card match, including known wrong outputs and DX-M1 hangs:
 /// - scale and bias loads that don't start at the beginning of their memory;
-/// - unbatched PE0-only 64x64 1x1 linears over 13 or more pixels (monitoring_prep hang);
+/// - unbatched PE0-only 64x64 at 13 or more pixels (monitoring_prep), and dual-PE
+///   K=64 strided FP32 rows without matching card bytes for this mode, N and pixel count;
 /// - multi-step PE0-only 1xW temporal convolution chains (several pixels, reloading an operand
 ///   bank) that attach a store or reload weights and scales without word 125 bit 2 (0x4) on the
-///   preceding compute (`temporal_steps` hang).
+///   preceding compute (`temporal_steps` hang);
+/// - intra-bank SRAM copies (0xD0xx) reading a bank written by an unsynchronized dual-PE SRAM ALU
+///   command in the same layer (Ling router z16 doubling hang);
+/// - immediate PE0 SRAM copies covered by [`sram_copy_hazard`].
 pub fn unverified(cmds: &[Command]) -> Vec<String> {
+    warnings(cmds, true)
+}
+
+/// Allow new batch-8 lengths to be compiled for simulation and card probes.
+/// Validation still reports them until their output bytes match on DX-M1.
+pub(crate) fn emission_issues(cmds: &[Command]) -> Vec<String> {
+    warnings(cmds, false)
+}
+
+fn warnings(cmds: &[Command], report_unproven_batch8: bool) -> Vec<String> {
     #[derive(Clone, Copy)]
     struct Pe0Mac {
         i: usize,
@@ -916,8 +1006,15 @@ pub fn unverified(cmds: &[Command]) -> Vec<String> {
     let mut found = Vec::new();
     // Preceding PE0-only 1xW MAC in the same layer.
     let mut prev_pe0_mac: Option<Pe0Mac> = None;
+    // (layer, cmd_index, dst_bank) of dual-PE SRAM ALU outputs written without w125/w210 bit 2.
+    let mut unsynced_2pe_alu: Vec<(u32, usize, u64)> = Vec::new();
     for (i, c) in cmds.iter().enumerate() {
         let layer = c.high(2);
+        if i > 0
+            && let Some(hazard) = sram_copy_hazard(&cmds[i - 1], &cmds[i..])
+        {
+            found.push(format!("command {i}: {}", hazard.reason()));
+        }
         if unread_scales(cmds, i).is_none() {
             for (pe, at) in [(0, 144), (1, 150)] {
                 // scales and biases (low half), or scales alone
@@ -939,20 +1036,30 @@ pub fn unverified(cmds: &[Command]) -> Vec<String> {
                 }
             }
         }
-        // Unbatched PE0-only 64x64 1x1 linear over >= 13 pixels (where pixel_batch(64, px) >= 4).
-        if c.get(0) == CLS_LINEAR
-            && c.get(1) == 0x2000_0800
-            && c.get(205) == NONE4
-            && c.get(94) == ((LANES as u32) << 16 | LANES as u32)
-            && c.high(95) == 1
-            && c.low(95) >= 13
-            && c.low(99) == 0x0840
-            && c.high(99) == LANES as u32
-        {
-            found.push(format!(
-                "command {i}: unbatched PE0-only 64x64 1x1 linear over {} pixels hangs DX-M1; batch by 4 (word 1 = 0x2040_2800) with strided FP32 output",
-                c.low(95)
-            ));
+        if c.get(0) == CLS_LINEAR && c.high(95) == 1 && c.low(99) == 0x0840 && c.high(99) == LANES as u32 {
+            let (n, pixels, mode) = (c.high(94), c.low(95), c.get(1));
+            if c.get(205) == NONE4 && n == LANES as u32 && c.low(94) == n && mode == 0x2000_0800 && pixels >= 13 {
+                found.push(format!(
+                    "command {i}: unbatched PE0-only 64x64 1x1 linear over {pixels} pixels hangs DX-M1; batch by 4 (word 1 = 0x2040_2800) with strided FP32 output"
+                ));
+            } else if c.get(205) != NONE4
+                && mode & 0x0800 != 0 // channels split across PEs, not separate image rows
+                && c.get(113) == 0x4000_0004
+                && c.get(198) == 0x4000_0004
+            {
+                let shape = || format!("command {i}: dual-PE 64x{n} 1x1 linear over {pixels} pixels");
+                if mode == 0x2080_2800 {
+                    // SmolVLA action_in and the two all-batch-8 probes, including both tails.
+                    if report_unproven_batch8 && !matches!((n, pixels), (768, 10..=12 | 29 | 64)) {
+                        found.push(format!("{} with batch 8 has no DX-M1 byte match yet", shape()));
+                    }
+                } else if mode != 0x2000_0800 || !crate::m1a::verified_unbatched_k64(n as usize, pixels as usize) {
+                    found.push(format!(
+                        "{} with mode {mode:#010x} risks wrong output or a DX-M1 hang; use batch 8 (word 1 = 0x2080_2800)",
+                        shape()
+                    ));
+                }
+            }
         }
         // Multi-step PE0-only 1xW temporal convolution without drain or without w125 bit 2 (0x4)
         // before a weight+scale tile reload (enc.front temporal_steps hang).
@@ -993,6 +1100,38 @@ pub fn unverified(cmds: &[Command]) -> Vec<String> {
             }
         } else if closes_layer || prev_pe0_mac.is_some_and(|p| p.layer != layer) {
             prev_pe0_mac = None;
+        }
+        // Dual-PE SRAM ALU without sync bit (0x4) followed by an intra-bank SRAM copy of its output.
+        if unsynced_2pe_alu.first().is_some_and(|&(l, _, _)| l != layer) {
+            unsynced_2pe_alu.clear();
+        }
+        if c.get(0) == CLS_ELEMENTWISE && c.get(83) == 0 && c.get(205) != NONE4 {
+            let b0 = bank_bytes(c.get(120));
+            let b1 = bank_bytes(c.get(205));
+            for (dst, ctrl) in [(b0[2], c.get(125)), (b1[2], c.get(210))] {
+                if dst != 0x3F {
+                    unsynced_2pe_alu.retain(|&(_, _, b)| b != u64::from(dst));
+                    if ctrl & 4 == 0 {
+                        unsynced_2pe_alu.push((layer, i, u64::from(dst)));
+                    }
+                }
+            }
+        } else if c.get(0) == CLS_PREFETCH {
+            for base in [134usize, 219] {
+                if c.high(base) >> 8 == 0xD0 {
+                    let src_bank = Checker::bank_of(c.get(base + 2));
+                    let dst_bank = Checker::bank_of(c.get(base + 4));
+                    if src_bank == dst_bank
+                        && let Some(&(_, alu_i, _)) = unsynced_2pe_alu.iter().find(|&&(_, _, b)| b == src_bank)
+                    {
+                        found.push(format!(
+                            "command {i}: intra-bank SRAM copy in bank {src_bank} after unsynchronized dual-PE SRAM ALU command {alu_i} hangs DX-M1; prefetch constants directly instead"
+                        ));
+                    }
+                }
+            }
+        } else if closes_layer {
+            unsynced_2pe_alu.clear();
         }
     }
     found
@@ -1974,13 +2113,13 @@ mod tests {
             let (mut cmds, r) = stream(k, n);
             let issues = check(&cmds, &r);
             assert!(issues.len() == 1 && issues[0].contains(values), "{k}x{n}: {issues:?}");
-            assert!(unverified(&cmds).is_empty());
+            assert!(emission_issues(&cmds).is_empty());
             // a tile that reads from the place of the load is only unusual
             let i = cmds.iter().position(|c| c.get(0) == CLS_LINEAR && c.get(147) > SCALE_BASES[0]).unwrap();
             let at = (cmds[i].get(147) - SCALE_BASES[0]) / 2;
             cmds[i].set(192, at);
             cmds[i].seal();
-            assert_eq!((check(&cmds, &r).len(), unverified(&cmds).len()), (0, 2), "{k}x{n}");
+            assert_eq!((check(&cmds, &r).len(), emission_issues(&cmds).len()), (0, 2), "{k}x{n}");
         }
     }
 
@@ -2663,5 +2802,50 @@ mod tests {
             ]);
             assert!(unverified(&[lin_t0, lin_mid, lin_t1]).is_empty(), "px={px}");
         }
+
+        // 3. Dual-PE SRAM ALU without sync bit followed by an intra-bank SRAM copy warns;
+        //    inter-bank copy or single-PE ALU does not.
+        let z16 = command(&[
+            (0, CLS_ELEMENTWISE),
+            (1, 0x4000_0000),
+            (2, 0x0004_0000),
+            (13, 0x80),
+            (120, 0x3F06_3F05),
+            (125, 1),
+            (205, 0x3F10_3F0F),
+            (210, 1),
+        ]);
+        let intra = command(&[
+            (0, CLS_PREFETCH),
+            (2, 0x0004_0001),
+            (120, NONE4),
+            (134, 0xD001_0010),
+            (135, 16),
+            (136, sram(6)),
+            (137, 16),
+            (138, sram(6) + 16),
+            (205, NONE4),
+        ]);
+        let w = unverified(&[z16.clone(), intra.clone()]);
+        assert!(w.iter().any(|s| s.contains("intra-bank SRAM copy in bank 6")), "{w:?}");
+
+        let inter = command(&[
+            (0, CLS_PREFETCH),
+            (2, 0x0004_0001),
+            (120, NONE4),
+            (134, 0xD001_0010),
+            (135, 16),
+            (136, sram(6)),
+            (137, 16),
+            (138, sram(9)),
+            (205, NONE4),
+        ]);
+        assert!(unverified(&[z16.clone(), inter]).is_empty());
+
+        let mut z16_1pe = z16;
+        z16_1pe.set(205, NONE4);
+        z16_1pe.set(210, 0);
+        z16_1pe.seal();
+        assert!(unverified(&[z16_1pe, intra]).is_empty());
     }
 }

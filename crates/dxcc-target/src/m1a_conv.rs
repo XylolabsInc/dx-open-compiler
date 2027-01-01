@@ -956,6 +956,10 @@ fn mode_for(p: &ConvPlan, int8_out: bool, residual: bool) -> u32 {
         return if p.single() && p.ho.is_multiple_of(2) { 0x2000_0300 } else { 0x2000_0900 };
     }
     if p.chan_split && !p.spec.depthwise {
+        // One FP32 output row uses the same strided dual-PE MAC as a projection.
+        if !int8_out && p.spec.k == 1 && p.ce == LANES && p.ho == 1 {
+            return crate::m1a::linear_mode(8);
+        }
         return 0x2000_0800;
     }
     if p.single() && p.spec.k == 1 && !p.spec.depthwise && !int8_out {
@@ -1718,6 +1722,24 @@ pub fn compile_conv(spec: ConvSpec, d: &ConvData) -> Result<NpuGraph, TargetErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_row_channel_split_batches_k64_fp32_only() {
+        let spec = ConvSpec { c: 64, n: 768, h: 1, w: 12, k: 1, s: 1, depthwise: false };
+        for (s, int8, mode) in [
+            (spec, false, 0x2080_2800),
+            (ConvSpec { w: 1, ..spec }, false, 0x2080_2800),
+            (spec, true, 0x2000_0800),
+            (ConvSpec { c: 128, ..spec }, false, 0x2000_0800),
+            (ConvSpec { h: 3, ..spec }, false, 0x2000_0800),
+        ] {
+            for p in conv_steps(s, false, int8).unwrap() {
+                assert!(p.chan_split);
+                let io = ConvIo { int8_out: int8, ..ConvIo::single(&p) };
+                assert_eq!(conv_command(&p, &io, None).get(1), mode, "{s:?}, int8={int8}");
+            }
+        }
+    }
 
     #[test]
     fn wide_one_row_layers_reload_scales_per_channel_tile() {

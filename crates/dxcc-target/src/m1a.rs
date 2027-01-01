@@ -729,6 +729,33 @@ pub(crate) fn pixel_batch(channels: usize, pixels: usize) -> usize {
     512usize.div_ceil(channels).next_power_of_two().min(16).min(ceil_div(pixels * 16, channels))
 }
 
+/// Unbatched K=64 decode shapes with matching DX-M1 output bytes: linear-chain,
+/// ffn2-silu-w6-w4 and SmolVLA state_proj, respectively.
+pub(super) fn verified_unbatched_k64(n: usize, pixels: usize) -> bool {
+    matches!((n, pixels), (128, 1) | (256, 2) | (960, 2))
+}
+
+/// Choose per MAC. On DX-M1 the dual-PE K=64 action projection hung unbatched
+/// at 13 pixels and returned wrong bytes even at 12. Batch 8 matched down to
+/// the 10-pixel tail. Keep it on *every* group, including shorter tails.
+pub(super) fn prefill_batch(k: usize, n: usize, pixels: usize) -> usize {
+    if k == LANES && n > LANES {
+        return 8;
+    }
+    let batch = pixel_batch(k, pixels);
+    if k == LANES && n == LANES && batch >= 4 {
+        4
+    } else if n > LANES && batch >= 4 && batch == pixel_batch(k, 128) {
+        batch
+    } else {
+        0
+    }
+}
+
+pub(super) fn linear_mode(batch: usize) -> u32 {
+    0x2000_0800 | if batch == 0 { 0 } else { 0x2000 | (batch as u32) << 20 }
+}
+
 fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Command {
     let mut c = Command::default();
     let Tile { t, parity, start, rows: px } = tile;
@@ -741,27 +768,20 @@ fn linear(p: &Plan, tile: Tile, index: usize, batch_input: Option<u32>) -> Comma
     // a load split between prefetch and tile command leaves both PEs reading from position 0
     let (pos0, pos1) = if split_load(p, t) { (0, 0) } else { p.scale_pos[t] };
     c.set(0, CLS_LINEAR);
-    // K = 8 always batches pixels by 4. In prefill a narrow input batches as a 1x1 kernel does; at
-    // K = 64, N = 64 (PE0-only) unbatched multi-pixel tiles hang DX-M1, so batch by 4 with the
-    // strided FP32 output descriptor once pixel_batch(64, px) >= 4 (px >= 13), matching m1a_conv.
-    let narrow_pe0_batch = batch_input.is_some() && p.n == LANES && p.k == LANES && pixel_batch(p.k, px as usize) >= 4;
     let batch = match batch_input {
-        Some(_) if narrow_pe0_batch => 4,
-        Some(_) if p.n <= LANES => 0,
-        // Only the full batch of the width (8 at K = 64, 4 at K = 128 and 192), the values in DX-COM's compiles. Fewer pixels
-        // than that would give 4 to 7 at K = 64, which no reference shows; those chunks stay unbatched.
-        Some(_) => Some(pixel_batch(p.k, px as usize)).filter(|&f| f == pixel_batch(p.k, 128)).unwrap_or(0),
+        Some(_) => prefill_batch(p.k, p.n, px as usize),
+        None if p.k == LANES && b > 0 && !verified_unbatched_k64(p.n, px as usize) => 8,
         None if p.k < 9 => 4,
         None => 0,
     };
-    c.set(1, 0x2000_0800 | if batch >= 4 { 0x2000 | (batch as u32) << 20 } else { 0 });
+    c.set(1, linear_mode(batch));
     c.set_halves(2, p.layer(), index as u32);
     c.set(13, 0x1_0280); // OPAQUE op flags (FP32 output, per-channel scale/bias)
     c.set(83, 0x40 * px);
     pe_block(&mut c, 83, p, a, px);
     c.set(107, (pos0 / 32) as u32);
     c.set(108, (pos0 / 32) as u32);
-    if p.n != LANES || p.flat_input || narrow_pe0_batch {
+    if p.n != LANES || p.flat_input || (batch_input.is_some() && batch != 0) {
         c.set(113, 0x4000_0004);
         c.set(115, 4 * px);
         c.set_halves(116, 4, px * (a / 16) as u32);
@@ -1058,7 +1078,7 @@ impl Target for M1a {
         ];
         let regions =
             crate::m1a_check::Regions { weight: weight.len() as u64, input: p.input_bytes() as u64, output: p.output_arena_bytes() as u64 };
-        let found = [crate::m1a_check::check(&cmds, &regions), crate::m1a_check::unverified(&cmds)].concat();
+        let found = [crate::m1a_check::check(&cmds, &regions), crate::m1a_check::emission_issues(&cmds)].concat();
         if let Some(issue) = found.first() {
             return unsupported(format!("K={}, N={}: {issue}", spec.k, spec.n));
         }

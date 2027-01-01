@@ -238,7 +238,7 @@ fn linear(p: &RowPlan, t: usize, g: usize, parity: usize) -> Command {
     let (scales, biases, wsrc) = p.place.weights;
     let k = p.k;
     c.set(0, CLS_LINEAR);
-    c.set(1, 0x2000_0800); // OPAQUE
+    c.set(1, m1a::linear_mode(m1a::prefill_batch(k, p.n, gs)));
     c.set(13, 0x1_0280); // OPAQUE op flags (FP32 output, per-channel scale/bias)
     c.set(83, 0x40 * px);
     pe_block(&mut c, 83, p, a, gs);
@@ -442,6 +442,58 @@ mod tests {
     fn words(c: &Command, want: &[(usize, u32)]) {
         for &(w, v) in want {
             assert_eq!(c.get(w), v, "word {w}: {:#x} != {v:#x}", c.get(w));
+        }
+    }
+
+    #[test]
+    fn prefill_mode_uses_each_groups_pixel_count() {
+        // Adjacent groups straddle the full-batch threshold. Neither the total pixel
+        // count nor the first group's mode is valid for the tail.
+        for (k, n, from, mode) in [(128, 768, 25, 0x2040_2800), (192, 1024, 37, 0x2040_2800)] {
+            let p = plan_rows(k, n, 2 * from - 1).unwrap();
+            assert_eq!(p.groups, [from, from - 1]);
+            let cmds = commands(&p, 0);
+            let modes: Vec<_> = cmds.iter().filter(|c| c.get(0) == CLS_LINEAR).map(|c| c.get(1)).collect();
+            assert_eq!(modes, [mode, 0x2000_0800], "K={k}");
+        }
+        let p = plan_rows(256, 768, 128).unwrap();
+        assert_eq!(commands(&p, 0)[0].get(1), 0x2000_0800);
+    }
+
+    #[test]
+    fn k64_batches_every_tail_and_warns_by_mode_and_shape() {
+        use crate::m1a_check::{emission_issues, unverified};
+
+        for pixels in 1..=64 {
+            let mut p = plan_rows(64, 768, 128).unwrap();
+            p.groups = vec![64, 64 - pixels, pixels];
+            p.groups.retain(|&g| g != 0);
+            let mut cmds = commands(&p, 0);
+            assert!(emission_issues(&cmds).is_empty());
+            for c in cmds.iter_mut().filter(|c| c.get(0) == CLS_LINEAR) {
+                let px = c.low(95);
+                assert_eq!(c.get(1), 0x2080_2800);
+                assert_eq!(unverified(std::slice::from_ref(c)).is_empty(), matches!(px, 10..=12 | 29 | 64), "pixels={px}");
+                for mode in [0x2000_0800, 0x2040_2800] {
+                    c.set(1, mode);
+                    let one = std::slice::from_ref(c);
+                    let warnings = unverified(one);
+                    assert_eq!(warnings.len(), 1);
+                    assert!(warnings[0].contains("dual-PE 64x768"));
+                    assert_eq!(emission_issues(one), warnings);
+                }
+            }
+        }
+        for n in [128, 576, 2048] {
+            let p = plan_rows(64, n, 32).unwrap();
+            let mut cmds = commands(&p, 0);
+            assert_eq!(unverified(&cmds).len(), 2);
+            assert!(emission_issues(&cmds).is_empty());
+            for c in &mut cmds[..2] {
+                assert_eq!(c.get(1), 0x2080_2800);
+                c.set(1, 0x2000_0800);
+            }
+            assert_eq!(emission_issues(&cmds).len(), 2);
         }
     }
 
