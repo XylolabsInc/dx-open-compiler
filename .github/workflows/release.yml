@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+# Build the Linux release archives from a tag and attach them to its GitHub release.
+name: Release archives
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build and pack
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          cargo install -q --locked cargo-bundle-licenses
+          cargo bundle-licenses --format yaml --output "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" >/dev/null 2>&1
+          export CARGO_INCREMENTAL=0
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/build/xylo-npu-compiler --remap-path-prefix=$HOME/.cargo=/cargo"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build -q --locked --release -p dxcc -p dxcc-sim -p n40c
+          mkdir -p out
+          pack() {  # pack NAME BIN...
+            local name=$1 stage="$RUNNER_TEMP/stage-$1"
+            shift
+            mkdir -p "$stage"
+            for bin in "$@"; do
+              cp "$RUNNER_TEMP/target/release/$bin" "$stage/"
+              strip --strip-debug "$stage/$bin"
+            done
+            cp LICENSE NOTICE "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" "$stage/"
+            tar -C "$stage" -czf "out/$name-linux-$arch.tar.gz" "$@" LICENSE NOTICE THIRD-PARTY-LICENSES.txt
+          }
+          pack dx-open-compiler dxcc dxcc-sim
+          pack npu40-open-compiler n40c
+          "$RUNNER_TEMP/target/release/n40c" --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archives-${{ matrix.os }}
+          path: out/*.tar.gz
+          if-no-files-found: error
+
+  attach:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          cd out
+          sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" ./*.tar.gz SHA256SUMS.txt -R "$GITHUB_REPOSITORY" --clobber
