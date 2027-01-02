@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 864" font-family="sans-serif" fill="#202124">
+<title>PCIe NPU card and USB NPU stick blocks</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3c4043"/></marker></defs>
+<rect width="720" height="864" fill="#ffffff"/>
+<rect x="180" y="16" width="360" height="60" rx="10" fill="#e8eaed" stroke="#5f6368" stroke-width="2"/><text x="360" y="54" text-anchor="middle" font-size="22" font-weight="bold">Host CPU and RAM</text>
+<path d="M360 76V126" stroke="#3c4043" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/><text x="376" y="109" font-size="20">PCIe</text>
+<rect x="24" y="126" width="672" height="340" rx="10" fill="#ffffff" stroke="#5f6368" stroke-width="2"/><text x="360" y="158" text-anchor="middle" font-size="22" font-weight="bold">PCIe NPU card</text>
+<rect x="42" y="172" width="308" height="156" rx="10" fill="#ffffff" stroke="#5f6368" stroke-width="2"/><text x="196" y="200" text-anchor="middle" font-size="22" font-weight="bold">Cluster 0</text>
+<rect x="56" y="212" width="280" height="46" rx="10" fill="#feefc3" stroke="#e37400" stroke-width="2"/><text x="196" y="242" text-anchor="middle" font-size="20">Global controller</text>
+<rect x="56" y="268" width="280" height="48" rx="10" fill="#d2e3fc" stroke="#1a73e8" stroke-width="2"/><text x="196" y="299" text-anchor="middle" font-size="20">4 local compute cores</text>
+<rect x="370" y="172" width="308" height="156" rx="10" fill="#ffffff" stroke="#5f6368" stroke-width="2"/><text x="524" y="200" text-anchor="middle" font-size="22" font-weight="bold">Cluster 1</text>
+<rect x="384" y="212" width="280" height="46" rx="10" fill="#feefc3" stroke="#e37400" stroke-width="2"/><text x="524" y="242" text-anchor="middle" font-size="20">Global controller</text>
+<rect x="384" y="268" width="280" height="48" rx="10" fill="#d2e3fc" stroke="#1a73e8" stroke-width="2"/><text x="524" y="299" text-anchor="middle" font-size="20">4 local compute cores</text>
+<path d="M196 328V374" stroke="#3c4043" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+<path d="M524 328V374" stroke="#3c4043" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+<rect x="42" y="374" width="636" height="74" rx="10" fill="#ceead6" stroke="#188038" stroke-width="2"/><text x="360" y="405" text-anchor="middle" font-size="22" font-weight="bold">Card DDR</text><text x="360" y="434" text-anchor="middle" font-size="20">4 x 4 GiB banks (16 GiB default, up to 32 GiB)</text>
+<path d="M40 492H680" stroke="#5f6368" stroke-width="2" stroke-dasharray="8 6"/>
+<rect x="180" y="514" width="360" height="58" rx="10" fill="#e8eaed" stroke="#5f6368" stroke-width="2"/><text x="360" y="551" text-anchor="middle" font-size="22" font-weight="bold">Host CPU and RAM</text>
+<path d="M360 572V620" stroke="#3c4043" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/><text x="376" y="604" font-size="20">USB</text>
+<rect x="24" y="620" width="672" height="224" rx="10" fill="#ffffff" stroke="#5f6368" stroke-width="2"/><text x="360" y="652" text-anchor="middle" font-size="22" font-weight="bold">USB NPU stick (simulator only)</text>
+<rect x="120" y="666" width="480" height="52" rx="10" fill="#d2e3fc" stroke="#1a73e8" stroke-width="2"/><text x="360" y="699" text-anchor="middle" font-size="20">1 local compute core (single mode)</text>
+<path d="M196 718V758" stroke="#3c4043" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+<path d="M524 718V758" stroke="#3c4043" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+<rect x="42" y="758" width="308" height="68" rx="10" fill="#ceead6" stroke="#188038" stroke-width="2"/><text x="196" y="788" text-anchor="middle" font-size="22" font-weight="bold">Shared SRAM</text><text x="196" y="815" text-anchor="middle" font-size="20">1 MiB window</text>
+<rect x="370" y="758" width="308" height="68" rx="10" fill="#ceead6" stroke="#188038" stroke-width="2"/><text x="524" y="788" text-anchor="middle" font-size="22" font-weight="bold">DDR memory grant</text><text x="524" y="815" text-anchor="middle" font-size="20">1 bank (up to 4 GiB)</text>
+</svg>

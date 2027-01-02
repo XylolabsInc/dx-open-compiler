@@ -86,7 +86,7 @@ sample 3: cos(sim, fp32) 0.999982 rel_rms 6.655e-3
 
 The cosine (`cos(sim, fp32)`) is 1 when the compiled model gives the same output as the float one, and `rel_rms` is the relative error. `linear.dxnn` is ready for the card; [xylo-npu-runtime](https://github.com/XylolabsInc/xylo-npu-runtime) runs it there.
 
-On macOS, or to build it yourself, install Rust 1.101 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/architecture.md](docs/architecture.md) explains the pipeline.
+On macOS, or to build it yourself, install Rust 1.101 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/architecture/](docs/architecture/README.md) explains the chips, [docs/compiler-internals.md](docs/compiler-internals.md) the pipeline.
 
 ## Compile and check a model
 

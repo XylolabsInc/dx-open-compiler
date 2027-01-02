@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 1126" font-family="sans-serif" fill="#202124">
+<title>Blackhole chip blocks and how the host reaches them</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3c4043"/></marker></defs>
+<rect width="720" height="1126" fill="#ffffff"/>
+
+<rect x="140" y="20" width="440" height="84" rx="10" fill="#e8eaed" stroke="#5f6368" stroke-width="2"/>
+<text x="360" y="54" text-anchor="middle" font-size="22" font-weight="bold">Host</text>
+<text x="360" y="84" text-anchor="middle" font-size="20">Host memory · MMU · IOMMU</text>
+
+<rect x="20" y="160" width="680" height="798" rx="10" fill="none" stroke="#5f6368" stroke-width="2" stroke-dasharray="8 6"/>
+<text x="40" y="191" font-size="22" font-weight="bold">Blackhole ASIC</text>
+<text x="680" y="191" text-anchor="end" font-size="20">17×12 tile grid</text>
+
+<path d="M360 104V208" fill="none" stroke="#3c4043" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="344" y="139" text-anchor="end" font-size="20">PCIe 5.0 x16</text>
+<text x="376" y="139" font-size="20">BAR 0 / 2 / 4</text>
+
+<rect x="40" y="208" width="640" height="140" rx="10" fill="#feefc3" stroke="#e37400" stroke-width="2"/>
+<text x="360" y="242" text-anchor="middle" font-size="22" font-weight="bold">PCI Express tiles (2 on die, 1 active)</text>
+<text x="360" y="272" text-anchor="middle" font-size="20">p150: PCIe 0 · p100: PCIe 1 (direct to ARC)</text>
+<text x="360" y="300" text-anchor="middle" font-size="20">BAR 0: 512 MiB · BAR 2: 1 MiB · BAR 4: 32 GiB</text>
+<text x="360" y="328" text-anchor="middle" font-size="20">210 Host→NoC &amp; 64 NoC→Host TLBs · DMA · iATU</text>
+
+<path d="M360 348V408" fill="none" stroke="#3c4043" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="376" y="385" font-size="20">NoC NIUs</text>
+
+<rect x="36" y="408" width="648" height="534" rx="10" fill="#ffffff" stroke="#3c4043" stroke-width="2"/>
+<text x="360" y="442" text-anchor="middle" font-size="22" font-weight="bold">2× NoC — NoC 0 &amp; NoC 1 (2D torus)</text>
+<text x="360" y="470" text-anchor="middle" font-size="20">512-bit (64 B) flits · 64-bit addresses · 16 VCs</text>
+
+<rect x="52" y="488" width="616" height="116" rx="10" fill="#d2e3fc" stroke="#1a73e8" stroke-width="2"/>
+<text x="360" y="522" text-anchor="middle" font-size="22" font-weight="bold">Tensix compute tiles</text>
+<text x="360" y="552" text-anchor="middle" font-size="20">140 on die (14×10) · 120 enabled (p100/p150/p300)</text>
+<text x="360" y="580" text-anchor="middle" font-size="20">1536 KiB L1 SRAM · 5 Baby RISC-V + coprocessor</text>
+
+<rect x="52" y="622" width="288" height="140" rx="10" fill="#ceead6" stroke="#188038" stroke-width="2"/>
+<text x="196" y="656" text-anchor="middle" font-size="22" font-weight="bold">DRAM tiles (GDDR6)</text>
+<text x="196" y="686" text-anchor="middle" font-size="20">24 tiles · 8× 4 GiB</text>
+<text x="196" y="714" text-anchor="middle" font-size="20">32 GiB p150 · 28 GiB p100</text>
+<text x="196" y="742" text-anchor="middle" font-size="20">4080 MiB/bank via NoC</text>
+
+<path d="M340 698H412" fill="none" stroke="#3c4043" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="376" y="680" text-anchor="middle" font-size="20">direct</text>
+
+<rect x="412" y="622" width="256" height="140" rx="10" fill="#d2e3fc" stroke="#1a73e8" stroke-width="2"/>
+<text x="540" y="656" text-anchor="middle" font-size="22" font-weight="bold">L2CPU tiles</text>
+<text x="540" y="686" text-anchor="middle" font-size="20">4 tiles · 16× x280</text>
+<text x="540" y="714" text-anchor="middle" font-size="20">64-bit RISC-V CPUs</text>
+<text x="540" y="742" text-anchor="middle" font-size="20">256 NoC TLBs each</text>
+
+<rect x="52" y="780" width="348" height="140" rx="10" fill="#feefc3" stroke="#e37400" stroke-width="2"/>
+<text x="226" y="814" text-anchor="middle" font-size="22" font-weight="bold">Ethernet tiles</text>
+<text x="226" y="844" text-anchor="middle" font-size="20">14 on die (12 p150, 0 p100)</text>
+<text x="226" y="872" text-anchor="middle" font-size="20">400 GbE each · 512 KiB L1</text>
+<text x="226" y="900" text-anchor="middle" font-size="20">2 Baby RISC-V · 3 TX / 3 RX</text>
+
+<rect x="420" y="780" width="248" height="140" rx="10" fill="#feefc3" stroke="#e37400" stroke-width="2"/>
+<text x="544" y="814" text-anchor="middle" font-size="22" font-weight="bold">ARC &amp; Security</text>
+<text x="544" y="844" text-anchor="middle" font-size="20">1 ARC + 1 Security</text>
+<text x="544" y="872" text-anchor="middle" font-size="20">Chip management</text>
+<text x="544" y="900" text-anchor="middle" font-size="20">No user workloads</text>
+
+<path d="M226 920V1022" fill="none" stroke="#3c4043" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="242" y="997" font-size="20">QSFP-DD · 4× 800 GbE (p150)</text>
+
+<rect x="52" y="1022" width="616" height="84" rx="10" fill="#ffffff" stroke="#5f6368" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="360" y="1056" text-anchor="middle" font-size="22" font-weight="bold">Remote chips (multi-chip Ethernet)</text>
+<text x="360" y="1086" text-anchor="middle" font-size="20">Host &amp; peer traffic forwarded by Ethernet tiles</text>
+</svg>

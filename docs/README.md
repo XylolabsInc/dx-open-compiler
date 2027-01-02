@@ -8,7 +8,8 @@ Read [Validation](validation.md) before you send a new graph to a DX-M1.
 | Topic | Content |
 | --- | --- |
 | [Agent quickstart](agent-quickstart.md) | Installation and smoke test |
-| [Architecture](architecture.md) | Commands, crates, how to extend a lowering |
+| [NPU architecture](architecture/README.md) | How each chip works, one page each |
+| [Compiler internals](compiler-internals.md) | Commands, crates, how to extend a lowering |
 | [CNN lowering](cnn-lowering.md) | Supported operators, RGB input, YOLO11n |
 | [LLM graphs](llm-graphs.md) | Decode, prefill and fused graphs |
 | [Quantization and calibration](quantization-and-calibration.md) | Quantizers, weight widths, input ranges |
