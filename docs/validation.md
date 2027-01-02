@@ -41,7 +41,7 @@ Two ignored tests take directories of your own graphs: `DXCC_PACK_REF` for [`pac
 
 1. Validate the graph, save the host model's outputs, and check the file's digest on the machine with the card.
 2. Make sure nobody else uses the card. Run the new graph alone with a time limit and compare its outputs.
-3. Run a graph that is known to work and compare its bytes. After a hang, stop all clients, run `dx_open_rt --recover` ([recovery](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/troubleshooting.md#recover-a-fenced-device)) and repeat this step.
+3. Run a graph that is known to work and compare its bytes. After a hang, stop all clients, run `dx_open_rt --recover` ([recovery](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/troubleshooting.md#recover-a-fenced-device)) and repeat this step.
 
 [`run_on_device.sh`](../tools/silicon/run_on_device.sh) takes a lock, checks that the card is idle and sets the time limit. It reads `NAME.dxnn` and `NAME.inputs/<tensor>_<frame>.bin` and writes `NAME.out/`, which it deletes first:
 

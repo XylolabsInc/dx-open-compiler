@@ -1,15 +1,15 @@
 <!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# Set up dx-open-compiler with a coding agent
+# Set up xylo-npu-compiler with a coding agent
 
 Give your coding agent this prompt:
 
 ```text
-Set up https://github.com/XylolabsInc/dx-open-compiler by following its docs/agent-quickstart.md
+Set up https://github.com/XylolabsInc/xylo-npu-compiler by following its docs/agent-quickstart.md
 ```
 
-Start it in an empty folder.
+Start it in an empty folder. For the npu40 compiler (`n40c`), see [docs/npu40/install.md](npu40/install.md) and `scripts/npu40/quickstart.sh`.
 
 ## For the agent
 
@@ -76,7 +76,7 @@ dxcc quickstart PASS
 
 Needs the device: a DX-M1 with
 [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) and
-[dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) installed,
+[xylo-npu-runtime](https://github.com/XylolabsInc/xylo-npu-runtime) installed,
 and NumPy for the `python3` line (`pip install numpy`, in a virtual
 environment on Debian and Ubuntu). With `--device`, each `check` line adds the
 card's cosine similarity to FP32 and its largest difference from the
@@ -97,7 +97,7 @@ Common failures:
 - `failed to find tool "cc"` → install a C compiler (`build-essential` on Debian and Ubuntu, `xcode-select --install` on macOS).
 - `dxcc not found. Run ./scripts/install.sh first.` → put `$prefix/bin` on `PATH`, or run `DXCC="$prefix/bin/dxcc" ./scripts/quickstart.sh`.
 - `failed to open` a `.cargo-ok` file, `File exists (os error 17)` → two Cargo processes unpacked the same crate into a shared `CARGO_HOME`; rerun, or give each job its own `CARGO_HOME`.
-- `dx_open_rt: /dev/dxrt0: Permission denied` → add the [udev rule](https://github.com/XylolabsInc/dx-open-driver#device-permissions).
+- `dx_open_rt: /dev/dxrt0: Permission denied` → add the [udev rule](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/device-interface.md#device-permissions).
 - `dx_open_rt: lock /dev/dxrt0: Resource temporarily unavailable` → another process holds the card; `sudo fuser /dev/dxrt0` names it.
 
 Outputs:

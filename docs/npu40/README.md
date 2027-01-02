@@ -3,8 +3,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/xylolabs-lockup-dark.svg">
-    <img src="assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/npu40/xylolabs-lockup-dark.svg">
+    <img src="../../assets/npu40/xylolabs-lockup.svg" alt="Xylolabs" width="360">
   </picture>
 </p>
 
@@ -13,17 +13,14 @@
 <p align="center">
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-Rust-007ec6" alt="Language Rust">
-  <a href="docs/cli-and-api.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+  <a href="cli-and-api.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
 `n40c` compiles ONNX graphs and Hugging Face language model checkpoints into `.n40pack` bundles for [xylo-npu-runtime](https://github.com/XylolabsInc/xylo-npu-runtime). It also inspects, validates, diffs, and simulates `.n40` containers without hardware.
 
 ## Targets
 
-| Hardware | Target profile | Driver | Status |
-| --- | --- | --- | --- |
-| PCIe NPU card | `npu40-rb` (default) | [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver) | Supported |
-| USB NPU stick | `npu40u-rb-usb` | [npu40-open-usb-driver](https://github.com/XylolabsInc/npu40-open-usb-driver) | In development (simulator only) |
+Hardware target profiles (`npu40-rb` and `npu40u-rb-usb`), drivers, and status are listed in [npu40 architecture](../architecture/npu40.md#1-overview).
 
 ## Quickstart
 

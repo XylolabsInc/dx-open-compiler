@@ -3,7 +3,12 @@
 ## 1. Overview
 
 The `npu40` backend targets two devices: a **PCIe NPU card** (default profile `npu40-rb`) and a **USB NPU stick** (profile `npu40u-rb-usb`).
-This page explains how our compiler (`n40c`), its host simulator, and the runtime (`npu40-rt`) model and run both devices ([docs/npu40/README.md](../../docs/npu40/README.md#L17-L24)).
+This page explains how our compiler (`n40c`), its host simulator, and the runtime (`npu40-rt`) model and run both devices ([docs/npu40/README.md](../../docs/npu40/README.md)).
+
+| Hardware | Target profile | Driver | Status |
+| --- | --- | --- | --- |
+| PCIe NPU card | `npu40-rb` (default) | [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver) | Supported |
+| USB NPU stick | `npu40u-rb-usb` | [npu40-open-usb-driver](https://github.com/XylolabsInc/npu40-open-usb-driver) | In development (simulator only) |
 
 On Linux, the host reaches the PCIe NPU card through `/dev/npu40_0` using the `npu40-open-driver` kernel driver.
 It reaches the USB NPU stick through `/dev/npu40_usb0` using the `npu40-open-usb-driver` kernel driver ([install-and-build.md](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/npu40/install-and-build.md#L11-L12)).
@@ -258,8 +263,8 @@ In the runtime, `npu40-rt --cpu-sim` runs an exact host CPU simulator for `.n40p
 | --- | --- | --- |
 | Compiler (`n40c`) | `xylo-npu-compiler` | Compiles ONNX graphs, Hugging Face LLMs, MoE models, Gemma 4 multimodal encoders, and USB stick kernels; validates and simulates `.n40` and `.n40pack` files ([README.md](../../README.md#L25-L27)). |
 | Runtime (`npu40-rt`, `libnpu40_open_rt`) | `xylo-npu-runtime` | Loads `.n40`, `.n40pack`, and `.xyloq` models; schedules cores; runs LLMs, ONNX graphs, decision models, robot policies, and profilers ([runtime README](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/npu40/README.md#L13-L16)). |
-| PCIe kernel driver | `npu40-open-driver` | Linux driver exposing `/dev/npu40_0` for the PCIe NPU card ([docs/npu40/README.md](../../docs/npu40/README.md#L23)). |
-| USB kernel driver | `npu40-open-usb-driver` | Linux USB driver exposing `/dev/npu40_usb0` for the USB NPU stick ([docs/npu40/README.md](../../docs/npu40/README.md#L24)). |
+| PCIe kernel driver | `npu40-open-driver` | Linux driver exposing `/dev/npu40_0` for the PCIe NPU card ([docs/npu40/README.md](../../docs/npu40/README.md)). |
+| USB kernel driver | `npu40-open-usb-driver` | Linux USB driver exposing `/dev/npu40_usb0` for the USB NPU stick ([docs/npu40/README.md](../../docs/npu40/README.md)). |
 
 Our tools read and write three main file formats ([formats.md](../../docs/npu40/formats.md#L7-L13)):
 

@@ -3,7 +3,7 @@
 
 # Benchmarks
 
-Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic). Accelerator: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s) with firmware 2.7.6 and [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
+Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic). Accelerator: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s) with firmware 2.7.6 and [xylo-npu-runtime](https://github.com/XylolabsInc/xylo-npu-runtime).
 
 KL and top-1 compare the logits token by token with the FP32 model on WikiText-2 (8 x 512 tokens) and on 8 chat prompts (16 generated tokens each). Decode times are means of five rounds of 128 tokens, alternating between the builds of one table. DX-COM is version 2.5.1, which writes INT8 weights only. Vision results are in [docs/results.md](docs/results.md).
 

@@ -3,7 +3,7 @@
 
 # LLM graphs
 
-In a plain pack the DX-M1 runs the linear layers of each decoder layer (`qkv`, `o`, `mlp_in`, `mlp_out`, for LFM3 also `operator_in` and `operator_out`) and the LM head, split into several graphs. The host does the rest: embeddings, norms, RoPE, attention with the KV cache, and sampling. Fused graphs move more of a layer to the card. dx-open-runtime documents the [pack layouts](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md#pack-layouts).
+In a plain pack the DX-M1 runs the linear layers of each decoder layer (`qkv`, `o`, `mlp_in`, `mlp_out`, for LFM3 also `operator_in` and `operator_out`) and the LM head, split into several graphs. The host does the rest: embeddings, norms, RoPE, attention with the KV cache, and sampling. Fused graphs move more of a layer to the card. `xylo-npu-runtime` documents the [pack layouts](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/runtime-reference.md#pack-layouts).
 
 [`qwen3_plus.py`](../tools/llm/qwen3_plus.py) and [`lfm3_plus.py`](../tools/llm/lfm3_plus.py) build a whole pack. They calibrate layer by layer with the arithmetic of the card and call `dxcc compile --plus`:
 
