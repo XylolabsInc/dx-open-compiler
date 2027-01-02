@@ -64,7 +64,7 @@ pub fn validate_container(n40: &n40c_container::N40File) -> n40c_isa::Validation
         });
     };
     match n40.header.target_arch {
-        n40c_container::TARGET_ARCH_NPU40_RB => {}
+        n40c_container::TARGET_ARCH_NPU40_R2 => {}
         n40c_container::TARGET_ARCH_NPU40U_RB_USB if n40.header.format_version != 7 => {
             add(Severity::Error, "header", "USB NPU stick files are N40v7".into());
         }
@@ -91,7 +91,7 @@ pub fn validate_container(n40: &n40c_container::N40File) -> n40c_isa::Validation
         other => add(Severity::Error, "header", format!("unknown target {other}")),
     }
     // Rule 5 enforces weight-bank hazard and replay geometry invariants on npu40-rb streams.
-    if n40.header.target_arch == n40c_container::TARGET_ARCH_NPU40_RB
+    if n40.header.target_arch == n40c_container::TARGET_ARCH_NPU40_R2
         && !Npu40Vm::is_host_reference_only(n40)
     {
         for (bi, bundle) in n40.bundles.iter().enumerate() {

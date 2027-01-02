@@ -612,7 +612,7 @@ fn build_global4_probe_n40(
         "provenance": {
             "compiler": "npu40-open-compiler/n40c",
             "version": "0.1.0",
-            "targetDevice": "npu40-rb",
+            "targetDevice": "npu40-r2",
         },
         "sg1": {
             "bundleIndex": 0,
@@ -630,7 +630,7 @@ fn build_global4_probe_n40(
         header: N40Header {
             reserved0: 0,
             format_version: 7,
-            target_arch: TARGET_ARCH_NPU40_RB,
+            target_arch: TARGET_ARCH_NPU40_R2,
             compiler_patch: 0,
             compiler_minor: 1,
             compiler_major: 0,
@@ -839,6 +839,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             })
             .collect();
 
+        let w_wire_i8: Vec<u8> = w_raw_i8.iter().map(|b| b.reverse_bits()).collect();
         probes.push(build_mac_probe(MacProbeCfg {
             name: "p2_03a_mac_r6_bit13_2000",
             description: "MAC_EXEC regs[6]=0x2000 precision-bit diagnostic (1-hot ic=0 basis)",
@@ -847,7 +848,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             out_hwc: [1, 1, 64],
             input_i8: one_hot_x.clone(),
             expected_i8: exp_as_i8,
-            weights_blob: w_raw_i8.clone(),
+            weights_blob: w_wire_i8.clone(),
             w_line_bytes: 4096,
             w_lines: 1,
             params_blob: quarter_params_64(),
@@ -871,7 +872,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             out_hwc: [1, 1, 64],
             input_i8: one_hot_x.clone(),
             expected_i8: exp_as_w2.clone(),
-            weights_blob: w_raw_i8.clone(),
+            weights_blob: w_wire_i8,
             w_line_bytes: 4096,
             w_lines: 1,
             params_blob: quarter_params_64(),
@@ -900,6 +901,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
                 if nib >= 8 { nib as i8 - 16 } else { nib as i8 }
             })
             .collect();
+        let w_wire_w4: Vec<u8> = w_raw_w4.iter().map(|b| b.reverse_bits()).collect();
         probes.push(build_mac_probe(MacProbeCfg {
             name: "p2_03c_mac_r6_w4_bit13_6000",
             description: "MAC_EXEC regs[6]=0x6000 (W4 | bit-13) precision-bit diagnostic",
@@ -908,7 +910,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             out_hwc: [1, 1, 64],
             input_i8: one_hot_x.clone(),
             expected_i8: exp_as_w4,
-            weights_blob: w_raw_w4,
+            weights_blob: w_wire_w4,
             w_line_bytes: 2048,
             w_lines: 1,
             params_blob: quarter_params_64(),
@@ -3186,7 +3188,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             "provenance": {
                 "compiler": "npu40-open-compiler/n40c",
                 "version": "0.1.0",
-                "targetDevice": "npu40-rb",
+                "targetDevice": "npu40-r2",
             },
             "sg1": {
                 "bundleIndex": 0,
@@ -3203,7 +3205,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             header: N40Header {
                 reserved0: 0,
                 format_version: 7,
-                target_arch: TARGET_ARCH_NPU40_RB,
+                target_arch: TARGET_ARCH_NPU40_R2,
                 compiler_patch: 0,
                 compiler_minor: 1,
                 compiler_major: 0,

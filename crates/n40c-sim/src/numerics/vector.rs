@@ -5,17 +5,35 @@ use std::arch::x86_64::*;
 
 use super::MacWeightFormat;
 
+#[target_feature(enable = "ssse3")]
+unsafe fn bitrev_16bytes(v: __m128i) -> __m128i {
+    let lut_lo = _mm_setr_epi8(
+        0x00, 0x08, 0x04, 0x0c, 0x02, 0x0a, 0x06, 0x0e,
+        0x01, 0x09, 0x05, 0x0d, 0x03, 0x0b, 0x07, 0x0f,
+    );
+    let lut_hi = _mm_setr_epi8(
+        0x00, -0x80, 0x40, -0x40, 0x20, -0x60, 0x60, -0x20,
+        0x10, -0x70, 0x50, -0x30, 0x30, -0x50, 0x70, -0x10,
+    );
+    let mask = _mm_set1_epi8(0x0f);
+    let lo = _mm_and_si128(v, mask);
+    let hi = _mm_and_si128(_mm_srli_epi16::<4>(v), mask);
+    _mm_or_si128(_mm_shuffle_epi8(lut_hi, lo), _mm_shuffle_epi8(lut_lo, hi))
+}
+
 // The caller provides enough packed bytes for 16 output lanes.
-#[target_feature(enable = "sse2")]
+#[target_feature(enable = "ssse3")]
 unsafe fn weight_lanes(row: &[u8], first: usize, format: MacWeightFormat) -> __m128i {
     match format {
         MacWeightFormat::W8 => {
             // SAFETY: the tile row has 64 bytes and first is 0, 16, 32, or 48.
-            unsafe { _mm_loadu_si128(row.as_ptr().add(first).cast()) }
+            let raw = unsafe { _mm_loadu_si128(row.as_ptr().add(first).cast()) };
+            unsafe { bitrev_16bytes(raw) }
         }
         MacWeightFormat::W4 => {
             // SAFETY: each group of 16 lanes in the row occupies eight bytes.
-            let bytes = unsafe { _mm_loadl_epi64(row.as_ptr().add(first / 2).cast()) };
+            let raw = unsafe { _mm_loadl_epi64(row.as_ptr().add(first / 2).cast()) };
+            let bytes = unsafe { bitrev_16bytes(raw) };
             let mask = _mm_set1_epi8(15);
             let sign = _mm_set1_epi8(8);
             let lo = _mm_and_si128(bytes, mask);
@@ -24,7 +42,8 @@ unsafe fn weight_lanes(row: &[u8], first: usize, format: MacWeightFormat) -> __m
         }
         MacWeightFormat::W2 => {
             let at = first / 4;
-            let bytes = _mm_cvtsi32_si128(i32::from_le_bytes(row[at..at + 4].try_into().unwrap()));
+            let raw = _mm_cvtsi32_si128(i32::from_le_bytes(row[at..at + 4].try_into().unwrap()));
+            let bytes = unsafe { bitrev_16bytes(raw) };
             let mask = _mm_set1_epi8(3);
             let a = _mm_and_si128(bytes, mask);
             let b = _mm_and_si128(_mm_srli_epi16::<2>(bytes), mask);

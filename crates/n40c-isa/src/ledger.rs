@@ -158,11 +158,13 @@ fn check_sites(blob: &BinBlob, patches: &[RlcPatch]) -> Result<(), String> {
                 if !sites.insert((side, word)) {
                     return Err(format!("duplicate L{side} relocation at word {word}"));
                 }
-                let lo = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let inst = crate::Instruction::from_le_bytes(*bytes);
+                let op = (inst.hi >> 24) as u8;
+                let lo = inst.lo;
                 let expected = match side {
-                    0 => bytes[7] == 0x20,
-                    1 => bytes[7] == 0x0c && (lo >> 8) & 15 == (patch.base_addr >> 32) as u32,
-                    2 => bytes[7] == 0x0c && lo & 15 == (patch.base_addr >> 32) as u32,
+                    0 => op == 0x20,
+                    1 => op == 0x0c && (lo >> 8) & 15 == (patch.base_addr >> 32) as u32,
+                    2 => op == 0x0c && lo & 15 == (patch.base_addr >> 32) as u32,
                     _ => unreachable!(),
                 };
                 if !expected {

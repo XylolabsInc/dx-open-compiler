@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Hardware target abstraction and PCIe NPU card (`npu40-rb`) lowering backend.
+//! Hardware target abstraction and PCIe NPU card (`npu40-r2`) lowering backend.
 
 pub mod gemm;
 mod layout;
@@ -114,7 +114,7 @@ pub struct CompileTargetOptions {
 impl Default for CompileTargetOptions {
     fn default() -> Self {
         Self {
-            target: TargetProfile::Npu40Rb,
+            target: TargetProfile::Npu40R2,
             core_mode: CoreMode::Single,
             n40_version: 7,
             max_ddr_bytes: 16u64 << 30, // 16 GiB default PCIe NPU card DDR budget
@@ -165,7 +165,7 @@ pub trait Target {
     ) -> Result<N40File>;
 }
 
-/// PCIe NPU card (`npu40-rb`) NPU target: 2 clusters x 5 cores (4 local + 1 global).
+/// PCIe NPU card (`npu40-r2`) NPU target: 2 clusters x 5 cores (4 local + 1 global).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Npu40pciecard;
 
@@ -395,10 +395,10 @@ fn loc_for(core: CoreConfig, npu_addr: u64) -> TargetLoc {
 
 impl Target for Npu40pciecard {
     fn name(&self) -> &'static str {
-        "npu40-rb"
+        "npu40-r2"
     }
     fn arch_id(&self) -> u32 {
-        TARGET_ARCH_NPU40_RB
+        TARGET_ARCH_NPU40_R2
     }
     fn num_clusters(&self) -> usize {
         2
@@ -429,9 +429,9 @@ impl Target for Npu40pciecard {
         qcfg: &QuantConfig,
         opts: &CompileTargetOptions,
     ) -> Result<N40File> {
-        if opts.target != TargetProfile::Npu40Rb {
+        if opts.target != TargetProfile::Npu40R2 {
             return Err(TargetError::UnsupportedProfile(
-                "PCIe NPU card lowering requires the npu40-rb profile".into(),
+                "PCIe NPU card lowering requires the npu40-r2 profile".into(),
             ));
         }
         Self::compile_reference(graph, calib, qcfg, opts)

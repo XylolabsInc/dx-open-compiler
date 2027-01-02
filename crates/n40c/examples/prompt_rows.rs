@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use n40c_container::{
-    BlobKind, InbEntry, IvgMode, MmaEntry, N40File, RlcRegion, TARGET_ARCH_NPU40_RB, TailSection,
+    BlobKind, InbEntry, IvgMode, MmaEntry, N40File, RlcRegion, TARGET_ARCH_NPU40_R2, TailSection,
     TargetLoc,
 };
 use n40c_emit::prompt_programs::{
@@ -103,7 +103,7 @@ fn projection(
         bail!("expected one GEMM bundle");
     };
     ensure!(
-        n40.header.format_version == 8 && n40.header.target_arch == TARGET_ARCH_NPU40_RB,
+        n40.header.format_version == 8 && n40.header.target_arch == TARGET_ARCH_NPU40_R2,
         "expected an PCIe NPU card N40v8 container"
     );
     let TailSection::V8InbIvg { inb, ivg } = &bundle.tail else {

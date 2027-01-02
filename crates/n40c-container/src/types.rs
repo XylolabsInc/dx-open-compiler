@@ -15,7 +15,7 @@ pub const N40_SIM_MAGIC: [u8; 4] = *b".MXS";
 pub const SENTINEL: u32 = 0x7856_3412;
 pub const SENTINEL_BYTES: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
 
-pub const TARGET_ARCH_NPU40_RB: u32 = 3;
+pub const TARGET_ARCH_NPU40_R2: u32 = 4;
 
 pub const NPU40_DRAM_BASE_ADDR: u64 = 0x0000_0008_0000_0000;
 pub const NPU40_IMEM_C0_LOCAL0: u64 = 0x0000_0001_0080_0000;
@@ -58,7 +58,7 @@ pub struct N40Header {
     pub reserved0: u16,
     /// `7` for N40v7, `8` for N40v8.
     pub format_version: u16,
-    /// `3` for `npu40-rb` (PCIe NPU card).
+    /// `4` for `npu40-r2` (rev2 PCIe NPU card).
     pub target_arch: u32,
     pub compiler_patch: u16,
     pub compiler_minor: u8,

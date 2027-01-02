@@ -855,7 +855,7 @@ pub(crate) fn build_probe_n40(
         "provenance": {
             "compiler": "npu40-open-compiler/n40c",
             "version": "0.1.0",
-            "targetDevice": "npu40-rb",
+            "targetDevice": "npu40-r2",
         },
         "sg1": {
             "bundleIndex": 0,
@@ -873,7 +873,7 @@ pub(crate) fn build_probe_n40(
         header: N40Header {
             reserved0: 0,
             format_version: 7,
-            target_arch: TARGET_ARCH_NPU40_RB,
+            target_arch: TARGET_ARCH_NPU40_R2,
             compiler_patch: 0,
             compiler_minor: 1,
             compiler_major: 0,

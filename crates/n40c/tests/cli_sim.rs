@@ -869,9 +869,14 @@ fn cli_sim_runs_a_program_whose_memory_order_cannot_be_checked() {
         .as_chunks_mut::<8>()
         .0
         .iter_mut()
-        .find(|w| w[7] == 0 && w.iter().any(|&b| b != 0))
+        .find(|w| {
+            let inst = n40c_isa::Instruction::from_le_bytes(**w);
+            (inst.hi >> 24) == 0 && (inst.hi != 0 || inst.lo != 0)
+        })
         .unwrap();
-    word[0] ^= 1;
+    let mut inst = n40c_isa::Instruction::from_le_bytes(*word);
+    inst.lo ^= 1;
+    *word = inst.to_le_bytes();
     *blob = n40c_container::BinBlob::new(blob.kind, blob.locs.clone(), blob.data.clone());
     let path = root.join("program.n40");
     std::fs::write(&path, probe.n40.to_bytes()).unwrap();

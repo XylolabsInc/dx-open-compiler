@@ -676,8 +676,7 @@ pub fn check_exec_operands(n40: &n40c_container::N40File, flag: u8) -> Result<()
         0x14..=0x17
     };
     for w in blob.data.as_chunks::<8>().0 {
-        let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-        let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
+        let Instruction { hi, lo } = Instruction::from_le_bytes(*w);
         match hi >> 24 {
             0x20 => r[(hi & 0x3f) as usize] = lo,
             0x24 => {

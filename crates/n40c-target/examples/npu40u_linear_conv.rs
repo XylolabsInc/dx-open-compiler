@@ -115,10 +115,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 // Fixtures contain only instructions emitted by the open builders.
 fn audit_containers(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    use n40c_container::{BlobKind, InbEntry, TARGET_ARCH_NPU40_RB};
+    use n40c_container::{BlobKind, InbEntry, TARGET_ARCH_NPU40_R2};
     use n40c_isa::{ledger::check_bundle, npu40u::NPU40U_DDR_BASE};
     let usb = emit(Kernel::LinearW8, &[1; 4096])?;
-    for target in [TARGET_ARCH_NPU40_RB, TARGET_ARCH_NPU40U_RB_USB] {
+    for target in [TARGET_ARCH_NPU40_R2, TARGET_ARCH_NPU40U_RB_USB] {
         for version in [7, 8] {
             let mut model = usb.clone();
             model.header.target_arch = target;

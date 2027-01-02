@@ -62,18 +62,22 @@ impl Instruction {
         Self { lo, hi }
     }
 
+    /// Decode a rev2 on-wire 64-bit instruction word (`wire_u64 = canon_u64.reverse_bits()`).
     #[inline]
     pub fn from_le_bytes(b: [u8; 8]) -> Self {
-        let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        let hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-        Self { lo, hi }
+        let canon = u64::from_le_bytes(b).reverse_bits();
+        Self {
+            lo: canon as u32,
+            hi: (canon >> 32) as u32,
+        }
     }
 
+    /// Encode this canonical `(hi, lo)` instruction word into rev2 on-wire bytes
+    /// (`wire_u64 = canon_u64.reverse_bits()`).
     #[inline]
     pub fn to_le_bytes(self) -> [u8; 8] {
-        let l = self.lo.to_le_bytes();
-        let h = self.hi.to_le_bytes();
-        [l[0], l[1], l[2], l[3], h[0], h[1], h[2], h[3]]
+        let canon = ((self.hi as u64) << 32) | (self.lo as u64);
+        canon.reverse_bits().to_le_bytes()
     }
 
     /// Major opcode byte in `hi[31:24]`.
@@ -948,4 +952,23 @@ pub fn encode_stream(insts: &[Instruction]) -> Vec<u8> {
         out.extend_from_slice(&i.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod rev2_wire_tests {
+    use super::*;
+
+    #[test]
+    fn rev2_wire_encoding_reverses_all_64_bits_and_breaks_rev1_decode() {
+        let inst = Instruction::movi(8, 0x0004_2340);
+        let wire = inst.to_le_bytes();
+        let canon = (u64::from(inst.hi) << 32) | u64::from(inst.lo);
+        assert_eq!(u64::from_le_bytes(wire), canon.reverse_bits());
+        assert_eq!(Instruction::from_le_bytes(wire), inst);
+        // ZeroPad stays all zeroes.
+        assert_eq!(Instruction::new(0, 0).to_le_bytes(), [0u8; 8]);
+        // Rev1 raw little-endian bytes do not decode as the same instruction.
+        let rev1_raw = canon.to_le_bytes();
+        assert_ne!(Instruction::from_le_bytes(rev1_raw), inst);
+    }
 }

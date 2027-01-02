@@ -8,6 +8,8 @@ use n40c_ir::FusedAct;
 
 pub const NPU40_TILE_OC: usize = 64;
 pub const NPU40_TILE_IC: usize = 64;
+/// Rev2 offset of `base_shift_hw` inside a 512-byte `0xFF44` post-MAC parameter tile.
+pub const NPU40_POST_MAC_BASE_SHIFT_OFF: usize = 511;
 
 #[inline]
 pub fn align_up(v: usize, align: usize) -> usize {
@@ -32,13 +34,14 @@ fn packed_ic_block(ib: usize, blocks: usize, interleave: bool) -> usize {
 /// 2-way even/odd `ic_blk` bank interleaving (`[0, 2, 4, ..., 1, 3, 5, ...]`) per
 /// up-to-32-block (2048-IC) super-tile so Pass 1 reads Bank A (even K-tiles) and Pass 2 reads
 /// Bank B (odd K-tiles).
-pub fn pack_weights_npu40_int8(
+fn pack_weights_npu40_int8_impl(
     q: &[i8],
     oc: usize,
     ic: usize,
     kh: usize,
     kw: usize,
     bank_interleave_fc: bool,
+    bit_reverse: bool,
 ) -> Vec<u8> {
     let oc_blocks = oc.div_ceil(NPU40_TILE_OC);
     let ic_blocks = ic.div_ceil(NPU40_TILE_IC);
@@ -69,7 +72,12 @@ pub fn pack_weights_npu40_int8(
                                 continue;
                             }
                             let src_idx = ((oc_idx * ic + ic_idx) * kh + h) * kw + w;
-                            out[row_base + oo] = q[src_idx] as u8;
+                            let byte = q[src_idx] as u8;
+                            out[row_base + oo] = if bit_reverse {
+                                byte.reverse_bits()
+                            } else {
+                                byte
+                            };
                         }
                     }
                 }
@@ -79,14 +87,25 @@ pub fn pack_weights_npu40_int8(
     out
 }
 
-/// Unpack PCIe NPU card `0xFF4C` INT8 packed weights back into `[OC, IC, KH, KW]`.
-pub fn unpack_weights_npu40_int8(
+pub fn pack_weights_npu40_int8(
+    q: &[i8],
+    oc: usize,
+    ic: usize,
+    kh: usize,
+    kw: usize,
+    bank_interleave_fc: bool,
+) -> Vec<u8> {
+    pack_weights_npu40_int8_impl(q, oc, ic, kh, kw, bank_interleave_fc, true)
+}
+
+fn unpack_weights_npu40_int8_impl(
     packed: &[u8],
     oc: usize,
     ic: usize,
     kh: usize,
     kw: usize,
     bank_interleave_fc: bool,
+    bit_reverse: bool,
 ) -> Vec<i8> {
     let oc_blocks = oc.div_ceil(NPU40_TILE_OC);
     let ic_blocks = ic.div_ceil(NPU40_TILE_IC);
@@ -112,7 +131,12 @@ pub fn unpack_weights_npu40_int8(
                                 continue;
                             }
                             let dst_idx = ((oc_idx * ic + ic_idx) * kh + h) * kw + w;
-                            out[dst_idx] = packed[row_base + oo] as i8;
+                            let byte = packed[row_base + oo];
+                            out[dst_idx] = if bit_reverse {
+                                byte.reverse_bits() as i8
+                            } else {
+                                byte as i8
+                            };
                         }
                     }
                 }
@@ -120,6 +144,18 @@ pub fn unpack_weights_npu40_int8(
         }
     }
     out
+}
+
+/// Unpack PCIe NPU card `0xFF4C` rev2 INT8 packed weights back into `[OC, IC, KH, KW]`.
+pub fn unpack_weights_npu40_int8(
+    packed: &[u8],
+    oc: usize,
+    ic: usize,
+    kh: usize,
+    kw: usize,
+    bank_interleave_fc: bool,
+) -> Vec<i8> {
+    unpack_weights_npu40_int8_impl(packed, oc, ic, kh, kw, bank_interleave_fc, true)
 }
 
 /// Pack signed INT4 weights (`[-8, 7]`) into the native `0xFF4C` 64x64 W4 layout (`2048` bytes/tile).
@@ -159,20 +195,20 @@ pub fn pack_weights_npu40_int4_with_interleave(
                     for j in 0..width {
                         let a = lo[start + j].clamp(-8, 7) as u8;
                         let b = hi.get(start + j).copied().unwrap_or(0).clamp(-8, 7) as u8;
-                        bytes[j * stride + pair] = (a & 15) | (b << 4);
+                        bytes[j * stride + pair] = ((a & 15) | (b << 4)).reverse_bits();
                     }
                 }
             }
         }
         return out;
     }
-    let i8_tiled = pack_weights_npu40_int8(q, oc, ic, kh, kw, bank_interleave_fc);
+    let i8_tiled = pack_weights_npu40_int8_impl(q, oc, ic, kh, kw, bank_interleave_fc, false);
     let mut out = Vec::with_capacity(i8_tiled.len() / 2);
     for row64 in i8_tiled.as_chunks::<64>().0 {
         for c in 0..32 {
             let lo = (row64[2 * c] as i8).clamp(-8, 7) as u8 & 0x0f;
             let hi = (row64[2 * c + 1] as i8).clamp(-8, 7) as u8 & 0x0f;
-            out.push(lo | (hi << 4));
+            out.push((lo | (hi << 4)).reverse_bits());
         }
     }
     out
@@ -196,14 +232,14 @@ pub fn unpack_weights_npu40_int4_with_interleave(
     for (row_idx, row32) in packed.as_chunks::<32>().0.iter().enumerate() {
         let base = row_idx * 64;
         for c in 0..32 {
-            let b = row32[c];
+            let b = row32[c].reverse_bits();
             let lo = ((b & 0x0f) << 4) as i8 >> 4;
             let hi = (b & 0xf0) as i8 >> 4;
             i8_tiled[base + 2 * c] = lo as u8;
             i8_tiled[base + 2 * c + 1] = hi as u8;
         }
     }
-    unpack_weights_npu40_int8(&i8_tiled, oc, ic, kh, kw, bank_interleave_fc)
+    unpack_weights_npu40_int8_impl(&i8_tiled, oc, ic, kh, kw, bank_interleave_fc, false)
 }
 
 /// Unpack INT4 tiled weights back into `[OC, IC, KH, KW]` signed `i8` values in `[-8, 7]`.
@@ -254,14 +290,15 @@ pub fn pack_weights_npu40_int2_with_interleave(
                             let code = rows.get(lane * ic + start + j).copied().unwrap_or(0);
                             code.clamp(-2, 1) as u8 & 3
                         });
-                        bytes[j * stride + group] = a | (b << 2) | (c << 4) | (d << 6);
+                        bytes[j * stride + group] =
+                            (a | (b << 2) | (c << 4) | (d << 6)).reverse_bits();
                     }
                 }
             }
         }
         return out;
     }
-    let i8_tiled = pack_weights_npu40_int8(q, oc, ic, kh, kw, bank_interleave_fc);
+    let i8_tiled = pack_weights_npu40_int8_impl(q, oc, ic, kh, kw, bank_interleave_fc, false);
     let mut out = Vec::with_capacity(i8_tiled.len() / 4);
     for row64 in i8_tiled.as_chunks::<64>().0 {
         for c in 0..16 {
@@ -269,7 +306,7 @@ pub fn pack_weights_npu40_int2_with_interleave(
             let w1 = (row64[4 * c + 1] as i8).clamp(-2, 1) as u8 & 0x03;
             let w2 = (row64[4 * c + 2] as i8).clamp(-2, 1) as u8 & 0x03;
             let w3 = (row64[4 * c + 3] as i8).clamp(-2, 1) as u8 & 0x03;
-            out.push(w0 | (w1 << 2) | (w2 << 4) | (w3 << 6));
+            out.push((w0 | (w1 << 2) | (w2 << 4) | (w3 << 6)).reverse_bits());
         }
     }
     out
@@ -293,7 +330,7 @@ pub fn unpack_weights_npu40_int2_with_interleave(
     for (row_idx, row16) in packed.as_chunks::<16>().0.iter().enumerate() {
         let base = row_idx * 64;
         for c in 0..16 {
-            let b = row16[c];
+            let b = row16[c].reverse_bits();
             for k in 0..4 {
                 let bits = (b >> (2 * k)) & 0x03;
                 let signed = ((bits << 6) as i8) >> 6;
@@ -301,7 +338,7 @@ pub fn unpack_weights_npu40_int2_with_interleave(
             }
         }
     }
-    unpack_weights_npu40_int8(&i8_tiled, oc, ic, kh, kw, bank_interleave_fc)
+    unpack_weights_npu40_int8_impl(&i8_tiled, oc, ic, kh, kw, bank_interleave_fc, false)
 }
 
 /// Unpack INT2 tiled weights back into `[OC, IC, KH, KW]` signed `i8` values in `[-2, 1]`.
@@ -517,12 +554,12 @@ pub fn encode_post_mac_params_direct(
             out[base + 320 + lane] = (mn & 0xff) as u8;
             out[base + 384 + lane] = (mn >> 8) as u8;
             if lane % 2 == 0 {
-                out[base + 448 + lane / 2] |= nib;
-            } else {
                 out[base + 448 + lane / 2] |= nib << 4;
+            } else {
+                out[base + 448 + lane / 2] |= nib;
             }
         }
-        out[base + 496] = base_shift_hw;
+        out[base + NPU40_POST_MAC_BASE_SHIFT_OFF] = base_shift_hw;
     }
     out
 }
@@ -605,9 +642,9 @@ pub fn encode_mac_scales(
             out[base + 256 + lane] = (m_pos >> 8) as u8;
             out[base + 320 + lane] = (m_neg & 0xff) as u8;
             out[base + 384 + lane] = (m_neg >> 8) as u8;
-            out[base + 448 + lane / 2] |= nib << (4 * (lane % 2));
+            out[base + 448 + lane / 2] |= nib << (4 * (1 - lane % 2));
         }
-        out[base + 496] = base_shift_hw;
+        out[base + NPU40_POST_MAC_BASE_SHIFT_OFF] = base_shift_hw;
     }
     (out, global_base_shift)
 }
@@ -646,7 +683,7 @@ pub fn decode_post_mac_params(bytes: &[u8], oc: usize) -> Vec<PostMacChannelPara
         if base + 512 > bytes.len() {
             break;
         }
-        let base_shift_hw = bytes[base + 496];
+        let base_shift_hw = bytes[base + NPU40_POST_MAC_BASE_SHIFT_OFF];
         for lane in 0..NPU40_TILE_OC {
             let c = blk * NPU40_TILE_OC + lane;
             if c >= oc {
@@ -662,9 +699,9 @@ pub fn decode_post_mac_params(bytes: &[u8], oc: usize) -> Vec<PostMacChannelPara
                 u16::from(bytes[base + 320 + lane]) | (u16::from(bytes[base + 384 + lane]) << 8);
             let nib_byte = bytes[base + 448 + lane / 2];
             let shift_lo = if lane % 2 == 0 {
-                nib_byte & 0x0f
-            } else {
                 (nib_byte >> 4) & 0x0f
+            } else {
+                nib_byte & 0x0f
             };
             out.push(PostMacChannelParam {
                 bias_i24,
@@ -738,10 +775,10 @@ fn tile_max_base_plus_nibble(tile: &[u8]) -> i32 {
         .flat_map(|&b| [b & 0x0f, b >> 4])
         .max()
         .unwrap_or(0);
-    i32::from(tile[496] & NPU40_POST_MAC_BASE_MAX) + i32::from(max_nib)
+    i32::from(tile[NPU40_POST_MAC_BASE_SHIFT_OFF] & NPU40_POST_MAC_BASE_MAX) + i32::from(max_nib)
 }
 
-/// Largest O16 lane right shift of one 512-byte `0xFF44` tile: `byte[496] + max_nibble - 15`.
+/// Largest O16 lane right shift of one 512-byte `0xFF44` tile: `byte[511] + max_nibble - 15`.
 pub fn o16_tile_max_exp(tile: &[u8]) -> i32 {
     tile_max_base_plus_nibble(tile) - NPU40_POST_MAC_HW_Q7_OFFSET - NPU40_O16_SHIFT_DELTA
 }
@@ -752,8 +789,9 @@ pub fn o16_tile_min_active_exp(tile: &[u8]) -> Option<i32> {
     (0..64)
         .filter(|&lane| (192..=384).step_by(64).any(|plane| tile[plane + lane] != 0))
         .map(|lane| {
-            let nib = (tile[448 + lane / 2] >> (4 * (lane % 2))) & 0x0f;
-            i32::from(tile[496] & NPU40_POST_MAC_BASE_MAX) + i32::from(nib)
+            let nib = (tile[448 + lane / 2] >> (4 * (1 - lane % 2))) & 0x0f;
+            i32::from(tile[NPU40_POST_MAC_BASE_SHIFT_OFF] & NPU40_POST_MAC_BASE_MAX)
+                + i32::from(nib)
                 - NPU40_POST_MAC_HW_Q7_OFFSET
                 - NPU40_O16_SHIFT_DELTA
         })
@@ -771,7 +809,7 @@ pub fn check_o16_param_tile(tile: &[u8]) -> Result<(), String> {
             tile.len()
         ));
     }
-    let b = tile[496];
+    let b = tile[NPU40_POST_MAC_BASE_SHIFT_OFF];
     if b > NPU40_POST_MAC_BASE_MAX {
         return Err(format!(
             "O16 post-MAC base byte 0x{b:02x} exceeds {NPU40_POST_MAC_BASE_MAX} (6-bit base, bits 6 and 7 clear)"
@@ -786,9 +824,9 @@ pub fn check_o16_param_tile(tile: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Check one 512-byte O8 `0xFF44` tile. The hardware reads a 6-bit base from `byte[496]`, and
+/// Check one 512-byte O8 `0xFF44` tile. The hardware reads a 6-bit base from `byte[511]`, and
 /// bit 7 enables the inline PWL LUT, so bit 6 must stay clear either way: without the LUT
-/// `byte[496]` is at most [`NPU40_POST_MAC_BASE_MAX`], with it at most `0x80 | 63`. Every lane
+/// `byte[511]` is at most [`NPU40_POST_MAC_BASE_MAX`], with it at most `0x80 | 63`. Every lane
 /// shift `base + nibble - 7` must be at most [`NPU40_O8_EXP_MAX`], as for O16.
 pub fn check_o8_param_tile(tile: &[u8]) -> Result<(), String> {
     if tile.len() < 512 {
@@ -797,7 +835,7 @@ pub fn check_o8_param_tile(tile: &[u8]) -> Result<(), String> {
             tile.len()
         ));
     }
-    let b = tile[496];
+    let b = tile[NPU40_POST_MAC_BASE_SHIFT_OFF];
     if b & 0x7f > NPU40_POST_MAC_BASE_MAX {
         return Err(format!(
             "O8 post-MAC base byte 0x{b:02x} sets bit 6 (6-bit base; bit 7 is the PWL LUT enable)"
@@ -838,7 +876,7 @@ pub fn widen_o16_param_tile(tile: &mut [u8], log2: u8) -> Result<bool, String> {
     if log2 == 0 {
         return Ok(false);
     }
-    let base = i32::from(tile[496]);
+    let base = i32::from(tile[NPU40_POST_MAC_BASE_SHIFT_OFF]);
     let exp = o16_tile_max_exp(tile);
     let h = i32::from(log2);
     let k = (0..=h)
@@ -878,7 +916,7 @@ pub fn widen_o16_param_tile(tile: &mut [u8], log2: u8) -> Result<bool, String> {
             }
         }
     }
-    out[496] = (base + k) as u8;
+    out[NPU40_POST_MAC_BASE_SHIFT_OFF] = (base + k) as u8;
     tile[..512].copy_from_slice(&out);
     Ok(d > 0)
 }
@@ -1008,12 +1046,13 @@ pub fn pack_weights_npu40_w6_with_interleave(
                         split_w6_code(rows.get(lane * ic + k + j).copied().unwrap_or(0))
                     });
                     let off = j * 16 + group;
-                    hi[2 * off] = (a as u8 & 15) | ((b as u8) << 4);
-                    hi[2 * off + 1] = (c as u8 & 15) | ((d as u8) << 4);
-                    lo[off] = (u as u8 & 3)
+                    hi[2 * off] = ((a as u8 & 15) | ((b as u8) << 4)).reverse_bits();
+                    hi[2 * off + 1] = ((c as u8 & 15) | ((d as u8) << 4)).reverse_bits();
+                    lo[off] = ((u as u8 & 3)
                         | ((v as u8 & 3) << 2)
                         | ((w as u8 & 3) << 4)
-                        | ((x as u8) << 6);
+                        | ((x as u8) << 6))
+                        .reverse_bits();
                 }
             }
         }

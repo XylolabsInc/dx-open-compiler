@@ -11,7 +11,7 @@
 use n40c_quant::{
     NPU40_A16_MAX, NPU40_A16_MIN, NPU40_ACC_I30_MAX, NPU40_ACC_I30_MIN, NPU40_O16_SHIFT_DELTA,
     NPU40_POST_MAC_BASE_MAX, NPU40_POST_MAC_HW_Q7_OFFSET, NPU40_POST_MAC_SHIFT_OFFSET,
-    PostMacChannelParam, encode_a16_s8s8_lane, pack_weights_npu40_int8, unpack_weights_npu40_int8,
+    PostMacChannelParam, encode_a16_s8s8_lane,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -240,7 +240,7 @@ pub fn decode_param_tile_64(bytes: &[u8]) -> Option<DecodedParamTile64> {
     if bytes.len() < 512 {
         return None;
     }
-    let raw_b496 = bytes[496];
+    let raw_b496 = bytes[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF];
     let inline_lut_enabled = (raw_b496 & 0x80) != 0;
     // The hardware reads a 6-bit base; bit 7 is the PWL enable.
     let base_shift_hw = raw_b496 & NPU40_POST_MAC_BASE_MAX;
@@ -263,9 +263,9 @@ pub fn decode_param_tile_64(bytes: &[u8]) -> Option<DecodedParamTile64> {
         let mult_neg = u16::from(bytes[320 + lane]) | (u16::from(bytes[384 + lane]) << 8);
         let nib_byte = bytes[448 + lane / 2];
         let shift_lo = if lane % 2 == 0 {
-            nib_byte & 0x0f
-        } else {
             (nib_byte >> 4) & 0x0f
+        } else {
+            nib_byte & 0x0f
         };
         *ch = PostMacChannelParam {
             bias_i24,
@@ -494,7 +494,7 @@ fn mac_accumulate_tile_scalar(
                 }
                 let row = &tile_bytes[ic * 64..(ic + 1) * 64];
                 for (oc, &w_u8) in row.iter().enumerate() {
-                    acc[oc] += x * i64::from(w_u8 as i8);
+                    acc[oc] += x * i64::from(w_u8.reverse_bits() as i8);
                 }
             }
         }
@@ -505,7 +505,8 @@ fn mac_accumulate_tile_scalar(
                     continue;
                 }
                 let row = &tile_bytes[ic * 32..(ic + 1) * 32];
-                for (pair, &b) in row.iter().enumerate() {
+                for (pair, &raw_b) in row.iter().enumerate() {
+                    let b = raw_b.reverse_bits();
                     let w_lo = (((b & 0x0f) << 4) as i8) >> 4;
                     let w_hi = ((b & 0xf0) as i8) >> 4;
                     acc[pair * 2] += x * i64::from(w_lo);
@@ -520,7 +521,8 @@ fn mac_accumulate_tile_scalar(
                     continue;
                 }
                 let row = &tile_bytes[ic * 16..(ic + 1) * 16];
-                for (quad, &b) in row.iter().enumerate() {
+                for (quad, &raw_b) in row.iter().enumerate() {
+                    let b = raw_b.reverse_bits();
                     let w0 = (((b & 0x03) << 6) as i8) >> 6;
                     let w1 = ((((b >> 2) & 0x03) << 6) as i8) >> 6;
                     let w2 = ((((b >> 4) & 0x03) << 6) as i8) >> 6;
@@ -679,7 +681,7 @@ pub fn mac_finalize_64(
     Ok(out)
 }
 
-/// Pack signed INT2 weights (`[-2, 1]`) into native `0xFF4C` 64x64 W2 layout (`1,024 B/tile`).
+/// Pack signed INT2 weights (`[-2, 1]`) into native rev2 `0xFF4C` 64x64 W2 layout (`1,024 B/tile`).
 pub fn pack_weights_npu40_int2_with_interleave(
     q: &[i8],
     oc: usize,
@@ -688,26 +690,15 @@ pub fn pack_weights_npu40_int2_with_interleave(
     kw: usize,
     bank_interleave_fc: bool,
 ) -> Vec<u8> {
-    let i8_tiled = pack_weights_npu40_int8(q, oc, ic, kh, kw, bank_interleave_fc);
-    let mut out = Vec::with_capacity(i8_tiled.len() / 4);
-    for row64 in i8_tiled.as_chunks::<64>().0 {
-        for c in 0..16 {
-            let w0 = (row64[4 * c] as i8).clamp(-2, 1) as u8 & 0x03;
-            let w1 = (row64[4 * c + 1] as i8).clamp(-2, 1) as u8 & 0x03;
-            let w2 = (row64[4 * c + 2] as i8).clamp(-2, 1) as u8 & 0x03;
-            let w3 = (row64[4 * c + 3] as i8).clamp(-2, 1) as u8 & 0x03;
-            out.push(w0 | (w1 << 2) | (w2 << 4) | (w3 << 6));
-        }
-    }
-    out
+    n40c_quant::pack_weights_npu40_int2_with_interleave(q, oc, ic, kh, kw, bank_interleave_fc)
 }
 
-/// Pack signed INT2 weights (`[-2, 1]`) into native `0xFF4C` W2 layout without bank interleave.
+/// Pack signed INT2 weights (`[-2, 1]`) into native rev2 `0xFF4C` W2 layout without bank interleave.
 pub fn pack_weights_npu40_int2(q: &[i8], oc: usize, ic: usize, kh: usize, kw: usize) -> Vec<u8> {
-    pack_weights_npu40_int2_with_interleave(q, oc, ic, kh, kw, false)
+    n40c_quant::pack_weights_npu40_int2(q, oc, ic, kh, kw)
 }
 
-/// Unpack native `0xFF4C` W2 tiled weights back into `[OC, IC, KH, KW]` signed `i8` in `[-2, 1]`.
+/// Unpack native rev2 `0xFF4C` W2 tiled weights back into `[OC, IC, KH, KW]` signed `i8` in `[-2, 1]`.
 pub fn unpack_weights_npu40_int2_with_interleave(
     packed: &[u8],
     oc: usize,
@@ -716,18 +707,14 @@ pub fn unpack_weights_npu40_int2_with_interleave(
     kw: usize,
     bank_interleave_fc: bool,
 ) -> Vec<i8> {
-    let mut i8_tiled = vec![0u8; packed.len() * 4];
-    for (row_idx, row16) in packed.as_chunks::<16>().0.iter().enumerate() {
-        let base = row_idx * 64;
-        for (c, &b) in row16.iter().enumerate() {
-            for k in 0..4 {
-                let bits = (b >> (2 * k)) & 0x03;
-                let signed = ((bits << 6) as i8) >> 6;
-                i8_tiled[base + 4 * c + k] = signed as u8;
-            }
-        }
-    }
-    unpack_weights_npu40_int8(&i8_tiled, oc, ic, kh, kw, bank_interleave_fc)
+    n40c_quant::unpack_weights_npu40_int2_with_interleave(
+        packed,
+        oc,
+        ic,
+        kh,
+        kw,
+        bank_interleave_fc,
+    )
 }
 
 #[cfg(test)]
@@ -853,7 +840,7 @@ mod tests {
         tile[256] = 0x80;
         tile[320] = 0x00;
         tile[384] = 0x80;
-        tile[496] = 0x40;
+        tile[511] = 0x40;
         let vm = decode_param_tile_64(&tile).expect("decode");
         assert_eq!(vm.channels[0].base_shift_hw, 0);
         assert_eq!(vm.raw_b496, 0x40);
@@ -876,7 +863,7 @@ mod tests {
         let mut tile = vec![0u8; 512];
         tile[192] = 1;
         tile[320] = 1;
-        tile[496] = 0x80 | 20;
+        tile[511] = 0x80 | 20;
         let p = decode_param_tile_64(&tile).expect("decode");
         assert!(p.inline_lut_enabled && p.lut_tables.is_none());
         assert_eq!(p.channels[0].base_shift_hw, 20);

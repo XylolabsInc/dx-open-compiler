@@ -8997,22 +8997,22 @@ mod tests {
             (
                 "qwen3_a16o16_calibrated",
                 1_680_064,
-                "a8811602368dceeceff11283b06b38b82fee66d520e62afc8a012bb2142f0ae5",
+                "8b4c7616b9ce41479a4a8449bb84ac51376f0233741a49400fce9f03e6bfe4b2",
             ),
             (
                 "qwen3_a16o16_uncalibrated",
                 1_680_064,
-                "20c2c7c9809bcd7be80c8eadea2280e3b891b3f240a4d06fe9d956b5086d7c93",
+                "b94f3e8c2e7a39e6a3e3ef740b4109d11b8cb26cdd9540f35e1250d140bd1a57",
             ),
             (
                 "qwen3_a16o16_calibrated_g8_m32",
                 1_712_832,
-                "5e9ca013055c6fa90b25a71565d089fd8f217da1ed596cc7d2912c2129aab974",
+                "0be6498ba6c67892c1239729774b9c354a7ad874bb9eca6e951e7b0d605bbc9a",
             ),
             (
                 "gemma4_e2b_a16o16_g8_m32",
                 4_285_367,
-                "7bd35569991b33f4afda43cd1cf4be4a5a4d6c08c2386e3382ef8bd0f88b382d",
+                "6151577b401bceceeffe6d73c2d6089b382f9e52d0660a812090c4814118712b",
             ),
         ];
         for ((name, pack), (want_name, want_len, want_sha)) in
@@ -9084,10 +9084,9 @@ mod tests {
                         }
                         tiles += 1;
                         assert_eq!(a[..192], b[..192], "{}: bias", e.name);
-                        assert_eq!(a[448..496], b[448..496], "{}: nibbles", e.name);
-                        assert_eq!(a[497..], b[497..], "{}", e.name);
+                        assert_eq!(a[448..511], b[448..511], "{}: nibbles", e.name);
                         // The base takes k of the log2 and the multipliers the rest.
-                        let k = b[496].checked_sub(a[496]).expect("the base never falls");
+                        let k = b[511].checked_sub(a[511]).expect("the base never falls");
                         assert!(k <= log2, "{}: base +{k}", e.name);
                         let d = log2 - k;
                         if d == 0 {
@@ -9138,7 +9137,7 @@ mod tests {
                 .iter_mut()
                 .find(|b| b.kind == n40c_container::BlobKind::Params)
                 .expect("params");
-            params.data[496] = base;
+            params.data[511] = base;
             params.data[448] = nib;
             let sim = crate::sim::CachedNpu40Linear::from_n40(&bad)
                 .map(|_| ())
@@ -9193,9 +9192,9 @@ mod tests {
             .iter_mut()
             .find(|b| b.kind == n40c_container::BlobKind::Params)
             .expect("params");
-        // Lane 0: base 0, nibble 0, multiplier 1 -> exponent -15.
-        params.data[496] = 0;
-        params.data[448] &= 0xf0;
+        // Lane 0: base 0, nibble 0 (MSB nibble in rev2), multiplier 1 -> exponent -15.
+        params.data[511] = 0;
+        params.data[448] &= 0x0f;
         params.data[192] = 1;
         let report = n40c_isa::validate_container(&bad);
         assert!(below_zero(&report));
@@ -9280,7 +9279,7 @@ mod tests {
                             continue;
                         }
                         room = room
-                            .min(63 - i32::from(t[496]))
+                            .min(63 - i32::from(t[511]))
                             .min(n40c_quant::NPU40_O16_EXP_MAX - n40c_quant::o16_tile_max_exp(t));
                     }
                 }
@@ -9366,7 +9365,7 @@ mod tests {
         assert_eq!(pack.len(), 1_680_064);
         assert_eq!(
             n40c_ext::hex_encode(&n40c_ext::sha256_bytes(&pack)),
-            "09ec163e622fa1632fd494135c3d5847b9466e1c77fe1a85220ffe85fad48bc8",
+            "1dae09ade0335be4718a485bed636b4e00eb5cb7236ee20cde49b001f61c4006",
             "Single unfused Qwen3 pack must stay byte-identical"
         );
         let reader = N40PackReader::parse(&pack).expect("parse single unfused qwen3 pack");

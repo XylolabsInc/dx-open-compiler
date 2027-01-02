@@ -919,7 +919,7 @@ mod tests {
             }
             let (t1, y1, _, inv) = &runs[0];
             let (t4, y4, os4, _) = &runs[1];
-            let raise = t4[496] - t1[496];
+            let raise = t4[511] - t1[511];
             assert!(raise < 2, "{b1}/{nib}: the multipliers take part of H=4");
             let d = 2 - u32::from(raise);
             for o in 0..n {

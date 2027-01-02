@@ -139,7 +139,7 @@ fn encode_param_tile_512(b496: u8, bias: &[i32; 64]) -> [u8; 512] {
         blk[192 + c] = 1; // mult_pos = 1
         blk[320 + c] = 1; // mult_neg = 1
     }
-    blk[496] = b496 & 0x7f;
+    blk[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF] = b496 & 0x7f;
     blk
 }
 
@@ -658,7 +658,7 @@ pub(crate) fn build_sram_capacity_probe(
         "provenance": {
             "compiler": "npu40-open-compiler/n40c",
             "version": "0.1.0",
-            "targetDevice": "npu40-rb",
+            "targetDevice": "npu40-r2",
             "sram_tier_bytes": tier_bytes,
             "marker_offsets": marker_offs,
         },
@@ -678,7 +678,7 @@ pub(crate) fn build_sram_capacity_probe(
         header: N40Header {
             reserved0: 0,
             format_version: 7,
-            target_arch: TARGET_ARCH_NPU40_RB,
+            target_arch: TARGET_ARCH_NPU40_R2,
             compiler_patch: 0,
             compiler_minor: 1,
             compiler_major: 0,
@@ -990,7 +990,7 @@ fn build_dram_bw_single_probe(
         "provenance": {
             "compiler": "npu40-open-compiler/n40c",
             "version": "0.1.0",
-            "targetDevice": "npu40-rb",
+            "targetDevice": "npu40-r2",
             "stream_bytes": stream_bytes,
         },
         "sg1": {
@@ -1027,7 +1027,7 @@ fn build_dram_bw_single_probe(
         header: N40Header {
             reserved0: 0,
             format_version: 7,
-            target_arch: TARGET_ARCH_NPU40_RB,
+            target_arch: TARGET_ARCH_NPU40_R2,
             compiler_patch: 0,
             compiler_minor: 1,
             compiler_major: 0,
@@ -1490,7 +1490,7 @@ fn build_dram_bw_global8_probe(
         "provenance": {
             "compiler": "npu40-open-compiler/n40c",
             "version": "0.1.0",
-            "targetDevice": "npu40-rb",
+            "targetDevice": "npu40-r2",
             "stream_bytes": stream_bytes,
         },
         "sg1": {
@@ -1527,7 +1527,7 @@ fn build_dram_bw_global8_probe(
         header: N40Header {
             reserved0: 0,
             format_version: 7,
-            target_arch: TARGET_ARCH_NPU40_RB,
+            target_arch: TARGET_ARCH_NPU40_R2,
             compiler_patch: 0,
             compiler_minor: 1,
             compiler_major: 0,

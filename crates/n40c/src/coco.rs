@@ -182,7 +182,7 @@ pub fn run(opts: Options) -> Result<()> {
             && opts.max_det > 0,
         "invalid detection thresholds or limit"
     );
-    let (_, model) = super::load_n40(&opts.model, Some(n40c_container::TargetProfile::Npu40Rb))?;
+    let (_, model) = super::load_n40(&opts.model, Some(n40c_container::TargetProfile::Npu40R2))?;
     let truth: Value = serde_json::from_slice(&fs::read(&opts.annotations)?)?;
     let mut ids: Vec<u64> = truth["categories"]
         .as_array()

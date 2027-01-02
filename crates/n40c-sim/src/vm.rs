@@ -148,7 +148,7 @@ pub struct VmConfig {
 impl Default for VmConfig {
     fn default() -> Self {
         Self {
-            target: TargetProfile::Npu40Rb,
+            target: TargetProfile::Npu40R2,
             npu40u_ddr_bytes: None,
             ddr_banks: DEFAULT_DDR_BANKS,
             relocate_ddr_base: None,
@@ -164,7 +164,7 @@ impl Default for VmConfig {
 impl VmConfig {
     pub fn for_target(target: TargetProfile) -> Self {
         match target {
-            TargetProfile::Npu40Rb => Self::default(),
+            TargetProfile::Npu40R2 => Self::default(),
             TargetProfile::Npu40uRbUsb => Self {
                 target,
                 mode: VmMode::Single,
@@ -588,7 +588,7 @@ impl Npu40Vm {
         let target = if self.npu40u_shared.is_some() {
             TargetProfile::Npu40uRbUsb
         } else {
-            TargetProfile::Npu40Rb
+            TargetProfile::Npu40R2
         };
         target
             .require(n40.header.target_arch, n40.header.format_version)
@@ -1519,8 +1519,7 @@ impl Npu40Vm {
         let raw = self.clusters[cl]
             .global_sram
             .fetch_imem_word(&core_name, pc)?;
-        let lo = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        let hi = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let Instruction { hi, lo } = Instruction::from_le_bytes(raw);
         if hi == 0 && lo == 0 {
             return Err(SimError::ZeroPadExecuted {
                 core: core_name,
@@ -3888,10 +3887,10 @@ mod tests {
                 for patch in entry.patches.iter_mut().filter(|p| p.base_addr == old) {
                     patch.base_addr = end;
                     for &site in &patch.movi_sites {
-                        let imm = &mut entry.blob.data[site as usize * 8..][..4];
-                        let offset = u32::from_le_bytes((&*imm).try_into().unwrap());
-                        let moved = offset + (end - old) as u32;
-                        imm.copy_from_slice(&moved.to_le_bytes());
+                        let slot = &mut entry.blob.data[site as usize * 8..][..8];
+                        let mut inst = Instruction::from_le_bytes((&*slot).try_into().unwrap());
+                        inst.lo = inst.lo.wrapping_add((end - old) as u32);
+                        slot.copy_from_slice(&inst.to_le_bytes());
                     }
                 }
                 entry.blob.recompute_checksum();

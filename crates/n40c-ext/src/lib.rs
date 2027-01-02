@@ -48,7 +48,7 @@ mod tests {
     use n40c_container::{
         NPU40_DRAM_BASE_ADDR, BinBlob, BlobKind, Bundle, CadEntry, ComponentRev, CoreConfig,
         InbEntry, IvgCond, IvgMode, IvgVariant, MmaEntry, N40File, N40Header, RlcGroup, RlcPatch,
-        RlcRegion, RlcTargetBlob, RmiEntry, ScatterGatherMap, TARGET_ARCH_NPU40_RB, TailSection,
+        RlcRegion, RlcTargetBlob, RmiEntry, ScatterGatherMap, TARGET_ARCH_NPU40_R2, TailSection,
         TargetLoc, TensorDesc,
     };
     use serde_json::json;
@@ -118,7 +118,7 @@ mod tests {
                         "modelInputList": ["input"],
                         "modelOutputList": ["output"]
                     },
-                    "provenance": { "targetDevice": "npu40-rb" },
+                    "provenance": { "targetDevice": "npu40-r2" },
                     "sg1": { "layerName": "sg1", "layerType": "DeepLearning" }
                 }),
             )]
@@ -138,7 +138,7 @@ mod tests {
             header: N40Header {
                 reserved0: 0,
                 format_version: 7,
-                target_arch: TARGET_ARCH_NPU40_RB,
+                target_arch: TARGET_ARCH_NPU40_R2,
                 compiler_patch: 0,
                 compiler_minor: 1,
                 compiler_major: 0,
@@ -265,7 +265,7 @@ mod tests {
             header: N40Header {
                 reserved0: 0,
                 format_version: 8,
-                target_arch: TARGET_ARCH_NPU40_RB,
+                target_arch: TARGET_ARCH_NPU40_R2,
                 compiler_patch: 0,
                 compiler_minor: 5,
                 compiler_major: 1,
@@ -286,7 +286,7 @@ mod tests {
                         "modelInputList": ["embeds"],
                         "modelOutputList": ["logits"]
                     },
-                    "provenance": { "targetDevice": "npu40-rb" }
+                    "provenance": { "targetDevice": "npu40-r2" }
                 }),
             )],
             gcx: Some([0xA5; 20]),
@@ -720,7 +720,7 @@ mod tests {
         .expect("config");
         std::fs::write(
             hf_dir.join("HF_RUNTIME_MANIFEST.json"),
-            br#"{"kind":"npu40-rb","model":"Qwen3-1.7B"}"#,
+            br#"{"kind":"npu40-r2","model":"Qwen3-1.7B"}"#,
         )
         .expect("manifest");
         std::fs::write(hf_dir.join("tokenizer.json"), br#"{"model":{"vocab":{}}}"#)

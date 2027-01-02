@@ -652,7 +652,10 @@ mod tests {
         let at = body
             .data
             .chunks(8)
-            .position(|w| (0x14..=0x17).contains(&w[7]))
+            .position(|w| {
+                let op = n40c_isa::Instruction::from_le_bytes(w.try_into().unwrap()).hi >> 24;
+                (0x14..=0x17).contains(&op)
+            })
             .unwrap()
             * 8;
         // The empty vector operation gives way to the word that marks a global core of PCIe NPU card, then
@@ -664,7 +667,8 @@ mod tests {
                 .iter_mut()
                 .find(|b| b.kind == BlobKind::Instructions)
                 .unwrap();
-            body.data[at..at + 8].copy_from_slice(&word.to_le_bytes());
+            let wire = n40c_isa::Instruction::new((word >> 32) as u32, word as u32).to_le_bytes();
+            body.data[at..at + 8].copy_from_slice(&wire);
             wrong.recompute_checksums();
             let report = n40c_isa::validate_container(&wrong);
             let found = report
@@ -682,12 +686,18 @@ mod tests {
                 .iter_mut()
                 .find(|b| b.kind == BlobKind::Instructions)
                 .unwrap();
-            for word in body.data.chunks_mut(8).filter(|w| w[7] == 8) {
-                word[6] = match word[6] >> 4 {
-                    0x9 => 0xd0 | word[6] & 15,
-                    0xd => 0x90 | word[6] & 15,
-                    _ => word[6],
-                };
+            for chunk in body.data.chunks_mut(8) {
+                let mut inst = n40c_isa::Instruction::from_le_bytes(chunk.try_into().unwrap());
+                if (inst.hi >> 24) == 8 {
+                    let ch = (inst.hi >> 20) & 0x0f;
+                    let swapped = match ch {
+                        0x9 => 0xd,
+                        0xd => 0x9,
+                        other => other,
+                    };
+                    inst.hi = (inst.hi & !(0x0f << 20)) | (swapped << 20);
+                    chunk.copy_from_slice(&inst.to_le_bytes());
+                }
             }
             wrong.recompute_checksums();
             let report = n40c_isa::validate_container(&wrong);

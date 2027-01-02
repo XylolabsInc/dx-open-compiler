@@ -2410,17 +2410,17 @@ fn prepare_gemm_data(spec: &Npu40GemmSpec<'_>) -> crate::Result<GemmData> {
         (spec.knobs.param_shift_offset - NPU40_POST_MAC_SHIFT_OFFSET) + o16_shift_delta;
     if shift_delta != 0 {
         for blk in p_bytes.as_chunks_mut::<512>().0 {
-            let shifted = i32::from(blk[496]) + shift_delta;
+            let shifted = i32::from(blk[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF]) + shift_delta;
             if !(0..=127).contains(&shifted) {
                 return Err(TargetError::Lowering {
                     node: spec.name.to_string(),
                     message: format!(
-                        "post-MAC byte[496] out of range after shift_delta={shift_delta}: {}",
+                        "post-MAC byte[511] out of range after shift_delta={shift_delta}: {}",
                         shifted
                     ),
                 });
             }
-            blk[496] = shifted as u8;
+            blk[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF] = shifted as u8;
         }
     }
     fit_post_mac_param_tiles(&mut p_bytes, oc_tiles, spec.knobs, spec.name)?;
@@ -2892,7 +2892,7 @@ pub fn compile_npu40_gemm(spec: &Npu40GemmSpec<'_>) -> crate::Result<N40File> {
         "provenance": {
             "compiler": "npu40-open-compiler/n40c",
             "version": "0.1.0",
-            "targetDevice": "npu40-rb",
+            "targetDevice": "npu40-r2",
             "bits": spec.bits,
             "mode": format!("{effective_mode:?}"),
         },
@@ -2912,7 +2912,7 @@ pub fn compile_npu40_gemm(spec: &Npu40GemmSpec<'_>) -> crate::Result<N40File> {
         header: N40Header {
             reserved0: 0,
             format_version: spec.n40_version,
-            target_arch: TARGET_ARCH_NPU40_RB,
+            target_arch: TARGET_ARCH_NPU40_R2,
             compiler_patch: 0,
             compiler_minor: 1,
             compiler_major: 0,
@@ -5410,7 +5410,7 @@ pub fn compile_npu40_gemm_batched(
     spec: &Npu40GemmSpec<'_>,
     batched: &BatchedGemmKnobs,
 ) -> crate::Result<N40File> {
-    compile_batched_for_target(spec, batched, n40c_container::TargetProfile::Npu40Rb)
+    compile_batched_for_target(spec, batched, n40c_container::TargetProfile::Npu40R2)
 }
 
 pub(crate) fn compile_batched_for_target(
@@ -5567,7 +5567,7 @@ pub(crate) fn compile_batched_with_decode(
         // Final parameters still have to be inside the hardware limits.
         let mut pb = raw_p.clone();
         fit_post_mac_param_tiles(&mut pb, oc_tiles, spec.knobs, spec.name)?;
-        (pb, i32::from(raw_p[496]))
+        (pb, i32::from(raw_p[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF]))
     } else {
         let bias_vec: Vec<f32> = match spec.bias {
             Some(b) => b.to_vec(),
@@ -5583,14 +5583,14 @@ pub(crate) fn compile_batched_with_decode(
             (spec.knobs.param_shift_offset - NPU40_POST_MAC_SHIFT_OFFSET) + o16_shift_delta;
         if shift_delta != 0 {
             for blk in pb.as_chunks_mut::<512>().0 {
-                let shifted = i32::from(blk[496]) + shift_delta;
+                let shifted = i32::from(blk[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF]) + shift_delta;
                 if !(0..=127).contains(&shifted) {
                     return Err(TargetError::Lowering {
                         node: spec.name.to_string(),
-                        message: format!("post-MAC byte[496] out of range: {shifted}"),
+                        message: format!("post-MAC byte[511] out of range: {shifted}"),
                     });
                 }
-                blk[496] = shifted as u8;
+                blk[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF] = shifted as u8;
             }
         }
         fit_post_mac_param_tiles(&mut pb, oc_tiles, spec.knobs, spec.name)?;
@@ -6448,17 +6448,17 @@ fn compile_variants(
         (spec.knobs.param_shift_offset - NPU40_POST_MAC_SHIFT_OFFSET) + o16_shift_delta;
     if shift_delta != 0 {
         for blk in p_bytes.as_chunks_mut::<512>().0 {
-            let cur = i32::from(blk[496]);
+            let cur = i32::from(blk[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF]);
             let shifted = cur + shift_delta;
             if !(0..=127).contains(&shifted) {
                 return Err(TargetError::Lowering {
                     node: spec.name.to_string(),
                     message: format!(
-                        "A16/O16 shift adjustment out of range: byte[496]={cur} + delta={shift_delta} = {shifted}"
+                        "A16/O16 shift adjustment out of range: byte[511]={cur} + delta={shift_delta} = {shifted}"
                     ),
                 });
             }
-            blk[496] = shifted as u8;
+            blk[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF] = shifted as u8;
         }
     }
     fit_post_mac_param_tiles(&mut p_bytes, oc_tiles, spec.knobs, spec.name)?;
@@ -7140,7 +7140,7 @@ fn compile_variants(
         header: N40Header {
             reserved0: 0,
             format_version: spec.n40_version,
-            target_arch: TARGET_ARCH_NPU40_RB,
+            target_arch: TARGET_ARCH_NPU40_R2,
             compiler_patch: 0,
             compiler_minor: 1,
             compiler_major: 0,
@@ -8088,10 +8088,10 @@ mod tests {
                 .find(|b| b.kind == BlobKind::Params)
                 .expect("params")
                 .data[..512];
-            assert_eq!(tile[496], 10, "{label}: base 8 + 2");
-            assert_eq!(tile[448] >> 4, 15, "{label}: lane 1 nibble");
+            assert_eq!(tile[511], 10, "{label}: base 8 + 2");
+            assert_eq!(tile[448] & 0x0f, 15, "{label}: lane 1 nibble");
             assert_eq!(mult(tile, 1, 192, 256), 2, "{label}: lane 1 multiplier");
-            let shift = i32::from(tile[496]) + 15 - 15;
+            let shift = i32::from(tile[511]) + 15 - 15;
             assert_eq!((512 * 2 + (1 << (shift - 1))) >> shift, 1, "{label}");
             // The output metadata keeps the widened scale.
             assert_eq!(n40.bundles[0].outputs[0].scales[1], 4.0, "{label}");
@@ -8134,18 +8134,17 @@ mod tests {
             ("variants", &variants),
             ("batched", &batched),
         ] {
-            // (b) Room for the headroom: only byte 496 changes, by +2.
+            // (b) Room for the headroom: only byte 511 changes, by +2.
             let t1 = o16_tile_with(40, 3, 0, f).expect("H=1");
             let t4 = o16_tile_with(40, 3, 2, f).expect("H=4");
-            assert_eq!(t1[496], 40, "{label}");
-            assert_eq!(t4[496], 42, "{label}");
-            assert_eq!(t1[..496], t4[..496], "{label}: only the base may change");
-            assert_eq!(t1[497..], t4[497..], "{label}");
+            assert_eq!(t1[511], 40, "{label}");
+            assert_eq!(t4[511], 42, "{label}");
+            assert_eq!(t1[..511], t4[..511], "{label}: only the base may change");
 
             // (a) A base of 62 + 2 exceeds 63: the base takes 1 (to 63), the multipliers / 2.
             let t1 = o16_tile_with(62, 0, 0, f).expect("H=1 at 62");
             let t4 = o16_tile_with(62, 0, 2, f).expect("H=4 splits");
-            assert_eq!(t4[496], 63, "{label}");
+            assert_eq!(t4[511], 63, "{label}");
             for lane in 0..64 {
                 for (lo, hi) in [(192, 256), (320, 384)] {
                     let m1 = mult(&t1, lane, lo, hi);
@@ -8160,19 +8159,19 @@ mod tests {
             // (c) Lane shift 47 + 15 - 15 + 2 > 48 at H=4: the base takes 1 (shift 48), the
             // multipliers / 2.
             let t4 = o16_tile_with(47, 15, 2, f).expect("H=4 splits the nibble-15 tile");
-            assert_eq!(t4[496], 48, "{label}");
+            assert_eq!(t4[511], 48, "{label}");
             assert_eq!(mult(&t4, 0, 192, 256), 49152 >> 1, "{label}");
 
             // Accepted maxima: base 61 + 2 = 63 with lane shift 48.
             let t4 = o16_tile_with(61, 0, 2, f).expect("H=4 at the base maximum");
-            assert_eq!(t4[496], 63, "{label}");
+            assert_eq!(t4[511], 63, "{label}");
             assert_eq!(mult(&t4, 0, 192, 256), 49152, "{label}");
 
             // H=2: base + 1 where it fits; at base 63 the multipliers halve instead.
-            assert_eq!(o16_tile_with(40, 3, 1, f).expect("H=2")[496], 41, "{label}");
+            assert_eq!(o16_tile_with(40, 3, 1, f).expect("H=2")[511], 41, "{label}");
             let t1 = o16_tile_with(63, 0, 0, f).expect("H=1 at 63");
             let t2 = o16_tile_with(63, 0, 1, f).expect("H=2 folds");
-            assert_eq!(t2[496], 63, "{label}");
+            assert_eq!(t2[511], 63, "{label}");
             assert_eq!(
                 mult(&t2, 0, 192, 256),
                 (mult(&t1, 0, 192, 256) + 1) >> 1,
@@ -8207,7 +8206,7 @@ mod tests {
                 (61, 2, 2),
             ] {
                 let t = o16_tile_with(b1, nib, h, f).expect("in limits");
-                assert_eq!(t[496] & 0xC0, 0, "{label} {b1} {nib} {h}");
+                assert_eq!(t[511] & 0xC0, 0, "{label} {b1} {nib} {h}");
                 check_o16_param_tile(&t).expect("tile within limits");
             }
         }
@@ -8263,7 +8262,7 @@ mod tests {
                 .find(|b| b.kind == BlobKind::Params)
                 .expect("params")
                 .data[..512];
-            assert_eq!(tile[496], 55, "{label}");
+            assert_eq!(tile[511], 55, "{label}");
             let e = f(&o8_spec(at(33))).unwrap_err().to_string();
             assert!(
                 e.contains("O8 tile 0") && e.contains("exceeds 48"),
@@ -8289,7 +8288,7 @@ mod tests {
             (o16(), 0, None),
         ] {
             let mut raw = vec![0u8; 512];
-            raw[496] = base;
+            raw[511] = base;
             let knobs = BatchedGemmKnobs {
                 raw_params_override: Some(raw),
                 ..BatchedGemmKnobs::default()

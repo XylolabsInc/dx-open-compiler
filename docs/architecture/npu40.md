@@ -2,12 +2,12 @@
 
 ## 1. Overview
 
-The `npu40` backend targets two devices: a **PCIe NPU card** (default profile `npu40-rb`) and a **USB NPU stick** (profile `npu40u-rb-usb`).
+The `npu40` backend targets two devices: a **PCIe NPU card** (default profile `npu40-r2`, hardware rev2) and a **USB NPU stick** (profile `npu40u-rb-usb`).
 This page explains how our compiler (`n40c`), its host simulator, and the runtime (`npu40-rt`) model and run both devices ([docs/npu40/README.md](../../docs/npu40/README.md)).
 
 | Hardware | Target profile | Driver | Status |
 | --- | --- | --- | --- |
-| PCIe NPU card | `npu40-rb` (default) | [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver) | Supported |
+| PCIe NPU card (rev2) | `npu40-r2` (default) | [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver) | Supported |
 | USB NPU stick | `npu40u-rb-usb` | [npu40-open-usb-driver](https://github.com/XylolabsInc/npu40-open-usb-driver) | In development (simulator only) |
 
 On Linux, the host reaches the PCIe NPU card through `/dev/npu40_0` using the `npu40-open-driver` kernel driver.
@@ -228,8 +228,9 @@ In that runner, dynamic parameters pass sequence length and cache position to pi
 - **Post-MAC bias and right-shift**: Post-MAC biases must fit in signed 24-bit integers, and hardware requantization shifts right only (negative shifts leave values unshifted) ([numerics.rs](../../crates/n40c-sim/src/numerics.rs#L6-L7)).
 - **Zero bias for prompt programs**: Batched prompt programs require zero post-MAC bias because each row carries its own dynamic input scale ([prompt_programs.rs](../../crates/n40c-emit/src/prompt_programs.rs#L170-L190)).
 
-### Relocation, ONNX offload, and USB NPU stick rules
+### Relocation, ONNX offload, rev2 wire format, and USB NPU stick rules
 
+- **Rev2 wire format (`npu40-r2`, target ID `4`)**: Rev2 hardware reverses bit order on 64-bit instruction words (`wire_u64 = canon_u64.reverse_bits()`) and on every `0xFF4C` weight byte (`wire_byte = canon_byte.reverse_bits()`), places the `0xFF44` Stripe-7 post-MAC base shift at byte `511` with MSB-first shift nibbles (`even` lane in `[7:4]`, `odd` lane in `[3:0]`), and uses PCIe device ID `0x0002` with naturally aligned rev2 DMA descriptors and updated core-control / CQ framing. Rev1 artifacts (target ID `3`) are rejected.
 - **Complete relocations**: Every DDR address reference in a compiled program must appear in a relocation patch so the runtime can move buffers safely at load time ([reloc.rs](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/runtime/crates/npu40-n40/src/reloc.rs#L6-L16)).
 - **ONNX offload rules**: `compile-onnx-pack` offloads only `Conv` (1D/2D, `group == 1`, constant weight), `Gemm` (constant weight), and `MatMul` (constant second input); other supported operators run on the host in FP32 ([models.md](../../docs/npu40/models.md#L10-L47)).
 - **USB NPU stick profile**: Target `npu40u-rb-usb` requires `.n40` v7 and `single` mode, with non-overlapping DDR buffers inside one 4 GiB bank ([n40c-target/src/lib.rs](../../crates/n40c-target/src/lib.rs#L126-L138)).

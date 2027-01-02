@@ -192,7 +192,7 @@ fn run_wide_vec(
     let mut lut = vec![0u8; 512 + 64 * taps];
     lut[192..256].fill(1);
     lut[320..384].fill(1);
-    lut[496] = if record & 0x1000 != 0 { 15 } else { 9 } | u8::from(inline_table) << 7;
+    lut[511] = if record & 0x1000 != 0 { 15 } else { 9 } | u8::from(inline_table) << 7;
     let words = [
         Instruction::movi(10, record),
         Instruction::movi(2, w),

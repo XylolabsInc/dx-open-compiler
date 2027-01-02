@@ -11,7 +11,7 @@ use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 
 use n40c_container::{
-    BlobKind, InbEntry, IvgCond, MmaEntry, N40File, TARGET_ARCH_NPU40_RB, TailSection,
+    BlobKind, InbEntry, IvgCond, MmaEntry, N40File, TARGET_ARCH_NPU40_R2, TailSection,
 };
 use n40c_isa::Instruction;
 use n40c_quant::{NPU40_W6_A16_CODE_MAX, NPU40_W6_PLANE_FACTOR, decode_post_mac_params};
@@ -191,7 +191,7 @@ fn check_zero_bias(n40: &N40File, n: usize) -> Result<()> {
 
 fn projection_shape(n40: &N40File) -> Result<Shape> {
     ensure!(
-        n40.header.target_arch == TARGET_ARCH_NPU40_RB,
+        n40.header.target_arch == TARGET_ARCH_NPU40_R2,
         "expected an PCIe NPU card container"
     );
     ensure!(

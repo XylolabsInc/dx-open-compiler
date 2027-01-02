@@ -1824,7 +1824,7 @@ fn check_o16_params(b: &n40c_container::Bundle, btag: &str, report: &mut Validat
             continue;
         }
         for (t, tile) in blob.data.as_chunks::<512>().0.iter().enumerate() {
-            let base = tile[496];
+            let base = tile[511];
             let max_nib = tile[448..480]
                 .iter()
                 .flat_map(|&x| [x & 0x0f, x >> 4])
@@ -1843,7 +1843,7 @@ fn check_o16_params(b: &n40c_container::Bundle, btag: &str, report: &mut Validat
             let min_active = (0..64)
                 .filter(|&lane| (192..448).step_by(64).any(|plane| tile[plane + lane] != 0))
                 .map(|lane| {
-                    let nib = (tile[448 + lane / 2] >> (4 * (lane % 2))) & 0x0f;
+                    let nib = (tile[448 + lane / 2] >> (4 * (1 - lane % 2))) & 0x0f;
                     i32::from(base & O16_PARAM_BASE_MAX) + i32::from(nib) - 15
                 })
                 .min();
@@ -2119,7 +2119,7 @@ mod tests {
     };
     use crate::startup::{program_loader, start_engines};
     use n40c_container::{
-        Bundle, CoreConfig, N40Header, RlcGroup, RlcTargetBlob, TARGET_ARCH_NPU40_RB, TensorDesc,
+        Bundle, CoreConfig, N40Header, RlcGroup, RlcTargetBlob, TARGET_ARCH_NPU40_R2, TensorDesc,
     };
 
     const IN_ADDR: u64 = NPU40_DRAM_BASE_ADDR;
@@ -2252,7 +2252,7 @@ mod tests {
             header: N40Header {
                 reserved0: 0,
                 format_version: 7,
-                target_arch: TARGET_ARCH_NPU40_RB,
+                target_arch: TARGET_ARCH_NPU40_R2,
                 compiler_patch: 0,
                 compiler_minor: 1,
                 compiler_major: 0,

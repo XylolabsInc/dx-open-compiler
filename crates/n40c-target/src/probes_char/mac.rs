@@ -116,8 +116,11 @@ impl GemmData {
                 if t == 0 {
                     return Err(format!("{id}: tile 0 is outside the post-MAC limits"));
                 }
-                recorded.push((t * 512 + 496, tile[496]));
-                tile[496] = 0;
+                recorded.push((
+                    t * 512 + n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF,
+                    tile[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF],
+                ));
+                tile[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF] = 0;
             }
         }
         let mut n40 = compile_npu40_gemm_batched(

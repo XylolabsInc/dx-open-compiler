@@ -20,7 +20,7 @@
 
 ## Targets
 
-Hardware target profiles (`npu40-rb` and `npu40u-rb-usb`), drivers, and status are listed in [npu40 architecture](../architecture/npu40.md#1-overview).
+Hardware target profiles (`npu40-r2` and `npu40u-rb-usb`), drivers, and status are listed in [npu40 architecture](../architecture/npu40.md#1-overview).
 
 ## Quickstart
 

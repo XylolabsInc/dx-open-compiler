@@ -243,9 +243,11 @@ where
                 )));
             }
             let off = idx * 8;
-            let lo = u32::from_le_bytes(stream_bytes[off..off + 4].try_into().unwrap());
-            let patched = lo.wrapping_add(delta_lo);
-            stream_bytes[off..off + 4].copy_from_slice(&patched.to_le_bytes());
+            let mut inst = n40c_isa::Instruction::from_le_bytes(
+                stream_bytes[off..off + 8].try_into().unwrap(),
+            );
+            inst.lo = inst.lo.wrapping_add(delta_lo);
+            stream_bytes[off..off + 8].copy_from_slice(&inst.to_le_bytes());
         }
 
         if bank_delta != 0 {
@@ -257,16 +259,18 @@ where
                     )));
                 }
                 let off = idx * 8;
-                let lo = u32::from_le_bytes(stream_bytes[off..off + 4].try_into().unwrap());
-                let old_bs = ((lo >> 8) & 0xf) as i64;
+                let mut inst = n40c_isa::Instruction::from_le_bytes(
+                    stream_bytes[off..off + 8].try_into().unwrap(),
+                );
+                let old_bs = ((inst.lo >> 8) & 0xf) as i64;
                 let new_bs = old_bs + bank_delta;
                 if !(0..=15).contains(&new_bs) {
                     return Err(SimError::Container(format!(
                         "L1 bank relocation overflow at word {idx}: {old_bs} + {bank_delta}"
                     )));
                 }
-                let patched = (lo & !0x0000_0f00) | ((new_bs as u32) << 8);
-                stream_bytes[off..off + 4].copy_from_slice(&patched.to_le_bytes());
+                inst.lo = (inst.lo & !0x0000_0f00) | ((new_bs as u32) << 8);
+                stream_bytes[off..off + 8].copy_from_slice(&inst.to_le_bytes());
             }
 
             for &wi in &patch.dma_store_sites {
@@ -277,16 +281,18 @@ where
                     )));
                 }
                 let off = idx * 8;
-                let lo = u32::from_le_bytes(stream_bytes[off..off + 4].try_into().unwrap());
-                let old_bd = (lo & 0xf) as i64;
+                let mut inst = n40c_isa::Instruction::from_le_bytes(
+                    stream_bytes[off..off + 8].try_into().unwrap(),
+                );
+                let old_bd = (inst.lo & 0xf) as i64;
                 let new_bd = old_bd + bank_delta;
                 if !(0..=15).contains(&new_bd) {
                     return Err(SimError::Container(format!(
                         "L2 bank relocation overflow at word {idx}: {old_bd} + {bank_delta}"
                     )));
                 }
-                let patched = (lo & !0x0000_000f) | (new_bd as u32);
-                stream_bytes[off..off + 4].copy_from_slice(&patched.to_le_bytes());
+                inst.lo = (inst.lo & !0x0000_000f) | (new_bd as u32);
+                stream_bytes[off..off + 8].copy_from_slice(&inst.to_le_bytes());
             }
         }
     }

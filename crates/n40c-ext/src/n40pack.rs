@@ -856,7 +856,7 @@ impl N40PackBuilder {
         if raw.starts_with(&n40c_container::N40_SIM_MAGIC) {
             return Err(ExtError::SimulatorFile);
         }
-        n40c_container::TargetProfile::Npu40Rb
+        n40c_container::TargetProfile::Npu40R2
             .require_prefix(raw)
             .map_err(|err| ExtError::Validation(err.to_string()))?;
         self.add_entry(

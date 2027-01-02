@@ -174,15 +174,17 @@ fn reg6_widths(n40: &N40File) -> std::collections::BTreeSet<u32> {
     };
     let mut out = std::collections::BTreeSet::new();
     for blob in bundle.blobs.iter().chain(inb) {
-        let calculates = |w: &[u8; 8]| (0x10..=0x13).contains(&w[7]);
+        let calculates = |w: &[u8; 8]| {
+            let op = n40c_isa::Instruction::from_le_bytes(*w).major_opcode();
+            (0x10..=0x13).contains(&op)
+        };
         if blob.kind != BlobKind::Instructions
             || !blob.data.as_chunks::<8>().0.iter().any(calculates)
         {
             continue;
         }
         for w in blob.data.as_chunks::<8>().0 {
-            let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-            let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
+            let n40c_isa::Instruction { hi, lo } = n40c_isa::Instruction::from_le_bytes(*w);
             if hi >> 24 == 0x20 && hi & 0x3f == 14 {
                 out.insert(lo & 0xc000);
             }

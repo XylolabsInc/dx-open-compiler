@@ -9,7 +9,7 @@ use n40c_calib::TensorF32;
 use n40c_container::{
     BinBlob, BlobKind, Bundle, ComponentRev, CoreConfig, MmaEntry, N40File, N40Header,
     NPU40_DRAM_BASE_ADDR, NPU40_IMEM_C0_GLOBAL, NPU40_IMEM_C0_LOCAL0, NPU40_IMEM_C1_GLOBAL,
-    RlcRegion, RmiEntry, ScatterGatherMap, TARGET_ARCH_NPU40_RB, TailSection, TargetLoc,
+    RlcRegion, RmiEntry, ScatterGatherMap, TARGET_ARCH_NPU40_R2, TailSection, TargetLoc,
     TensorDesc,
 };
 use n40c_isa::{
@@ -330,7 +330,7 @@ fn build_single_n40(
         header: N40Header {
             reserved0: 0,
             format_version: 7,
-            target_arch: TARGET_ARCH_NPU40_RB,
+            target_arch: TARGET_ARCH_NPU40_R2,
             compiler_patch: 0,
             compiler_minor: 1,
             compiler_major: 0,
@@ -785,13 +785,14 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_reference() {
         let hi_nib = ((c % 5) + 1) as u8;
         *slot = (hi_nib << 4) | lo_nib;
     }
+    let w_wire_i8: Vec<u8> = w_raw_i8.iter().map(|b| b.reverse_bits()).collect();
 
     // p2_03a (regs[6]=0x2000 bit-13 no-op on W8)
     let n40_03a = build_mac_probe_n40(
         "p2_03a",
         [1, 1, 64],
         [1, 1, 64],
-        w_raw_i8.clone(),
+        w_wire_i8.clone(),
         4096,
         1,
         quarter_params_64(),
@@ -812,7 +813,7 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_reference() {
         "p2_03b",
         [1, 1, 64],
         [1, 1, 64],
-        w_raw_i8.clone(),
+        w_wire_i8.clone(),
         4096,
         1,
         quarter_params_64(),
@@ -841,11 +842,12 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_reference() {
     // p2_03c (regs[6]=0x6000 W4 | bit-13)
     let mut w_raw_w4 = vec![0u8; 2048];
     w_raw_w4[..32].copy_from_slice(&w_raw_i8[..32]);
+    let w_wire_w4: Vec<u8> = w_raw_w4.iter().map(|b| b.reverse_bits()).collect();
     let n40_03c = build_mac_probe_n40(
         "p2_03c",
         [1, 1, 64],
         [1, 1, 64],
-        w_raw_w4.clone(),
+        w_wire_w4,
         2048,
         1,
         quarter_params_64(),
@@ -1860,7 +1862,7 @@ fn build_global_gemm_n40(
         header: N40Header {
             reserved0: 0,
             format_version: 7,
-            target_arch: TARGET_ARCH_NPU40_RB,
+            target_arch: TARGET_ARCH_NPU40_R2,
             compiler_patch: 0,
             compiler_minor: 1,
             compiler_major: 0,
@@ -1993,7 +1995,7 @@ fn phase2_global4_and_global8_multicluster_barriers_bit_exact_against_reference(
             header: N40Header {
                 reserved0: 0,
                 format_version: 7,
-                target_arch: TARGET_ARCH_NPU40_RB,
+                target_arch: TARGET_ARCH_NPU40_R2,
                 compiler_patch: 0,
                 compiler_minor: 1,
                 compiler_major: 0,
@@ -2237,7 +2239,7 @@ fn multibank_ddr_relocation_n40v8_and_multi_subgraph_chain() {
         let mut prog = vm
             .load_bundle(
                 &n40.bundles[0],
-                n40c_container::TargetProfile::Npu40Rb,
+                n40c_container::TargetProfile::Npu40R2,
                 Some(reloc_addr),
             )
             .unwrap();
@@ -2650,7 +2652,7 @@ fn strict_loud_failures_never_guess_or_noop() {
             header: N40Header {
                 reserved0: 0,
                 format_version: 7,
-                target_arch: TARGET_ARCH_NPU40_RB,
+                target_arch: TARGET_ARCH_NPU40_R2,
                 compiler_patch: 0,
                 compiler_minor: 1,
                 compiler_major: 0,

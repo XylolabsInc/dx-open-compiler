@@ -645,7 +645,7 @@ mod tests {
                     let idx = plan.lut_blob_idx.unwrap();
                     let orig = parsed.bundles[0].blobs[idx].data.clone();
                     assert_eq!(orig.len(), 1088 + 256);
-                    parsed.bundles[0].blobs[idx].data[496] ^= 1;
+                    parsed.bundles[0].blobs[idx].data[511] ^= 1;
                     assert!(simulate_outputs(&parsed, input).is_err());
                     parsed.bundles[0].blobs[idx].data = orig.clone();
                     parsed.bundles[0].blobs[idx].data[512..1088].fill(0);

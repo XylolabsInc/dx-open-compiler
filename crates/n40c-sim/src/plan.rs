@@ -276,12 +276,14 @@ pub fn simulate_outputs_multi(
             };
             let min_hw = (base + NPU40_POST_MAC_SHIFT_OFFSET + o16_delta).clamp(0, 255) as u8;
             let blocks = bytes.as_chunks::<512>().0;
-            let actual_min = blocks.iter().map(|block| block[496]).min();
+            let actual_min = blocks
+                .iter()
+                .map(|block| block[n40c_quant::NPU40_POST_MAC_BASE_SHIFT_OFF])
+                .min();
             if actual_min != Some(min_hw)
-                || blocks.iter().any(|block| {
-                    block[480..496].iter().any(|&b| b != 0)
-                        || block[497..512].iter().any(|&b| b != 0)
-                })
+                || blocks
+                    .iter()
+                    .any(|block| block[480..511].iter().any(|&b| b != 0))
             {
                 return Err("post-MAC shift disagrees with plan");
             }

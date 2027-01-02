@@ -9,7 +9,7 @@ Run `n40c <command> --help` for the complete option list of any subcommand.
 
 | Flag | Description |
 | --- | --- |
-| `--target <npu40-rb\|npu40u-rb-usb>` | Target artifact profile (default: `npu40-rb`) |
+| `--target <npu40-r2\|npu40u-rb-usb>` | Target artifact profile (default: `npu40-r2`) |
 | `--simd` | Enable host SIMD kernels for integer simulation |
 | `--version` | Print version (`n40c 0.10.0`) |
 | `-h`, `--help` | Print help |

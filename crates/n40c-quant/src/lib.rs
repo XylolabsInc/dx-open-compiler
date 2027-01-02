@@ -29,8 +29,9 @@ mod tests {
                     .0
                     .iter()
                     .map(|codes| {
-                        let [a, b, c, d] = codes.map(|code| ((code as i8).clamp(-2, 1) as u8) & 3);
-                        a | (b << 2) | (c << 4) | (d << 6)
+                        let [a, b, c, d] = codes
+                            .map(|code| ((code.reverse_bits() as i8).clamp(-2, 1) as u8) & 3);
+                        (a | (b << 2) | (c << 4) | (d << 6)).reverse_bits()
                     })
                     .collect();
                 assert_eq!(
@@ -263,27 +264,27 @@ mod tests {
                     t[hi + lane] = (m >> 8) as u8;
                 }
             }
-            t[496] = base;
+            t[NPU40_POST_MAC_BASE_SHIFT_OFF] = base;
             t
         };
         let m = |t: &[u8], lane: usize| u16::from(t[192 + lane]) | (u16::from(t[256 + lane]) << 8);
         // Room: base + log2.
         let mut t = tile_with(40, 49153, 3);
         assert_eq!(widen_o16_param_tile(&mut t, 2), Ok(false));
-        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (42, 49153, 3));
+        assert_eq!((t[NPU40_POST_MAC_BASE_SHIFT_OFF], m(&t, 0), m(&t, 1)), (42, 49153, 3));
         // No room: halve with odd multipliers rounding half up (49153 / 2 = 24576.5 -> 24577).
         let mut t = tile_with(63, 49153, 6);
         assert_eq!(widen_o16_param_tile(&mut t, 1), Ok(true));
-        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (63, 24577, 3));
+        assert_eq!((t[NPU40_POST_MAC_BASE_SHIFT_OFF], m(&t, 0), m(&t, 1)), (63, 24577, 3));
         // Partial room: base 62 takes 1 of the 2, the multipliers halve for the rest.
         let mut t = tile_with(62, 49154, 6);
         assert_eq!(widen_o16_param_tile(&mut t, 2), Ok(true));
-        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (63, 24577, 3));
+        assert_eq!((t[NPU40_POST_MAC_BASE_SHIFT_OFF], m(&t, 0), m(&t, 1)), (63, 24577, 3));
         // The lane shift limits the raise the same way: nibble 15 at base 47 has room for 1.
         let mut t = tile_with(47, 49152, 6);
         t[448] = 0xf0;
         assert_eq!(widen_o16_param_tile(&mut t, 2), Ok(true));
-        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (48, 24576, 3));
+        assert_eq!((t[NPU40_POST_MAC_BASE_SHIFT_OFF], m(&t, 0), m(&t, 1)), (48, 24576, 3));
         // A nonzero multiplier that would round to zero.
         let mut t = tile_with(63, 49152, 1);
         assert!(
@@ -332,12 +333,13 @@ mod tests {
     #[test]
     fn o16_min_active_exp_ignores_lanes_without_a_multiplier() {
         let mut t = vec![0u8; 512];
-        t[496] = 12;
+        t[NPU40_POST_MAC_BASE_SHIFT_OFF] = 12;
         assert_eq!(o16_tile_min_active_exp(&t), None);
-        // Lane 3: nibble 2, multiplier 1 -> 12 + 2 - 15 = -1; lane 4: nibble 9 -> 6.
-        t[448 + 1] = 2 << 4;
+        // Rev2 MSB-first nibbles: even lane in [7:4], odd lane in [3:0].
+        // Lane 3 (odd): nibble 2, multiplier 1 -> 12 + 2 - 15 = -1; lane 4 (even): nibble 9 -> 6.
+        t[448 + 1] = 2;
         t[192 + 3] = 1;
-        t[448 + 2] = 9;
+        t[448 + 2] = 9 << 4;
         t[320 + 4] = 1;
         assert_eq!(o16_tile_min_active_exp(&t), Some(-1));
         assert!(check_o16_param_tile(&t).is_ok());
@@ -346,20 +348,20 @@ mod tests {
     #[test]
     fn o8_tiles_need_a_six_bit_base_and_lane_shifts_up_to_48() {
         let mut t = vec![0u8; 512];
-        t[496] = 55;
+        t[NPU40_POST_MAC_BASE_SHIFT_OFF] = 55;
         assert!(check_o8_param_tile(&t).is_ok());
-        t[496] = 64;
+        t[NPU40_POST_MAC_BASE_SHIFT_OFF] = 64;
         assert!(check_o8_param_tile(&t).unwrap_err().contains("6-bit base"));
-        t[496] = 127;
+        t[NPU40_POST_MAC_BASE_SHIFT_OFF] = 127;
         assert!(check_o8_param_tile(&t).is_err());
         // Bit 7 enables the PWL LUT; bit 6 must stay clear with it too.
-        t[496] = 0x80 | 55;
+        t[NPU40_POST_MAC_BASE_SHIFT_OFF] = 0x80 | 55;
         assert!(check_o8_param_tile(&t).is_ok());
-        t[496] = 0xC0 | 40;
+        t[NPU40_POST_MAC_BASE_SHIFT_OFF] = 0xC0 | 40;
         assert!(check_o8_param_tile(&t).is_err());
         assert!(check_o8_param_tile(&t[..511]).is_err());
         // Lane shift base + nibble - 7: 41 + 14 - 7 = 48 passes, 49 and above do not.
-        t[496] = 41;
+        t[NPU40_POST_MAC_BASE_SHIFT_OFF] = 41;
         t[448 + 5] = 14 << 4;
         assert!(check_o8_param_tile(&t).is_ok());
         t[448 + 5] = 15 << 4;
@@ -370,7 +372,7 @@ mod tests {
         );
         t[448 + 5] = 0;
         for base in [56, 63, 0x80 | 56] {
-            t[496] = base;
+            t[NPU40_POST_MAC_BASE_SHIFT_OFF] = base;
             assert!(
                 check_o8_param_tile(&t).unwrap_err().contains("exceeds 48"),
                 "{base}"
@@ -413,9 +415,9 @@ mod tests {
                     .0
                     .iter()
                     .map(|pair| {
-                        let lo = (pair[0] as i8).clamp(-8, 7) as u8;
-                        let hi = (pair[1] as i8).clamp(-8, 7) as u8;
-                        (lo & 15) | (hi << 4)
+                        let lo = (pair[0].reverse_bits() as i8).clamp(-8, 7) as u8;
+                        let hi = (pair[1].reverse_bits() as i8).clamp(-8, 7) as u8;
+                        ((lo & 15) | (hi << 4)).reverse_bits()
                     })
                     .collect();
                 assert_eq!(
@@ -432,10 +434,10 @@ mod tests {
         let q: Vec<i8> = (0..oc * ic).map(|i| ((i % 15) as i8) - 7).collect();
         let p = pack_weights_npu40_int4(&q, oc, ic, 1, 1);
         assert_eq!(p.len(), oc * ic / 2);
-        // Verify native 0xFF4C W4 nibble layout: byte[ic*32 + c] packs (oc=2*c in lo, oc=2*c+1 in hi)
+        // Verify rev2 bit-reversed 0xFF4C W4 nibble layout
         for ii in 0..64 {
             for c in 0..32 {
-                let b = p[ii * 32 + c];
+                let b = p[ii * 32 + c].reverse_bits();
                 let lo = ((b & 0x0f) << 4) as i8 >> 4;
                 let hi = (b & 0xf0) as i8 >> 4;
                 assert_eq!(lo, q[(2 * c) * 64 + ii]);
@@ -460,12 +462,11 @@ mod tests {
         let w_scales: Vec<f32> = (0..oc).map(|i| 0.002 + (i as f32) * 0.0001).collect();
         let (bytes, _base_shift) = encode_post_mac_params(&bias, 0.02, &w_scales, 0.05, 1.0);
         assert_eq!(bytes.len(), 2 * 512);
-        // Stripe 7 bytes [480..496] and [497..512] must be zero, byte[496] holds base_shift_hw
+        // Rev2 Stripe 7: bytes [480..511] must be zero, byte[511] holds base_shift_hw
         for blk in 0..2 {
             let base = blk * 512;
-            assert!(bytes[base + 480..base + 496].iter().all(|&b| b == 0));
-            assert!(bytes[base + 497..base + 512].iter().all(|&b| b == 0));
-            assert!(bytes[base + 496] >= 20);
+            assert!(bytes[base + 480..base + 511].iter().all(|&b| b == 0));
+            assert!(bytes[base + NPU40_POST_MAC_BASE_SHIFT_OFF] >= 20);
         }
         let decoded = decode_post_mac_params(&bytes, oc);
         assert_eq!(decoded.len(), oc);
@@ -481,7 +482,7 @@ mod tests {
 
         // Exact identity unity check: mult=32768, nib=0, base_shift_hw=22 -> eff_scale = 1.0
         let (id_bytes, _) = encode_post_mac_params(&vec![0.0; 64], 1.0, &vec![1.0; 64], 1.0, 1.0);
-        assert_eq!(id_bytes[496], 22);
+        assert_eq!(id_bytes[NPU40_POST_MAC_BASE_SHIFT_OFF], 22);
         let id_dec = decode_post_mac_params(&id_bytes, 64);
         assert_eq!(id_dec[0].mult_pos, 32768);
         assert_eq!(id_dec[0].shift_lo, 0);
@@ -565,7 +566,11 @@ mod tests {
     fn mobile_classifier_ic_block_order() {
         let q: Vec<_> = (0..1280).map(|i| (i / 64) as i8).collect();
         let packed = pack_weights_npu40_int8(&q, 1, 1280, 1, 1, true);
-        let order: Vec<_> = packed.iter().step_by(4096).copied().collect();
+        let order: Vec<_> = packed
+            .iter()
+            .step_by(4096)
+            .map(|b| b.reverse_bits())
+            .collect();
         assert_eq!(
             order,
             [
@@ -610,27 +615,28 @@ mod tests {
         scales[3] = 0.5 / 262_144.; // needs 18 bits, only 15 nib shifts available -> mult scales down
         let (b, base) = encode_post_mac_params(&[], 1., &scales, 1., 1.);
         assert_eq!(base, 0);
-        assert_eq!(&b[448..450], &[0x20, 0xf3]);
+        // Rev2 MSB-first paired nibbles: even lane in [7:4], odd lane in [3:0].
+        assert_eq!(&b[448..450], &[0x02, 0x3f]);
         assert_eq!(decode_post_mac_params(&b, 65)[3].mult_pos, 4096);
-        assert_eq!(b[479], 0x10);
-        assert_eq!(b[496], NPU40_POST_MAC_SHIFT_OFFSET as u8);
+        assert_eq!(b[479], 0x01);
+        assert_eq!(b[511], NPU40_POST_MAC_SHIFT_OFFSET as u8);
         // Second 64-channel tile has its own tight min shift (4) -> nib=0, base_shift_hw = 23 + 4 = 27
         assert_eq!(b[512 + 448], 0);
-        assert_eq!(b[512 + 496], (NPU40_POST_MAC_SHIFT_OFFSET + 4) as u8);
+        assert_eq!(b[512 + 511], (NPU40_POST_MAC_SHIFT_OFFSET + 4) as u8);
         assert_eq!(decode_post_mac_params(&b, 65)[63].shift_lo, 1);
         assert!((decode_post_mac_params(&b, 65)[64].eff_scale_pos() - 0.03125).abs() < 1e-6);
     }
 
     #[test]
     fn pack_unpack_int2_matches_hardware_byte_order() {
-        // Native 0xFF4C W2 byte order (`regs[6] = 0x8000`):
-        // raw bytes [0x11, 0x22, 0x33, 0x44] unpack LSB->MSB across 4 consecutive OCs as:
+        // Native rev2 0xFF4C W2 byte order (`regs[6] = 0x8000`, wire bytes bit-reversed):
+        // canonical bytes [0x11, 0x22, 0x33, 0x44] reversed on wire unpack as:
         // [1, 0, 1, 0, -2, 0, -2, 0, -1, 0, -1, 0, 0, 1, 0, 1].
         let mut raw = vec![0u8; 1024];
-        raw[0] = 0x11;
-        raw[1] = 0x22;
-        raw[2] = 0x33;
-        raw[3] = 0x44;
+        raw[0] = 0x11u8.reverse_bits();
+        raw[1] = 0x22u8.reverse_bits();
+        raw[2] = 0x33u8.reverse_bits();
+        raw[3] = 0x44u8.reverse_bits();
         let unpacked = unpack_weights_npu40_int2(&raw, 64, 64, 1, 1);
         let ic0_first16: Vec<i8> = (0..16).map(|oc| unpacked[oc * 64]).collect();
         assert_eq!(
@@ -672,7 +678,7 @@ mod tests {
         );
         assert_eq!(rec.len(), 640);
         assert_eq!(rec[480], 0b11_10_01_00);
-        assert_eq!(rec[496], 0x80 | 24);
+        assert_eq!(rec[511], 0x80 | 24);
         // bin 0: y0=0, slope=+16 -> 0x0010; bin 1: y0=64, slope=+16 -> 0x1010
         assert_eq!(u16::from_le_bytes([rec[512], rec[513]]), 0x0010);
         assert_eq!(u16::from_le_bytes([rec[514], rec[515]]), 0x1010);

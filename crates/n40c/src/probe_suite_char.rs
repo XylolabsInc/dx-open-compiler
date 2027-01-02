@@ -420,14 +420,13 @@ mod tests {
         blob.data
             .chunks(8)
             .map(|w| {
-                let lo = u32::from_le_bytes(w[..4].try_into().unwrap());
-                let hi = u32::from_le_bytes(w[4..].try_into().unwrap());
+                let inst = n40c_isa::Instruction::from_le_bytes(w.try_into().unwrap());
                 (
-                    hi,
-                    if matches!(hi >> 24, 0x20 | 0x24) {
+                    inst.hi,
+                    if matches!(inst.hi >> 24, 0x20 | 0x24) {
                         0
                     } else {
-                        lo
+                        inst.lo
                     },
                 )
             })

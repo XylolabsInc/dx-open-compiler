@@ -20,111 +20,111 @@ use n40c_target::{
 const GOLDEN: &[(&str, &str)] = &[
     (
         "pack/g8a16fm64/w2",
-        "73236081972e6e94ab98f594d7be436d36779dba854783c689d149a78ab77bcc",
+        "a0ed644ab919a1c76c7d745fc58265df97cdbe65e71aa9d95447ff5b73d5a1da",
     ),
     (
         "pack/g8a16fm64/w4",
-        "f9e3cb95aa3f6518e6da15312a194d58e667aca205d0b6a3298dddffbc59cf36",
+        "e99ac37cef3dbbf879df32374b7b62b05e69b2c4569dc89ce54722d2176c264a",
     ),
     (
         "pack/g8a16fm64/w8",
-        "e88d4087dfc7384b16742131dc9e4b35513abe97fecf43cc40f8e6c3fd3803af",
+        "5d2a4c18be4e6a5f2c1f0f65651c91ac9011e2fe2f431b677862424fe1b6b7d8",
     ),
     (
         "pack/g8a16m32/w2",
-        "e0e3b7f2d22d62a26e9fb5e7822845158a6f4dcfd3aef6639f3989d8adabf7af",
+        "33fe319ecb01fad927551b382e5cc7101f53349a51ebac92fee4944201952244",
     ),
     (
         "pack/g8a16m32/w4",
-        "77aebacebea0a9051fff95561b305ef62ef01c3ac66358fa0a419e9bc634fa98",
+        "2a52a9f81f81aed9e5ab1a4591a15e4380331c37825bc030081f0e37243ff0e6",
     ),
     (
         "pack/g8a16m32/w8",
-        "a358e117c52ea727a05a3f9253c82bf97b6d0cedba02e72374dc3330e1b8b79c",
+        "27237f2d5669b1589132cc0f8ae77aa01e1242bc65a2e50ccf3eba103b9fd456",
     ),
     (
         "pack/g8a16/w2",
-        "37a32afe268f13752cf418e8a00da16ddfb9a28ed7c3739d16b86a3be1a9b5ab",
+        "97bc33035d0d0de887a133e66fda803c9cc0ec8fdb874461976cb10d88f62e91",
     ),
     (
         "pack/g8a16/w4",
-        "b13aea1d0ccfd3faa5e7703c52acb73eae714e5a76c8056f1b65090a0467967d",
+        "0b641a2f385e8b31c9773c80d1f6c9d065c1f7caa6fa45670982a39d226cb942",
     ),
     (
         "pack/g8a16/w8",
-        "453873871d609815617ea848e6bef6447baa72052dd63389df637816f83ec985",
+        "ce3940eedc7241c8fa580cf19a5e061a838c26865a251242faa0a8f636dbbdce",
     ),
     (
         "pack/g8a8/w2",
-        "441649bbb4dd52602cd21b7789f6cde49e37d5c227a5e608e29ac5d98d236931",
+        "40aedc26425d2a411371720a51bcbcecbef211ac2e736826d2e5195e581ae34a",
     ),
     (
         "pack/g8a8/w4",
-        "4fdb0c72b3edb170c5459ed331b019adc7ce478a62ba35ba3e565162ac74eec1",
+        "ad9aa5a70d067234eff539ede418ec05420255b2517cc76b784b2cce59e350cc",
     ),
     (
         "pack/g8a8/w8",
-        "7d6a0db80c048e754f959ac83261201277d8ed1f51cc1b2ddb3198da2baf0dea",
+        "f901c5cacdbcada2f42217a34b0a780b11c928f5eb460cef742d36cab58ee59f",
     ),
     (
         "pack/s4a16/w2",
-        "43578329bc66f7e1593744a02cb4232ddc90c3e90aa86d47e21302d6f4402cdc",
+        "5ae9891794323ad528aace30d38578cdea2a0d5e0ac51d674d757296da9ba3e5",
     ),
     (
         "pack/s4a16/w4",
-        "6c278aad1402b344f8ce6c3ff838ba71169d56e2f0acd0f12fd158a8a79c2f37",
+        "48574b56483d28f09fdd2298d1f24e53e2a12b4143420ae05db2a59adc6a795b",
     ),
     (
         "pack/s4a16/w8",
-        "343957632be7eccf5e10895c0804e72e5a1cf009e23aea58ca725716b20ba2e1",
+        "caf1b208b3b89dddf4b026696e803555a4a1898b1f27d4cf79c548f6856997cf",
     ),
     (
         "pack/s4a8/w2",
-        "8a612c63237b77e3cb6962ad3f28b187ad9158fe9a6f5e2996416ef02923eba9",
+        "7d705a7c938bf96441c8b8c216f7df5b328ddce35584f08e1402e5dda2194281",
     ),
     (
         "pack/s4a8/w4",
-        "4de0776815172344e7e9645af88a2f3f5a6bfd192211201402bc7ff3bcc2a258",
+        "0fc570b7b069ca8eb32968468419ca48ae25a9745e7366f4ebe68e08ea964378",
     ),
     (
         "pack/s4a8/w8",
-        "3326760a1277e8357a5a7d2dfa0cac15aac899bbaeaaee59d132f832c22b24e2",
+        "8c8db0ad2385b489e0b7fd25096d5dfed14fe4613c09d3b469518a0670f33d43",
     ),
     (
         "proj/g8_a16o16_k2048_n3072_m64/w2",
-        "d72fd33d4c95375428660bc0ecfe167089894b6b5fc66cecf4e2cf25302d06f3",
+        "00da14c139fc552f70c62f0efd70aee04a7fae3aed151b00c063f823c9e404e0",
     ),
     (
         "proj/g8_a16o16_k2048_n3072_m64/w4",
-        "d8d42ceb9d19cf2b1420f933c241f82e60c0f3c8a7d716763822375ec2e58382",
+        "9a42015ed38124eee1be342cdad281b62e0e0cd4dfd70f9b90323cc8045c9107",
     ),
     (
         "proj/g8_a16o16_k2048_n3072_m64/w8",
-        "7cfb74d3dcdf7397de9e3c06c4b602c1ff633dce1843bcbac1eafd814b24f622",
+        "b096cf309fbc4f02d4fcad29eac0ab5ae5b6cc2854e038adc7d212af2899e176",
     ),
     (
         "proj/single_a16o16_k2048_n128_m128/w2",
-        "3a40390f709051dfeaa577e78eb906f59556eb1d9b4c4f3213ac84e2a2b1a7ac",
+        "7b12bb93321e85c8b75a478629f15f1fcd47ae0ea017d85d2de6424a963e1e39",
     ),
     (
         "proj/single_a16o16_k2048_n128_m128/w4",
-        "966d8c4927493b19d2ad2cf7e5f2ef3a75ac08eac719bcb26a07b7ea803fc904",
+        "512fb8ddaf03fff39b0626013c40d9fca7b81b887e1a72dc3f332af1d06e2b5f",
     ),
     (
         "proj/single_a16o16_k2048_n128_m128/w8",
-        "6ae219f84c9457c086aaba02899ee3a3cf9ec3bca6ecae6ab17537f4e2ab2636",
+        "b14eabb4874641c9c6227500cc3e09f18d6ee1cb68b3603100350dc1b59b890b",
     ),
     (
         "proj/single_a8_k6144_n2048/w2",
-        "5c0de9f49c574821466df58eaacc422c4f30c0367105ff60df2b3ad14305d215",
+        "14720265bcb4cb0101884fb4c760b3fef440310b85587b5d4a7d3901bddb4609",
     ),
     (
         "proj/single_a8_k6144_n2048/w4",
-        "e40d848b80d98e82623f621365e1a83b6aeb7f4e4a964e2ae5ef9dd2864adadd",
+        "89bb8b87a9c59aeaddacf36f4b78ca6270178964c201ed0ac45e42f218f53402",
     ),
     (
         "proj/single_a8_k6144_n2048/w8",
-        "95fc230f80c144e96b839548ebd509dcf00c40676ca2afc974d1f5a4ab04b081",
+        "3f3a30d3a15a01299f58c262d090cb34a2c072afbb5d8f94121f65284ba98ef8",
     ),
 ];
 

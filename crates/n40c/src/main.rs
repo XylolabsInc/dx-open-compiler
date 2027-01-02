@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `n40c`: PCIe NPU card (`npu40-rb`) open compiler CLI.
+//! `n40c`: PCIe NPU card (`npu40-r2`) open compiler CLI.
 
 mod census;
 mod coco;
@@ -395,10 +395,10 @@ use n40c_target::{
 #[command(
     name = "n40c",
     version,
-    about = "Rust compiler and container toolkit for PCIe NPU card (PCIe NPU card / npu40-rb) NPUs"
+    about = "Rust compiler and container toolkit for PCIe NPU card (npu40-r2) NPUs"
 )]
 struct Cli {
-    /// Artifact profile for compilation and execution. Defaults to npu40-rb.
+    /// Artifact profile for compilation and execution. Defaults to npu40-r2.
     #[arg(long, global = true)]
     target: Option<TargetProfile>,
     /// Enable the host SIMD kernels for integer simulation.
@@ -2294,7 +2294,7 @@ fn run_cli(cli: Cli, compile_args: Option<&ArgMatches>) -> Result<()> {
                     };
                     println!("  [{sev}] {}: {}", f.location, f.message);
                 }
-                let on_pciecard = TargetProfile::Npu40Rb
+                let on_pciecard = TargetProfile::Npu40R2
                     .require(n40.header.target_arch, n40.header.format_version)
                     .is_ok();
                 if rep.is_ok() && on_pciecard && !Npu40Vm::is_host_reference_only(&n40) {
